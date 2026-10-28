@@ -1,13 +1,14 @@
 /**
  * S2.6 export-result — 导出查询结果到文件
  *
- * 支持 CSV 导出，走安全层路径检查。
- * 利用 DuckDB COPY TO 原生导出能力，高效可靠。
+ * 支持 CSV / JSON / Parquet / XLSX 导出，走安全层路径检查。
+ * CSV/JSON/Parquet 利用 DuckDB COPY TO 原生导出能力，高效可靠；
+ * XLSX 用 SheetJS 组装 workbook（data 单 sheet，可选 summary sheet）。
  *
  * 流程：
  * 1. 安全层检查 SQL 和输出路径
  * 2. 用户确认写操作（autoConfirmWrite=false 时）
- * 3. 执行 COPY (subquery) TO 输出路径
+ * 3. 执行 COPY (subquery) TO 输出路径（xlsx 时组装 workbook 写出）
  * 4. 返回导出路径、行数、文件大小
  */
 
@@ -15,6 +16,7 @@ import type { ToolDefinition, AgentToolResult, ExtensionContext } from "@earendi
 import { Type } from "@sinclair/typebox";
 import { basename, join, resolve, normalize } from "node:path";
 import { statSync } from "node:fs";
+import * as XLSX from "xlsx";
 import type { ToolContext, ToolRegisterParams } from "./tool-context.js";
 import { executeWithRecovery, recoveryResultToToolResult } from "../error-recovery.js";
 import { resolveConfirmGate } from "../security.js";
@@ -26,11 +28,14 @@ const ExportResultParams = Type.Object({
     description: "要导出的 SQL 查询语句（SELECT），结果将被导出到文件",
   }),
   output_path: Type.Optional(Type.String({
-    description: "导出文件路径（默认: .pi-data-agent/output/export_<timestamp>.csv）",
+    description: "导出文件路径（默认: .pi-data-agent/output/export_<timestamp>.<format>）",
   })),
   format: Type.Optional(Type.String({
-    description: "导出格式：csv / json / parquet（默认: csv）",
-    enum: ["csv", "json", "parquet"],
+    description: "导出格式：csv / xlsx / json / parquet（默认: csv）",
+    enum: ["csv", "xlsx", "json", "parquet"],
+  })),
+  summary: Type.Optional(Type.String({
+    description: "可选的 KPI/汇总文本（仅 xlsx 生效）：逐行写入单独的 summary sheet",
   })),
   table_name: Type.Optional(Type.String({
     description: "关联的表名（用于安全检查上下文），可选",
@@ -42,10 +47,11 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
     name: "export_result",
     label: "Export Result",
     description:
-      "Export query results to a file (CSV / JSON / Parquet). " +
-      "Uses DuckDB COPY TO for efficient native export. " +
+      "Export query results to a file (CSV / XLSX / JSON / Parquet). " +
+      "CSV/JSON/Parquet use DuckDB COPY TO; XLSX writes a workbook with a 'data' sheet " +
+      "and an optional 'summary' sheet (from the summary parameter, one line per row). " +
       "Returns the exported file path, row count, and file size. " +
-      "CSV is the default; JSON and Parquet are available for structured/binary export.",
+      "CSV is the default.",
     parameters: ExportResultParams,
     execute: async (
       toolCallId: string,
@@ -53,6 +59,7 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
         sql: string;
         output_path?: string;
         format?: string;
+        summary?: string;
         table_name?: string;
       },
       signal: AbortSignal | undefined,
@@ -85,11 +92,11 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
       }
 
       // 3. 确定输出路径和格式
-      const format = (args.format ?? "csv").toLowerCase() as "csv" | "json" | "parquet";
-      const validFormats = ["csv", "json", "parquet"];
+      const format = (args.format ?? "csv").toLowerCase() as "csv" | "json" | "parquet" | "xlsx";
+      const validFormats = ["csv", "xlsx", "json", "parquet"];
       if (!validFormats.includes(format)) {
         return {
-          content: [{ type: "text", text: `Error: Unsupported format "${format}". Supported: csv, json, parquet.` }],
+          content: [{ type: "text", text: `Error: Unsupported format "${format}". Supported: csv, xlsx, json, parquet.` }],
           details: { toolName: "export_result", error: "unsupported_format", supportedFormats: validFormats },
         };
       }
@@ -134,7 +141,7 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
         }
       }
 
-      // 6. 构建 COPY TO SQL（根据格式调整语法）
+      // 6. 构建导出（CSV/JSON/Parquet 走 COPY TO；xlsx 用 SheetJS 组装 workbook）
       const escapedPath = outputPath.replace(/'/g, "''");
       let exportSql: string;
       switch (format) {
@@ -144,6 +151,9 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
         case "parquet":
           exportSql = `COPY (${args.sql}) TO '${escapedPath}' (FORMAT PARQUET)`;
           break;
+        case "xlsx":
+          exportSql = args.sql;
+          break;
         case "csv":
         default:
           exportSql = `COPY (${args.sql}) TO '${escapedPath}' (HEADER, DELIMITER ',')`;
@@ -152,12 +162,31 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
 
       const recovery = await executeWithRecovery(
         async () => {
-          await rt.engine!.exec(exportSql);
+          let rowCount: number;
 
-          // 获取行数
-          const countSql = `SELECT COUNT(*) FROM (${args.sql}) AS _count_sub`;
-          const countResult = await rt.engine!.query(countSql);
-          const rowCount = Number(countResult.rows[0]?.[0] ?? 0);
+          if (format === "xlsx") {
+            // XLSX：DuckDB COPY TO 不支持该格式，查询结果集后组装 workbook 写出
+            const queryResult = await rt.engine!.query(args.sql);
+            const workbook = XLSX.utils.book_new();
+            const dataSheet = XLSX.utils.aoa_to_sheet([
+              queryResult.columns.map((c) => c.name),
+              ...queryResult.rows.map((row) => row.map(toCellValue)),
+            ]);
+            XLSX.utils.book_append_sheet(workbook, dataSheet, "data");
+            if (args.summary) {
+              const summaryRows = args.summary.split(/\r?\n/).map((line) => [line]);
+              XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(summaryRows), "summary");
+            }
+            XLSX.writeFile(workbook, outputPath);
+            rowCount = queryResult.rows.length;
+          } else {
+            await rt.engine!.exec(exportSql);
+
+            // 获取行数
+            const countSql = `SELECT COUNT(*) FROM (${args.sql}) AS _count_sub`;
+            const countResult = await rt.engine!.query(countSql);
+            rowCount = Number(countResult.rows[0]?.[0] ?? 0);
+          }
 
           // 获取文件大小
           let fileSize = 0;
@@ -199,4 +228,20 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
       return recoveryResultToToolResult(recovery, "export_result");
     },
   };
+}
+
+/**
+ * 单元格值归一化（xlsx 用）
+ *
+ * DuckDB getRowsJson 可能返回 bigint/Date 等非 JSON 原生值，
+ * SheetJS 单元格只接受 string/number/boolean/Date，这里统一转换。
+ */
+function toCellValue(v: unknown): string | number | boolean | Date | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v === "bigint") {
+    return Number.isSafeInteger(Number(v)) ? Number(v) : v.toString();
+  }
+  if (typeof v === "number" || typeof v === "string" || typeof v === "boolean") return v;
+  if (v instanceof Date) return v;
+  return String(v);
 }

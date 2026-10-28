@@ -1,11 +1,25 @@
 /**
  * ECharts 交互式图表 HTML 生成器
  *
- * 生成包含 ECharts CDN 的独立 HTML 文件，支持缩放、悬停、导出等交互。
+ * 生成内联 ECharts 库的离线自包含 HTML 文件（v0.15 EX-2：还 CDN 硬编码欠账，
+ * 对齐"报告离线单文件"交付原则），支持缩放、悬停、导出等交互。
  * 用于 visualize 工具的 interactive 模式。
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+/** ECharts 库源码缓存（只读一次；从依赖包 dist 内联，产物不依赖网络） */
+let echartsLibCache: string | null = null;
+
+function loadEChartsLib(): string {
+  if (echartsLibCache !== null) return echartsLibCache;
+  const req = createRequire(import.meta.url);
+  const libPath = req.resolve("echarts/dist/echarts.min.js");
+  // 防 </script> 提前闭合 HTML script 标签（JS 字符串内 <\/script 语义等价）
+  echartsLibCache = readFileSync(libPath, "utf-8").replace(/<\/script/gi, "<\\/script");
+  return echartsLibCache;
+}
 
 /** ECharts 图表类型映射 */
 type EChartsType = "bar" | "line" | "scatter" | "pie";
@@ -182,6 +196,17 @@ export function generateEChartsHtml(
   // 构建 ECharts option
   const option = buildEChartsOption(rows, columns, config.chartType, config);
 
+  // v0.15 EX-2: 内联 ECharts 库（离线自包含；库加载失败则不产出残缺 HTML）
+  let echartsLib: string;
+  try {
+    echartsLib = loadEChartsLib();
+  } catch (err) {
+    return {
+      success: false,
+      error: `Failed to load local echarts library (offline self-contained requirement): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
   // 生成 HTML
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -204,7 +229,9 @@ export function generateEChartsHtml(
   <span>${rows.length} rows · ${columns.length} columns</span>
 </div>
 <div id="chart"></div>
-<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<script>
+${echartsLib}
+</script>
 <script>
   var chart = echarts.init(document.getElementById('chart'), null, { renderer: 'canvas' });
   var option = ${JSON.stringify(JSON.stringify(option))};
@@ -219,7 +246,6 @@ export function generateEChartsHtml(
 
   // 写入 HTML 文件
   try {
-    const { writeFileSync } = require("node:fs");
     writeFileSync(outputPath, html, "utf-8");
     return { success: true, outputPath, rowCount: rows.length };
   } catch (err) {

@@ -1,6 +1,6 @@
 {
   "name": "pi-data-agent-extension",
-  "version": "0.14.4",
+  "version": "0.16.0",
   "description": "Natural-language data analysis for Pi: DuckDB querying, semantic data dictionary, analysis skills, charts, reports, and a local dashboard",
   "type": "module",
   "main": "dist/index.js",
@@ -36,6 +36,7 @@
   },
   "dependencies": {
     "@duckdb/node-api": "^1.5.4-r.1",
+    "echarts": "^5.5.0",
     "express": "^4.21.2",
     "xlsx": "^0.18.5"
   },

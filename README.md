@@ -20,10 +20,13 @@
 |------|------|
 | 数据接入 | CSV / Excel 拖进对话即建表；MySQL 只读远程、SQLite 文件经白名单 ATTACH 直查 |
 | 自然语言 → SQL | 错误自修复、查询记忆、模糊需求主动澄清 |
+| 已验证口径 | 说一句「就按这个口径」，Q→SQL 晋升为定论口径；同类问题自动沿用并标注，口径不再漂移 |
+| 默认口径与粒度 | 销售额/客单价/复购率/退货率默认口径随项目持久化，查询命中自动标注「📐 默认口径」与粒度；行均值冒充单均值会被粒度警示 |
 | 可视化 | bar / line / scatter / histogram / pie / box / heatmap 七类统计图 |
-| 报告 | 会话报告 + 正式分析报告（离线 HTML 单文件，带证据覆盖度质量门） |
+| 报告 | 会话报告 + 正式分析报告（离线 HTML 单文件，带证据覆盖度质量门）；导出 Excel |
 | Dashboard | 本地 Web 控制台：报告库、图表中心、远程表物化副本、字典与口径管理 |
 | 分析模板 | 漏斗 / 留存 cohort / A/B 检验一键跑，统计确定性计算，结果自带方法与局限 |
+| 定时报告 | 定义一次任务，按 cron 周期自动跑数出 HTML 报告入报告库，连续失败自暂停 |
 | 安全模型 | 路径白名单、SQL 黑名单分类、写操作 fail-closed 确认门 |
 
 ## 快速开始
@@ -55,6 +58,7 @@ pi-agent/
 ├── acceptance-guides/          # 验收指南（HTML）
 ├── delivery-reviews/           # 交付评审（HTML）
 ├── research/                   # 调研文档
+├── benchmarks/                 # 智能体横向对比测试集（题目/金标准/打分）
 ├── pi-data-agent-extension/    # 核心代码（扩展实现）
 ├── .pi-data-agent/             # 运行时数据（勿手动修改）
 ├── .uploads/                   # 用户上传的原始文件
@@ -124,6 +128,10 @@ pi-agent/
 | 技术选型对比 | — |
 
 **判断标准**：文档目的是"了解外部世界"（竞品、技术趋势）而非"指导本项目实现"，放这里。
+
+### `benchmarks/` — 横向对比测试集
+
+存放与同类 AI 数据分析产品横向对比的测试集：公开数据 + 分层题目与金标准 + 打分协议（四步法：准备数据 → 设定标准 → 测试打分 → 寻找方向）。每个测试集一个目录（`testset-NN-主题/`），含 `data/`、`compute_gold.py`、`gold/`、`questions.md`、`scorecard.md`。方法论见 [benchmarks/README.md](./benchmarks/README.md)。
 
 ### `pi-data-agent-extension/` — 核心代码
 

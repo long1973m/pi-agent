@@ -13,7 +13,9 @@
 - **可视化**：matplotlib 静态图（bar/line/scatter/histogram/pie/box/heatmap），Python 失败时自动回退 CSV
 - **报告**：会话报告（HTML 单文件离线自包含）+ 正式分析报告（executive/detailed，证据覆盖度质量门）
 - **Dashboard**：本地 Web 界面，浏览报告与图表中心（缩略图卡 / 数据集筛选 / 分页 / 大图预览 / 一键复制重跑）、查看本地物化副本（行数漂移、体积变化、精度提示），管理数据字典与指标口径；深浅双主题，暗色为默认
-- **外部数据库**：MySQL 远程只读连接（v0.12），SQLite 本地文件；ATTACH 架构，远程表即普通 DuckDB 表，16 个工具可复用；MySQL 全链路已真机验收（v0.14.2），远程表物化见 `materialize_remote_table`
+- **外部数据库**：MySQL 远程只读连接（v0.12），SQLite 本地文件；ATTACH 架构，远程表即普通 DuckDB 表，18 个工具可复用；MySQL 全链路已真机验收（v0.14.2），远程表物化见 `materialize_remote_table`
+- **已验证口径（v0.15）**：纠错/确认过的 Q→SQL 一键晋升为知识层资产（`verify_query`），同类问题自动沿用并标注「✓ 已验证口径」，表结构变更自动降级提示；记忆层自动沉淀纠错候选，晋升必经显式确认
+- **定时报告（v0.15）**：`schedule_report` 定义任务 + 系统 cron 调 headless `run-report.js` 周期跑数，离线 HTML 入报告库，静默期 + 连续失败自暂停，逐期对比；LLM 叙事可选（`PI_DATA_AGENT_LLM_*` 环境变量）
 
 ## 工具清单
 
@@ -35,6 +37,8 @@
 | get_table_card | 查询表卡片（用途/边界/字段含义） |
 | run_analysis_template | PM 分析模板：funnel 状态漏斗 / cohort 留存分群 / ab_test 双比例检验（确定性统计，v0.13） |
 | materialize_remote_table | 远程表物化到本地（只读复制 + 行数熔断 + 原子替换，v0.14） |
+| verify_query | 已验证口径管理（confirm 晋升 / update / revoke / list + 晋升推荐，v0.15） |
+| schedule_report | 定时报告任务（create/pause/resume/run_now/list，SELECT-only 强制 + 失败自暂停，v0.15） |
 
 ### PM 分析模板（v0.13）
 
@@ -120,13 +124,13 @@ materialize_remote_table(alias="sales", table="orders", row_limit=100000)
 ```
 pi-data-agent-extension/
 ├── src/
-│   ├── index.ts            # Extension 入口（生命周期 + 16 工具注册）
+│   ├── index.ts            # Extension 入口（生命周期 + 18 工具注册）
 │   ├── config.ts           # 配置加载（env > 项目配置 > 默认值）
 │   ├── security.ts         # SQL 安全检查（确认门 fail-closed、路径白名单）
 │   ├── persistence.ts      # 配置/字典/记忆持久化
 │   ├── error-recovery.ts   # 错误自修复
 │   ├── engine/             # DuckDB 引擎 + Python 无状态调用
-│   ├── tools/              # 16 个工具实现
+│   ├── tools/              # 18 个工具实现
 │   ├── dashboard/          # 本地 Web Dashboard（server/routes/services/middleware）
 │   ├── hooks/              # 数据字典、查询记忆、主动反问
 │   ├── navigation/         # L0 导航上下文渲染

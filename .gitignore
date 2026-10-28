@@ -21,3 +21,6 @@ vitest.config.ts.timestamp-*.mjs
 
 # WorkBuddy 工作区运行时（记忆/日志）
 .workbuddy/
+
+# benchmark 原始数据集（公开可下载，体积大；校验哈希见各 gold.json meta.sha256）
+benchmarks/*/data/

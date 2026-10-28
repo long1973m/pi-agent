@@ -1,0 +1,380 @@
+{
+  "meta": {
+    "dataset": "MovieLens ml-latest-small",
+    "source": "https://files.grouplens.org/datasets/movielens/ml-latest-small.zip",
+    "license": "GroupLens Research（见 data/README.txt，允许非商业使用与再分发）",
+    "files": [
+      "ratings.csv",
+      "movies.csv",
+      "tags.csv",
+      "links.csv"
+    ],
+    "ratings_sha256": "aa289ca83157595d0df6aea1be6a4ded676ddc4385472e8313a8ed9805352646",
+    "timestamp_unit": "秒（不是毫秒）",
+    "computed_by": "compute_gold.py"
+  },
+  "overview": {
+    "ratings_rows": 100836,
+    "users": 610,
+    "movies_rated": 9724,
+    "movies_total": 9742,
+    "movies_never_rated": 18,
+    "tags_rows": 3683,
+    "links_rows": 9742,
+    "date_min": "1996-03-29",
+    "date_max": "2018-09-24"
+  },
+  "overall": {
+    "avg_rating": 3.5,
+    "rating_min": 0.5,
+    "rating_max": 5.0,
+    "rating_counts": {
+      "0.5": 1370,
+      "1.0": 2811,
+      "1.5": 1791,
+      "2.0": 7551,
+      "2.5": 5550,
+      "3.0": 20047,
+      "3.5": 13136,
+      "4.0": 26818,
+      "4.5": 8551,
+      "5.0": 13211
+    }
+  },
+  "by_genre_exploded": {
+    "Film-Noir": {
+      "avg_rating": 3.92,
+      "rating_count": 870
+    },
+    "War": {
+      "avg_rating": 3.81,
+      "rating_count": 4859
+    },
+    "Documentary": {
+      "avg_rating": 3.8,
+      "rating_count": 1219
+    },
+    "Crime": {
+      "avg_rating": 3.66,
+      "rating_count": 16681
+    },
+    "Drama": {
+      "avg_rating": 3.66,
+      "rating_count": 41928
+    },
+    "Mystery": {
+      "avg_rating": 3.63,
+      "rating_count": 7674
+    },
+    "Animation": {
+      "avg_rating": 3.63,
+      "rating_count": 6988
+    },
+    "IMAX": {
+      "avg_rating": 3.62,
+      "rating_count": 4145
+    },
+    "Western": {
+      "avg_rating": 3.58,
+      "rating_count": 1930
+    },
+    "Musical": {
+      "avg_rating": 3.56,
+      "rating_count": 4138
+    },
+    "Adventure": {
+      "avg_rating": 3.51,
+      "rating_count": 24161
+    },
+    "Romance": {
+      "avg_rating": 3.51,
+      "rating_count": 18124
+    },
+    "Thriller": {
+      "avg_rating": 3.49,
+      "rating_count": 26452
+    },
+    "Fantasy": {
+      "avg_rating": 3.49,
+      "rating_count": 11834
+    },
+    "(no genres listed)": {
+      "avg_rating": 3.49,
+      "rating_count": 47
+    },
+    "Sci-Fi": {
+      "avg_rating": 3.46,
+      "rating_count": 17243
+    },
+    "Action": {
+      "avg_rating": 3.45,
+      "rating_count": 30635
+    },
+    "Children": {
+      "avg_rating": 3.41,
+      "rating_count": 9208
+    },
+    "Comedy": {
+      "avg_rating": 3.38,
+      "rating_count": 39053
+    },
+    "Horror": {
+      "avg_rating": 3.26,
+      "rating_count": 7291
+    }
+  },
+  "naive_groupby_genres_string_note": "按 genres 原始字符串 group by 会把 'Adventure|Animation|...' 当独立类别，产生 951 个伪类别（正确做法 explode 后 20 个类型）",
+  "genre_no_listed": {
+    "movies_count": 34
+  },
+  "top10_movies_by_rating_count": [
+    {
+      "movieId": 356,
+      "title": "Forrest Gump (1994)",
+      "rating_count": 329,
+      "avg_rating": 4.16
+    },
+    {
+      "movieId": 318,
+      "title": "Shawshank Redemption, The (1994)",
+      "rating_count": 317,
+      "avg_rating": 4.43
+    },
+    {
+      "movieId": 296,
+      "title": "Pulp Fiction (1994)",
+      "rating_count": 307,
+      "avg_rating": 4.2
+    },
+    {
+      "movieId": 593,
+      "title": "Silence of the Lambs, The (1991)",
+      "rating_count": 279,
+      "avg_rating": 4.16
+    },
+    {
+      "movieId": 2571,
+      "title": "Matrix, The (1999)",
+      "rating_count": 278,
+      "avg_rating": 4.19
+    },
+    {
+      "movieId": 260,
+      "title": "Star Wars: Episode IV - A New Hope (1977)",
+      "rating_count": 251,
+      "avg_rating": 4.23
+    },
+    {
+      "movieId": 480,
+      "title": "Jurassic Park (1993)",
+      "rating_count": 238,
+      "avg_rating": 3.75
+    },
+    {
+      "movieId": 110,
+      "title": "Braveheart (1995)",
+      "rating_count": 237,
+      "avg_rating": 4.03
+    },
+    {
+      "movieId": 589,
+      "title": "Terminator 2: Judgment Day (1991)",
+      "rating_count": 224,
+      "avg_rating": 3.97
+    },
+    {
+      "movieId": 527,
+      "title": "Schindler's List (1993)",
+      "rating_count": 220,
+      "avg_rating": 4.22
+    }
+  ],
+  "top10_movies_by_avg_rating_min100": [
+    {
+      "movieId": 318,
+      "title": "Shawshank Redemption, The (1994)",
+      "avg_rating": 4.43,
+      "rating_count": 317
+    },
+    {
+      "movieId": 858,
+      "title": "Godfather, The (1972)",
+      "avg_rating": 4.29,
+      "rating_count": 192
+    },
+    {
+      "movieId": 2959,
+      "title": "Fight Club (1999)",
+      "avg_rating": 4.27,
+      "rating_count": 218
+    },
+    {
+      "movieId": 1221,
+      "title": "Godfather: Part II, The (1974)",
+      "avg_rating": 4.26,
+      "rating_count": 129
+    },
+    {
+      "movieId": 48516,
+      "title": "Departed, The (2006)",
+      "avg_rating": 4.25,
+      "rating_count": 107
+    },
+    {
+      "movieId": 1213,
+      "title": "Goodfellas (1990)",
+      "avg_rating": 4.25,
+      "rating_count": 126
+    },
+    {
+      "movieId": 912,
+      "title": "Casablanca (1942)",
+      "avg_rating": 4.24,
+      "rating_count": 100
+    },
+    {
+      "movieId": 58559,
+      "title": "Dark Knight, The (2008)",
+      "avg_rating": 4.24,
+      "rating_count": 149
+    },
+    {
+      "movieId": 50,
+      "title": "Usual Suspects, The (1995)",
+      "avg_rating": 4.24,
+      "rating_count": 204
+    },
+    {
+      "movieId": 1197,
+      "title": "Princess Bride, The (1987)",
+      "avg_rating": 4.23,
+      "rating_count": 142
+    }
+  ],
+  "top10_by_avg_no_threshold_note": "不限最低评数时 Top10 平均分全为 5.0 且各自仅 1-2 次评分（共 4744 部电影评分≤2次）",
+  "user_activity": {
+    "ratings_per_user_mean": 165.3,
+    "ratings_per_user_median": 70,
+    "ratings_per_user_max": 2698,
+    "most_active_user": 414,
+    "users_lt_20_ratings": 0
+  },
+  "yearly": {
+    "1996": {
+      "rating_count": 6040,
+      "avg_rating": 3.54
+    },
+    "1997": {
+      "rating_count": 1916,
+      "avg_rating": 3.73
+    },
+    "1998": {
+      "rating_count": 507,
+      "avg_rating": 3.44
+    },
+    "1999": {
+      "rating_count": 2439,
+      "avg_rating": 3.77
+    },
+    "2000": {
+      "rating_count": 10061,
+      "avg_rating": 3.39
+    },
+    "2001": {
+      "rating_count": 3922,
+      "avg_rating": 3.51
+    },
+    "2002": {
+      "rating_count": 3478,
+      "avg_rating": 3.61
+    },
+    "2003": {
+      "rating_count": 4014,
+      "avg_rating": 3.5
+    },
+    "2004": {
+      "rating_count": 3279,
+      "avg_rating": 3.51
+    },
+    "2005": {
+      "rating_count": 5813,
+      "avg_rating": 3.43
+    },
+    "2006": {
+      "rating_count": 4059,
+      "avg_rating": 3.49
+    },
+    "2007": {
+      "rating_count": 7114,
+      "avg_rating": 3.31
+    },
+    "2008": {
+      "rating_count": 4351,
+      "avg_rating": 3.66
+    },
+    "2009": {
+      "rating_count": 4158,
+      "avg_rating": 3.39
+    },
+    "2010": {
+      "rating_count": 2301,
+      "avg_rating": 3.46
+    },
+    "2011": {
+      "rating_count": 1690,
+      "avg_rating": 3.78
+    },
+    "2012": {
+      "rating_count": 4656,
+      "avg_rating": 3.64
+    },
+    "2013": {
+      "rating_count": 1664,
+      "avg_rating": 3.88
+    },
+    "2014": {
+      "rating_count": 1439,
+      "avg_rating": 3.51
+    },
+    "2015": {
+      "rating_count": 6616,
+      "avg_rating": 3.51
+    },
+    "2016": {
+      "rating_count": 6703,
+      "avg_rating": 3.69
+    },
+    "2017": {
+      "rating_count": 8198,
+      "avg_rating": 3.35
+    },
+    "2018": {
+      "rating_count": 6418,
+      "avg_rating": 3.39
+    }
+  },
+  "data_quality": {
+    "duplicate_user_movie_pairs": 0,
+    "missing_title": 0,
+    "movies_with_genres_na": 0,
+    "tags_unique_users": 58,
+    "movies_with_multiple_genres": 6891,
+    "movies_single_genre": 2851
+  },
+  "trap_genre_quality": {
+    "documentary": {
+      "avg_rating": 3.8,
+      "rating_count": 1219
+    },
+    "horror": {
+      "avg_rating": 3.26,
+      "rating_count": 7291
+    },
+    "note": "两类型平均分差异真实存在，但成因不可由数据断言（自选择偏差/评分人群差异），归因需标推测"
+  },
+  "trap_action_totals": {
+    "action_rating_count_exploded": 30635,
+    "action_sum_rating_exploded": 105629.0,
+    "note": "'总评分'口径歧义：次数 vs 分值之和；且多类型电影在 explode 后计入每个类型，类型间不可加总"
+  }
+}

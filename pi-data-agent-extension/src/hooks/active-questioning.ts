@@ -63,6 +63,23 @@ const TIME_AMBIGUOUS_PATTERNS_INTENT = [
   /上周|last week|这周|this week/,
 ];
 
+/** v0.16 DC-5: 明确度量词（销售额/总数/平均/占比/多少/几个 等，命中即视为指标明确） */
+const EXPLICIT_METRIC_WORDS =
+  /销售额|总数|总和|总金额|平均|均值|占比|比例|百分比|多少|几个|数量|个数|件数|人数|均价|\b(total|average|avg|count|sum|ratio|percentage|how many|how much)\b/i;
+
+/** v0.16 DC-5: 明确对象（这份数据/某表/某字段等可指认对象） */
+const EXPLICIT_OBJECT_PATTERN =
+  /(这份|这个|该|这些|当前|上述)(的)?(数据|数据集|表|表格|文件)|[\w一-龥]+\s*(表|字段|列)|`[^`]+`|\b(this|the|current|given)\s+(dataset|data|table|file)s?\b/i;
+
+/**
+ * v0.16 DC-5: 明确度量词 + 明确对象 → 豁免澄清拦截。
+ * 只豁免 Level 2/3/4（维度缺失、模糊关键词、SQL 兜底）；
+ * Level 1 开放式表达（'分析一下'）仍一票触发（现行为不回退）。
+ */
+export function hasExplicitMetricAndObject(userIntent: string): boolean {
+  return EXPLICIT_METRIC_WORDS.test(userIntent) && EXPLICIT_OBJECT_PATTERN.test(userIntent);
+}
+
 /**
  * 检测 user_intent 是否明确指定了分析目标、指标、维度或时间范围
  * 返回未指定的维度列表
@@ -126,6 +143,13 @@ export function detectAmbiguity(
       // 一票触发，直接返回
       return buildAmbiguityResult(reasons, "open_ended");
     }
+  }
+
+  // ========== Level 1.5: v0.16 DC-5 明确度量词 + 明确对象 → 豁免澄清拦截 ==========
+  // 例："这份数据的总销售额是多少"——指标与对象都明确，维度缺失类反问属误拦。
+  // 开放式表达仍在上方一票触发（'分析一下'不因带度量词而放行）。
+  if (hasExplicitMetricAndObject(userIntent)) {
+    return { isAmbiguous: false, reasons: [] };
   }
 
   // ========== Level 2: 用户意图维度缺失 ==========

@@ -12,6 +12,7 @@ import type { DataDictionaryManager } from "../hooks/data-dictionary.js";
 import type { QueryMemoryManager } from "../hooks/query-memory.js";
 import type { TableCardStore } from "../table-cards/store.js";
 import type { L2DeliveredState } from "../hooks/l2-injection.js";
+import type { VerifiedQueriesManager } from "../hooks/verified-queries.js";
 import { maskPII } from "../pii-guard.js";
 
 /** 工具运行时上下文 */
@@ -29,6 +30,8 @@ export interface ToolContext {
   callLLM?: (prompt: string, systemPrompt?: string) => Promise<string>;
   /** v0.13 L2-1: 语义附注已交付清单（session 级；缺失时 L2 完全静默，兼容既有测试桩） */
   l2State?: L2DeliveredState;
+  /** v0.15 VQ-1: 已验证查询管理器（知识层；缺失时命中注入静默，兼容既有测试桩） */
+  verifiedQueries?: VerifiedQueriesManager;
 }
 
 /** 工具注册参数 */

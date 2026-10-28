@@ -141,6 +141,13 @@ export class QueryMemoryManager {
     }
 
     // 新建 entry
+    // v0.15 VQ-4：同问法、不同 SQL 的修正版自动打 corrected 标记（纠错候选，
+    // 仍是记忆层线索；晋升为知识层必须经 verify_query 显式确认，spec 安全红线 2）
+    const questionKey = params.naturalLanguageQuery.trim().toLowerCase();
+    const priorByQuestion = this.memory.entries.find(
+      (e) => e.naturalLanguageQuery.trim().toLowerCase() === questionKey && normalizeSql(e.sql) !== normalizedInputSql
+    );
+
     const entry: QueryMemoryEntry = {
       id: `qm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       naturalLanguageQuery: params.naturalLanguageQuery,
@@ -150,6 +157,8 @@ export class QueryMemoryManager {
       useCount: 1,
       success: true,
       resultSummary: params.resultSummary,
+      corrected: priorByQuestion ? true : undefined,
+      previousSql: priorByQuestion?.sql,
     };
 
     this.memory.entries.push(entry);

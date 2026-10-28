@@ -2047,7 +2047,9 @@
             <p class="empty-state">暂无指标定义。定义常用指标的计算规则（如 GMV = 已支付订单金额求和），Agent 写 SQL 时会自动遵守。</p>
             <div style="text-align:center;margin-top:16px">
               <button class="btn" onclick="MetricsModule.showCreateForm()">新建指标</button>
-            </div>`;
+            </div>
+            <div id="verified-queries-content" style="margin-top:24px"></div>`;
+          VerifiedQueriesModule.load();
           return;
         }
 
@@ -2085,9 +2087,11 @@
             </div>
           </div>` : ""}
 
-          <div id="metrics-form-area" style="margin-top:16px"></div>`;
+          <div id="metrics-form-area" style="margin-top:16px"></div>
+          <div id="verified-queries-content" style="margin-top:24px"></div>`;
 
         document.getElementById("metrics-content").innerHTML = html;
+        VerifiedQueriesModule.load();
       } catch (err) {
         showError("metrics-content", `加载失败: ${err.message}`);
       }
@@ -2317,6 +2321,78 @@
         } else {
           showToast(msg, "error");
         }
+      }
+    },
+  };
+
+  // ========================================================================
+  // Module: 已验证查询（v0.15 VQ-6：口径管理页最小管理面，spec D-2）
+  //   只读列表 + 启用/停用 + 删除；编辑不进前端，走对话 verify_query
+  // ========================================================================
+
+  const VerifiedQueriesModule = {
+    verified: [],
+
+    async load() {
+      const el = document.getElementById("verified-queries-content");
+      if (!el) return;
+      try {
+        const res = await api.fetch("/verified-queries");
+        this.verified = res.data?.verified || [];
+        el.innerHTML = this.render();
+      } catch (err) {
+        el.innerHTML = `<p class="empty-state">已验证查询加载失败: ${escapeHtml(err.message)}</p>`;
+      }
+    },
+
+    render() {
+      const rows = this.verified.length === 0
+        ? '<p class="empty-state">暂无已验证口径。对话中说「就按这个口径」即可把 Q→SQL 晋升为定论口径，后续同类问题自动沿用。</p>'
+        : this.verified.map((e) => `
+          <div class="card">
+            <div class="card-title" style="font-size:13px">${escapeHtml(e.question)}</div>
+            <div style="margin-top:2px;color:var(--ink);font-size:12px;font-family:var(--font-mono,monospace);white-space:pre-wrap;word-break:break-all">${escapeHtml(e.sql)}</div>
+            ${e.note ? `<div style="margin-top:2px;font-size:11px;color:var(--muted)">口径备注: ${escapeHtml(e.note)}</div>` : ""}
+            <div class="card-meta">
+              <span class="tag ${e.enabled ? "status-user-confirmed" : "status-ai-guessed"}">${e.enabled ? "启用" : "停用"}</span>
+              <span style="font-size:11px;color:var(--muted)">命中 ${e.hitCount} 次｜${formatDate(e.verifiedAt)} 由 ${escapeHtml(e.verifiedBy)} 确认</span>
+              <span style="margin-left:auto;display:flex;gap:6px">
+                <button class="btn btn-sm btn-ghost" onclick="VerifiedQueriesModule.toggle('${e.id}', ${!e.enabled})">${e.enabled ? "停用" : "启用"}</button>
+                <button class="btn btn-sm btn-danger" onclick="VerifiedQueriesModule.revoke('${e.id}')">删除</button>
+              </span>
+            </div>
+          </div>`).join("");
+
+      return `
+        <div>
+          <div style="display:flex;gap:8px;margin-bottom:12px;align-items:center">
+            <strong style="font-size:13px">已验证查询（知识层）</strong>
+            <span class="count-badge">${this.verified.length}</span>
+            <span style="color:var(--muted);font-size:12px">命中后自动沿用并标注「已验证口径」；修改口径请在对话中用 verify_query</span>
+          </div>
+          ${rows}
+        </div>`;
+    },
+
+    async toggle(id, enabled) {
+      try {
+        await api.fetch(`/verified-queries/${id}/toggle`, { method: "POST", body: JSON.stringify({ enabled }) });
+        showToast(enabled ? "已启用" : "已停用", "success");
+        await this.load();
+      } catch (err) {
+        showToast(`失败: ${err.message}`, "error");
+      }
+    },
+
+    async revoke(id) {
+      const ok = await showConfirm("删除该已验证口径？后续同类问题不再自动沿用。", { title: "删除已验证口径", confirmText: "删除" });
+      if (!ok) return;
+      try {
+        await api.fetch(`/verified-queries/${id}`, { method: "DELETE" });
+        showToast("已删除", "success");
+        await this.load();
+      } catch (err) {
+        showToast(`失败: ${err.message}`, "error");
       }
     },
   };

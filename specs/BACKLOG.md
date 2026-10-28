@@ -12,13 +12,16 @@
 | 冷历史 embedding 召回 | v0.2 §1.3（v0.3 再推） | 未开始 | 查询记忆规模未到阈值；建议规模超千条后再评估 |
 | 本地模型支持（Ollama） | 初版 EXECUTION_SPEC §推迟表（v0.3+） | 未开始 | LLM 调用已收敛到 llm/call-llm.ts，可在此层扩展 |
 | ML Skill（细粒度拆分） | 初版 EXECUTION_SPEC §推迟表（v0.4+）；v0.2 拆为 statistical-analysis / database-analysis Skill | 未开始 | 依赖 Python 环境标准化（见 requirements 版本钉死冲突问题） |
-| 交互式 HTML 图表 | v0.2 §1.3 | 部分交付（echarts-template） | 🔴 ECharts CDN 硬编码 `echarts-template.ts:207`，与"离线自包含"交付原则矛盾，需本地化或内联 |
-| Query Recipe / 语义查询资产 | v0.7 §Deferred | 未开始（v0.13 实施时撤除"历史样例附注"轻量版：L0 Query Memory 注入已覆盖轻量召回） | 检索、验证、失效与晋升状态机待真实需求与 L2 效果评估后设计（v0.13-EXECUTION_SPEC.md §8） |
-| 从 SQL 历史自动晋升查询资产 | v0.7 §Deferred | 未开始 | 依赖 Query Recipe 状态机 |
-| 自动周期报告 | v0.7 §Deferred | 未开始 | 需要调度、数据刷新和时间窗口语义 |
-| 多报告对比 | v0.6 §Deferred（v0.5 已提"真正的多会话实时对比"） | 未开始 | 需要统一分析产物模型和差异算法 |
-| PDF / Excel 导出 | v0.7（打印导出要求）；v0.11 §11.2 | 未开始 | 报告当前为 HTML 单文件；打印样式 v0.7 已预留（无导航/调试控件） |
-| 跨会话记忆共享 | v0.11 §11.2 | 未开始 | 当前 query-memory / 口径已按 project 层持久化，缺主动跨会话共享语义 |
+| 交互式 HTML 图表 | v0.2 §1.3 | **ECharts 欠账已还（v0.15）** | CDN 硬编码已改 `echarts` 依赖 dist 内联进 HTML（离线自包含，`</script>` 转义防截断），见 v0.15-EXECUTION_SPEC §11 S2 |
+| Query Recipe / 语义查询资产 | v0.7 §Deferred | **已交付（v0.15，verified-queries）** | 知识层 `verified-queries.json` + 命中复用 + ✅ 标注 + 漂移降级；与 query-memory 两层模型见 v0.15 spec D-1 |
+| 从 SQL 历史自动晋升查询资产 | v0.7 §Deferred | **部分交付（v0.15）** | 纠错候选（corrected）自动入记忆层 + 晋升推荐清单 + `verify_query` 一键显式晋升；**刻意不做零确认自动晋升**（错误口径入库比不入库更危险，竞品同构人审入库） |
+| 自动周期报告 | v0.7 §Deferred | **已交付（v0.15，schedule_report）** | headless `run-report.js` + cron 指引/确认门写入 + 静默期 + 连续失败自暂停 + 逐期行数对比；LLM 叙事走 env 凭证可选（PI_DATA_AGENT_LLM_*） |
+| 多报告对比 | v0.6 §Deferred（v0.5 已提"真正的多会话实时对比"） | 部分（v0.15 定时报告逐期行数对比） | 真正的多会话对比仍需统一分析产物模型和差异算法 |
+| PDF / Excel 导出 | v0.7（打印导出要求）；v0.11 §11.2 | **Excel 已交付（v0.15）；PDF 推延** | PDF 需离线 headless HTML 渲染器（Chromium 系依赖），与"轻量本地工具"定位冲突；打印样式仍可用作人工出口。有真实需求时再评估轻量渲染方案 |
+| 跨会话记忆共享 | v0.11 §11.2 | 部分（v0.15 开场摘要） | 新会话注入项目级 Top-5 已验证口径摘要与使用规则；更完整的共享语义待需求 |
+| 默认口径与粒度治理 | v0.16（testset-01/02 失分面驱动） | **已交付（v0.16，DC-1/2/3/5）** | metrics.json `kind:"default-caliber"` 种子（granularity/分母/含退货）幂等入库 + query_data 📐 标注 + 粒度警示不拦截 + 澄清误拦豁免（明确度量词+明确对象）；验收门 testset-01 重跑待 pi 端点恢复 |
+| 归因标注（因果结论无证据标「推测」） | v0.16 DC-4（P1） | 未开始 | testset-01 Q8/Q9 编造归因驱动；检测词表宁缺勿滥，先高精度因果连接词 |
+| load_data xlsx 混合日期自动兜底 | v0.16 DC-6（P1） | 未开始 | read_options 日期逃生口自动化：读取失败自动按 VARCHAR 重试并注明 CAST 提示 |
 | Dashboard 内直接执行任意 SQL | v0.6 §Deferred | 未开始 | 会改变现有安全模型，需单独设计权限与资源限制 |
 | Agent 实时思考/工具调用流 | v0.6 §Deferred | 未开始 | 需要 Agent 进程通信或 WebSocket |
 | 多用户、账号和远程访问 | v0.6 §Deferred | 未开始 | 当前定位为本地个人工具 |

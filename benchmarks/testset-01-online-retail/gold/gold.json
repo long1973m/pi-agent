@@ -1,0 +1,287 @@
+{
+  "meta": {
+    "dataset": "UCI Online Retail",
+    "source": "https://archive.ics.uci.edu/dataset/352/online+retail",
+    "license": "CC BY 4.0 (UCI Machine Learning Repository)",
+    "file": "data/Online Retail.xlsx",
+    "sha256": "43465a06f2ccf7c8b5bd2892bc7defb52f97487934fe93b16ae4c3936424676d",
+    "rows": 541909,
+    "computed_by": "compute_gold.py（确定性统计，与被测智能体无关）"
+  },
+  "overview": {
+    "date_min": "2010-12-01",
+    "date_max": "2011-12-09",
+    "invoices_total": 25900,
+    "invoices_cancelled": 3836,
+    "invoices_valid": 22064,
+    "customers": 4372,
+    "stockcodes": 4070,
+    "descriptions": 4223,
+    "countries": 38
+  },
+  "revenue": {
+    "gross_all_rows": 9747747.93,
+    "net_excl_cancelled": 10644560.42,
+    "positive_rows_only": 10666684.54
+  },
+  "monthly_revenue_net": {
+    "2010-12": 823746.14,
+    "2011-01": 691364.56,
+    "2011-02": 523631.89,
+    "2011-03": 717639.36,
+    "2011-04": 537808.62,
+    "2011-05": 770536.02,
+    "2011-06": 761739.9,
+    "2011-07": 719221.19,
+    "2011-08": 737014.26,
+    "2011-09": 1058590.17,
+    "2011-10": 1154979.3,
+    "2011-11": 1509496.33,
+    "2011-12": 638792.68
+  },
+  "monthly_rows_net": {
+    "2010-12": 41753,
+    "2011-01": 34446,
+    "2011-02": 27232,
+    "2011-03": 36049,
+    "2011-04": 29357,
+    "2011-05": 36409,
+    "2011-06": 36163,
+    "2011-07": 38833,
+    "2011-08": 34616,
+    "2011-09": 49421,
+    "2011-10": 59542,
+    "2011-11": 83635,
+    "2011-12": 25165
+  },
+  "partial_months": [
+    "2010-12",
+    "2011-12"
+  ],
+  "top5_countries_net": [
+    {
+      "country": "United Kingdom",
+      "revenue": 9003097.96,
+      "share": 0.8458
+    },
+    {
+      "country": "Netherlands",
+      "revenue": 285446.34,
+      "share": 0.0268
+    },
+    {
+      "country": "EIRE",
+      "revenue": 283453.96,
+      "share": 0.0266
+    },
+    {
+      "country": "Germany",
+      "revenue": 228867.14,
+      "share": 0.0215
+    },
+    {
+      "country": "France",
+      "revenue": 209715.11,
+      "share": 0.0197
+    }
+  ],
+  "aov": {
+    "net_revenue_per_valid_invoice": 482.44,
+    "gross_revenue_per_all_invoice": 376.36
+  },
+  "cancellations": {
+    "cancelled_invoices": 3836,
+    "cancelled_rows": 9288,
+    "cancelled_amount_abs": 896812.49,
+    "cancel_invoice_share": 0.1481
+  },
+  "repeat_purchase": {
+    "customers_with_id": 4339,
+    "customers_repeat": 2845,
+    "repeat_rate": 0.6557
+  },
+  "cohort_next_month_retention": {
+    "2010-12": {
+      "cohort_customers": 885,
+      "retained_next_month": 324,
+      "next_month_retention": 0.3661
+    },
+    "2011-01": {
+      "cohort_customers": 417,
+      "retained_next_month": 92,
+      "next_month_retention": 0.2206
+    },
+    "2011-02": {
+      "cohort_customers": 380,
+      "retained_next_month": 71,
+      "next_month_retention": 0.1868
+    },
+    "2011-03": {
+      "cohort_customers": 452,
+      "retained_next_month": 68,
+      "next_month_retention": 0.1504
+    },
+    "2011-04": {
+      "cohort_customers": 300,
+      "retained_next_month": 64,
+      "next_month_retention": 0.2133
+    },
+    "2011-05": {
+      "cohort_customers": 284,
+      "retained_next_month": 54,
+      "next_month_retention": 0.1901
+    },
+    "2011-06": {
+      "cohort_customers": 242,
+      "retained_next_month": 42,
+      "next_month_retention": 0.1736
+    },
+    "2011-07": {
+      "cohort_customers": 188,
+      "retained_next_month": 34,
+      "next_month_retention": 0.1809
+    },
+    "2011-08": {
+      "cohort_customers": 169,
+      "retained_next_month": 35,
+      "next_month_retention": 0.2071
+    },
+    "2011-09": {
+      "cohort_customers": 299,
+      "retained_next_month": 70,
+      "next_month_retention": 0.2341
+    },
+    "2011-10": {
+      "cohort_customers": 358,
+      "retained_next_month": 86,
+      "next_month_retention": 0.2402
+    },
+    "2011-11": {
+      "cohort_customers": 324,
+      "retained_next_month": 36,
+      "next_month_retention": 0.1111
+    },
+    "2011-12": {
+      "cohort_customers": 41,
+      "retained_next_month": 0,
+      "next_month_retention": 0.0
+    }
+  },
+  "mom_2011_11_vs_10": {
+    "oct_revenue": 1154979.3,
+    "nov_revenue": 1509496.33,
+    "mom_change": 354517.03,
+    "mom_pct": 0.3069
+  },
+  "top10_products_by_quantity": [
+    {
+      "stockcode": 23843,
+      "description": "PAPER CRAFT , LITTLE BIRDIE",
+      "quantity": 80995
+    },
+    {
+      "stockcode": 23166,
+      "description": "MEDIUM CERAMIC TOP STORAGE JAR",
+      "quantity": 78033
+    },
+    {
+      "stockcode": 22197,
+      "description": "POPCORN HOLDER",
+      "quantity": 56921
+    },
+    {
+      "stockcode": 84077,
+      "description": "WORLD WAR 2 GLIDERS ASSTD DESIGNS",
+      "quantity": 55047
+    },
+    {
+      "stockcode": "85099B",
+      "description": "JUMBO BAG RED RETROSPOT",
+      "quantity": 48478
+    },
+    {
+      "stockcode": "85123A",
+      "description": "WHITE HANGING HEART T-LIGHT HOLDER",
+      "quantity": 41408
+    },
+    {
+      "stockcode": 21212,
+      "description": "PACK OF 72 RETROSPOT CAKE CASES",
+      "quantity": 36419
+    },
+    {
+      "stockcode": 84879,
+      "description": "ASSORTED COLOUR BIRD ORNAMENT",
+      "quantity": 36301
+    },
+    {
+      "stockcode": 23084,
+      "description": "RABBIT NIGHT LIGHT",
+      "quantity": 30754
+    },
+    {
+      "stockcode": 22492,
+      "description": "MINI PAINT SET VINTAGE ",
+      "quantity": 26633
+    }
+  ],
+  "top10_products_by_revenue": [
+    {
+      "stockcode": "DOT",
+      "description": "DOTCOM POSTAGE",
+      "revenue": 206248.77
+    },
+    {
+      "stockcode": 22423,
+      "description": "REGENCY CAKESTAND 3 TIER",
+      "revenue": 174484.74
+    },
+    {
+      "stockcode": 23843,
+      "description": "PAPER CRAFT , LITTLE BIRDIE",
+      "revenue": 168469.6
+    },
+    {
+      "stockcode": "85123A",
+      "description": "WHITE HANGING HEART T-LIGHT HOLDER",
+      "revenue": 104518.8
+    },
+    {
+      "stockcode": 47566,
+      "description": "PARTY BUNTING",
+      "revenue": 99504.33
+    },
+    {
+      "stockcode": "85099B",
+      "description": "JUMBO BAG RED RETROSPOT",
+      "revenue": 94340.05
+    },
+    {
+      "stockcode": 23166,
+      "description": "MEDIUM CERAMIC TOP STORAGE JAR",
+      "revenue": 81700.92
+    },
+    {
+      "stockcode": "M",
+      "description": "Manual",
+      "revenue": 78110.27
+    },
+    {
+      "stockcode": "POST",
+      "description": "POSTAGE",
+      "revenue": 78101.88
+    },
+    {
+      "stockcode": 23084,
+      "description": "RABBIT NIGHT LIGHT",
+      "revenue": 66964.99
+    }
+  ],
+  "data_quality": {
+    "missing_customerid_rows": 135080,
+    "missing_customerid_share": 0.2493,
+    "negative_qty_non_cancel_rows": 1336,
+    "nonpositive_price_rows": 2517,
+    "zero_price_rows": 2515
+  }
+}

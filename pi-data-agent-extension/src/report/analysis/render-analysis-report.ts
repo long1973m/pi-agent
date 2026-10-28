@@ -539,13 +539,16 @@ export function renderAnalysisReport(
   // 10. Limitations
   htmlParts.push(renderLimitations(draft, evidence));
 
-  // 11. Appendix
+  // 11. TR-1 可信链路（固定四段式：口径来源 → SQL → 数字溯源 → 局限）
+  htmlParts.push(renderTrustChain(evidence));
+
+  // 12. Appendix
   htmlParts.push(renderAppendix(evidence, sourceSessionId, sourceSessionReportId));
 
-  // 12. Footer
+  // 13. Footer
   htmlParts.push(renderFooter());
 
-  // 13. Body 结束
+  // 14. Body 结束
   htmlParts.push('</div></body></html>');
 
   const html = htmlParts.join("\n");
@@ -625,6 +628,7 @@ function renderToc(draft: AnalysisReportDraft): string {
   if (draft.sections.length > 0) items.push('<a href="#findings">关键发现</a>');
   if (draft.recommendations.length > 0) items.push('<a href="#recommendations">行动建议</a>');
   items.push('<a href="#limitations">风险与限制</a>');
+  items.push('<a href="#trust-chain">可信链路</a>');
   items.push('<a href="#appendix">附录</a>');
 
   return `
@@ -859,26 +863,78 @@ function renderAppendix(
 </details>`);
   }
 
-  // 核心 SQL
-  if (evidence.queries.length > 0) {
-    const sqlBlocks = evidence.queries
+  // Session Report 链接
+  if (sourceSessionReportId) {
+    parts.push(`
+<details>
+  <summary>来源 Session Report</summary>
+  <div class="appendix-content">
+    <p>Session Report ID: <code>${esc(sourceSessionReportId)}</code></p>
+    <p>Session ID: <code>${esc(sourceSessionId)}</code></p>
+  </div>
+</details>`);
+  }
+
+  return `
+<section id="appendix" class="report-section appendix-section">
+  <h2 class="section-heading">附录</h2>
+  ${parts.join("\n")}
+</section>`;
+}
+
+// ============================================================================
+// TR-1 可信链路（固定四段式：口径来源 → SQL → 数字溯源 → 局限）
+// ============================================================================
+
+/**
+ * 渲染固定四段式「可信链路」区块
+ *
+ * 产品要求：报告固定展示「口径来源 → SQL → 数字溯源 → 局限」链路。
+ * 数据全部来自 Evidence Package（metrics/dictionary/queries/findings/limitations），
+ * 四段始终渲染（数据为空时展示空态），复用附录的折叠视觉（details/summary/appendix-content）。
+ */
+function renderTrustChain(evidence: EvidencePackage): string {
+  return `
+<section id="trust-chain" class="report-section appendix-section">
+  <h2 class="section-heading">可信链路：口径来源 → SQL → 数字溯源 → 局限</h2>
+  ${renderChainSegment("① 口径来源", renderChainCaliber(evidence))}
+  ${renderChainSegment("② SQL — 核心 SQL", renderChainSql(evidence))}
+  ${renderChainSegment("③ 数字溯源", renderChainTrace(evidence))}
+  ${renderChainSegment("④ 局限", renderChainLimitations(evidence))}
+</section>`;
+}
+
+/** 单段包装（open：链路区块固定展开展示） */
+function renderChainSegment(label: string, bodyHtml: string): string {
+  return `
+<details open>
+  <summary>${label}</summary>
+  <div class="appendix-content">${bodyHtml}</div>
+</details>`;
+}
+
+/** ① 口径来源：口径定义 + 字段口径字典（原附录两块的合并） */
+function renderChainCaliber(evidence: EvidencePackage): string {
+  const parts: string[] = [];
+
+  if (evidence.metrics.length > 0) {
+    const metricRows = evidence.metrics
       .map(
-        (q) => `
-    <div>
-      <div class="sql-label">${esc(q.id)} — ${esc(q.naturalLanguageQuery.slice(0, 60))}</div>
-      <pre class="sql-block">${esc(q.sql)}</pre>
-    </div>`
+        (m) => `<tr>
+  <td>${esc(m.name)}</td>
+  <td>${esc(m.definition)}</td>
+  <td>${esc(m.confirmedAt)}</td>
+</tr>`
       )
       .join("\n");
 
     parts.push(`
-<details>
-  <summary>核心 SQL（${evidence.queries.length} 条查询）</summary>
-  <div class="appendix-content">${sqlBlocks}</div>
-</details>`);
+    <table class="caliber-table">
+      <thead><tr><th>口径</th><th>定义</th><th>确认时间</th></tr></thead>
+      <tbody>${metricRows}</tbody>
+    </table>`);
   }
 
-  // 字段口径（字典）
   if (evidence.dictionary.length > 0) {
     const dictBlocks = evidence.dictionary
       .map(
@@ -904,54 +960,87 @@ function renderAppendix(
       )
       .join("\n");
 
-    parts.push(`
-<details>
-  <summary>字段口径字典（${evidence.dictionary.length} 张表）</summary>
-  <div class="appendix-content">${dictBlocks}</div>
-</details>`);
+    parts.push(dictBlocks);
   }
 
-  // 口径定义
-  if (evidence.metrics.length > 0) {
-    const metricRows = evidence.metrics
+  if (parts.length === 0) {
+    parts.push(`<p class="chart-unavailable">暂无已确认口径与字段字典。</p>`);
+  }
+
+  return parts.join("\n");
+}
+
+/** ② SQL：核心 SQL（原附录核心 SQL 块） */
+function renderChainSql(evidence: EvidencePackage): string {
+  if (evidence.queries.length === 0) {
+    return `<p class="chart-unavailable">暂无查询 SQL。</p>`;
+  }
+
+  return evidence.queries
+    .map(
+      (q) => `
+    <div>
+      <div class="sql-label">${esc(q.id)} — ${esc(q.naturalLanguageQuery.slice(0, 60))}</div>
+      <pre class="sql-block">${esc(q.sql)}</pre>
+    </div>`
+    )
+    .join("\n");
+}
+
+/** ③ 数字溯源：结果摘要（数字出处）+ 结论 → 证据引用映射 */
+function renderChainTrace(evidence: EvidencePackage): string {
+  const parts: string[] = [];
+
+  if (evidence.queries.length > 0) {
+    const traceRows = evidence.queries
       .map(
-        (m) => `<tr>
-  <td>${esc(m.name)}</td>
-  <td>${esc(m.definition)}</td>
-  <td>${esc(m.confirmedAt)}</td>
+        (q) => `<tr>
+  <td>${esc(q.id)} — ${esc(q.naturalLanguageQuery.slice(0, 60))}</td>
+  <td>${esc(String(q.rowCount))}</td>
+  <td>${esc(q.resultSummary).replace(/\n/g, "<br>")}</td>
 </tr>`
       )
       .join("\n");
 
     parts.push(`
-<details>
-  <summary>口径定义（${evidence.metrics.length} 条）</summary>
-  <div class="appendix-content">
     <table class="caliber-table">
-      <thead><tr><th>口径</th><th>定义</th><th>确认时间</th></tr></thead>
-      <tbody>${metricRows}</tbody>
-    </table>
-  </div>
-</details>`);
+      <thead><tr><th>来源查询</th><th>行数</th><th>数字出处（结果摘要）</th></tr></thead>
+      <tbody>${traceRows}</tbody>
+    </table>`);
   }
 
-  // Session Report 链接
-  if (sourceSessionReportId) {
+  if (evidence.findings.length > 0) {
+    const traceLines = evidence.findings
+      .map((f) => {
+        const refs = [...f.resultRefs, ...f.queryRefs, ...f.chartRefs, ...f.metricRefs];
+        return `<li>${esc(f.statement.slice(0, 120))} → ${refs.length > 0 ? esc(refs.join("、")) : "无引用"}</li>`;
+      })
+      .join("\n");
+
     parts.push(`
-<details>
-  <summary>来源 Session Report</summary>
-  <div class="appendix-content">
-    <p>Session Report ID: <code>${esc(sourceSessionReportId)}</code></p>
-    <p>Session ID: <code>${esc(sourceSessionId)}</code></p>
-  </div>
-</details>`);
+    <p><strong>结论溯源：</strong></p>
+    <ul class="limitation-list">${traceLines}</ul>`);
+  }
+
+  if (parts.length === 0) {
+    parts.push(`<p class="chart-unavailable">暂无数字溯源记录。</p>`);
+  }
+
+  return parts.join("\n");
+}
+
+/** ④ 局限：Evidence Package 中的数据局限 */
+function renderChainLimitations(evidence: EvidencePackage): string {
+  if (evidence.limitations.length === 0) {
+    return `<p class="chart-unavailable">未识别数据局限。</p>`;
   }
 
   return `
-<section id="appendix" class="report-section appendix-section">
-  <h2 class="section-heading">附录</h2>
-  ${parts.join("\n")}
-</section>`;
+    <ul class="limitation-list">
+      ${evidence.limitations
+        .map((l) => `<li>[${esc(l.severity.toUpperCase())}] ${esc(l.description)}</li>`)
+        .join("\n")}
+    </ul>`;
 }
 
 function renderFooter(): string {

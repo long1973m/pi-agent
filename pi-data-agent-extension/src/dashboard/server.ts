@@ -40,6 +40,7 @@ import { createChartsRouter } from "./routes/charts.js";
 import { createMaterializationsRouter } from "./routes/materializations.js";
 import { createSqlHistoryRouter } from "./routes/sql-history.js";
 import { createMetricsRouter } from "./routes/metrics.js";
+import { createVerifiedQueriesRouter } from "./routes/verified-queries.js";
 import { createUploadRouter } from "./routes/upload.js";
 import { createTableCardsRouter } from "./routes/table-cards.js";
 import { createConnectionsRouter } from "./routes/connections.js";
@@ -149,6 +150,7 @@ export async function createDashboardServer(
   app.use(createMaterializationsRouter(deps));
   app.use(createSqlHistoryRouter(deps));
   app.use(createMetricsRouter(deps));
+  app.use(createVerifiedQueriesRouter(deps));
   app.use(createTableCardsRouter(deps));
 
   // ======== 静态资源（开发模式禁用缓存） ========

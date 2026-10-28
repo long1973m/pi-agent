@@ -11,7 +11,16 @@ import type { ToolContext, ToolRegisterParams } from "./tool-context.js";
 import { formatQueryResult } from "./tool-context.js";
 import { executeWithRecovery, recoveryResultToToolResult } from "../error-recovery.js";
 import { resolveConfirmGate } from "../security.js";
-import { buildSemanticNoteFromRuntime } from "../hooks/l2-injection.js";
+import { buildSemanticNoteFromRuntime, extractSqlTableNames } from "../hooks/l2-injection.js";
+import { computeVerifiedFingerprint } from "../hooks/verified-queries.js";
+import { normalizeSql } from "../utils/sql-normalizer.js";
+import {
+  listDefaultCalibers,
+  matchDefaultCalibers,
+  formatDefaultCaliberNote,
+  hasExplicitCaliberOverride,
+  checkGranularity,
+} from "../metrics/default-calibers.js";
 
 const QueryDataParams = Type.Object({
   sql: Type.String({ description: "要执行的 SQL 查询语句（SELECT/DESCRIBE/SHOW）" }),
@@ -23,6 +32,11 @@ const QueryDataParams = Type.Object({
   })),
   table_name: Type.Optional(Type.String({
     description: "关联的表名（用于查询记忆匹配），可选",
+  })),
+  use_verified: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("off")], {
+    description:
+      "已验证口径命中策略，默认 auto：命中且表结构未漂移时自动沿用已验证 SQL 并标注。" +
+      "当用户本意是变更口径（如纠错场景）时传 off 跳过复用，随后用 verify_query(action=update) 更新口径。",
   })),
 });
 
@@ -41,7 +55,7 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
     parameters: QueryDataParams,
     execute: async (
       toolCallId: string,
-      args: { sql: string; user_intent: string; assumptions?: string; table_name?: string },
+      args: { sql: string; user_intent: string; assumptions?: string; table_name?: string; use_verified?: "auto" | "off" },
       signal: AbortSignal | undefined,
       onUpdate: ((partialResult: AgentToolResult<unknown>) => void) | undefined,
       ctx: ExtensionContext
@@ -62,8 +76,65 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
         };
       }
 
-      // 1. SQL 安全检查
-      const sqlCheck = rt.security.checkSql(args.sql);
+      // 0.5 v0.15 VQ-2: 已验证口径命中（知识层优先，spec §3.1）
+      // 命中 + 未漂移 + use_verified != off → 按已验证 SQL 执行（口径不漂移的确定性保证）；
+      // 漂移 → 不复用、提示过期；use_verified=off → 纠错等变更口径场景的逃生口。
+      let executedSql = args.sql;
+      let verifiedNote = "";
+      let verifiedHit: Record<string, unknown> | null = null;
+      const vq = rt.verifiedQueries;
+      if (vq) {
+        try {
+          const tableNames = args.table_name ? [args.table_name] : extractSqlTableNames(args.sql);
+          const match = vq.findMatch({ question: args.user_intent, datasets: tableNames });
+          if (match) {
+            const entry = match.entry;
+            let fingerprintOk = true;
+            if (entry.schemaFingerprint !== null && rt.engine) {
+              const current = await computeVerifiedFingerprint((t) => rt.engine!.getSchema(t), entry.datasets);
+              fingerprintOk = current === null || current === entry.schemaFingerprint;
+            }
+            const badgeBase = `「${entry.question}」（${entry.id}｜${entry.verifiedAt} 由 ${entry.verifiedBy} 确认）`;
+
+            if (!fingerprintOk) {
+              verifiedNote = `⚠ 已验证口径命中但疑似过期：${badgeBase} 入库后表结构已变更，本次未复用。请复核后 verify_query(action=update) 刷新口径。\n\n`;
+              verifiedHit = { id: entry.id, question: entry.question, score: match.score, reused: false, drift: true };
+            } else if (args.use_verified === "off") {
+              verifiedNote = `ℹ️ 命中已验证口径 ${badgeBase}，本次 use_verified=off 未沿用（变更口径场景）。若口径已变更，请 verify_query(action=update) 更新。\n\n`;
+              verifiedHit = { id: entry.id, question: entry.question, score: match.score, reused: false, skipped: true };
+            } else {
+              vq.recordHit(entry.id);
+              const sameSql = normalizeSql(args.sql) === normalizeSql(entry.sql);
+              // 复用前过安全层（安全红线 3：命中资产不豁免检查）；
+              // 归一化相同也执行已验证 SQL 规范形式，保证逐字节口径稳定（spec §3.3）
+              const reuseCheck = rt.security.checkSql(entry.sql);
+              if (reuseCheck.action !== "block") {
+                executedSql = entry.sql;
+                verifiedNote = sameSql
+                  ? `✅ 已验证口径：${badgeBase}，命中 ${entry.hitCount} 次。\n\n`
+                  : `✅ 已验证口径：${badgeBase}，命中 ${entry.hitCount} 次。` +
+                    `本次提交 SQL 与已验证口径不一致，已按已验证口径 SQL 执行。` +
+                    `若用户本意是变更口径，请先 verify_query(action=update) 更新口径，或本次 query_data 传 use_verified:"off"。\n\n`;
+                verifiedHit = {
+                  id: entry.id,
+                  question: entry.question,
+                  score: match.score,
+                  reused: true,
+                  substituted: !sameSql,
+                };
+              } else {
+                verifiedNote = `⚠ 已验证口径 ${entry.id} 的 SQL 未通过安全检查（${reuseCheck.reason}），本次未复用。\n\n`;
+                verifiedHit = { id: entry.id, question: entry.question, score: match.score, reused: false };
+              }
+            }
+          }
+        } catch {
+          // 命中注入失败不阻断查询主流程
+        }
+      }
+
+      // 1. SQL 安全检查（对实际执行的 SQL）
+      const sqlCheck = rt.security.checkSql(executedSql);
       if (sqlCheck.action === "block") {
         return {
           content: [{ type: "text", text: `Security blocked: ${sqlCheck.reason}` }],
@@ -100,7 +171,7 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
       // 3. 执行查询（带错误恢复）
       const recovery = await executeWithRecovery(
         async () => {
-          const result = await rt.engine!.executeQueryWithLimit(args.sql);
+          const result = await rt.engine!.executeQueryWithLimit(executedSql);
           const text = formatQueryResult(result);
 
           // 4. 字典口径提示 + 不确定性警告
@@ -167,7 +238,7 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
             const datasetFingerprint = rt.queryMemory.getCurrentDatasetFingerprint() ?? "";
             rt.queryMemory.recordQuery({
               naturalLanguageQuery: args.user_intent,
-              sql: args.sql,
+              sql: executedSql,
               datasetFingerprint,
               resultSummary: `Rows: ${result.totalRowCount}, Columns: ${result.columns.length}`,
             });
@@ -188,6 +259,40 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
             }
           }
 
+          // 5.6 v0.16 DC-2/DC-3: 默认口径标注 + 粒度校验
+          // 优先级链（D-4）：用户显式口径 > 已验证口径 > 默认口径 > 模型自定；
+          // 命中已验证口径并复用时不叠加默认口径标注；粒度警示只提示不拦截
+          let caliberNote = "";
+          let granularityWarningText = "";
+          let defaultCaliberHits: Array<{ id: string; name: string; granularity: string }> | undefined;
+          let granularityWarning: string | undefined;
+          if (!verifiedHit?.reused) {
+            try {
+              const matched = matchDefaultCalibers(
+                args.user_intent,
+                executedSql,
+                listDefaultCalibers(rt.config.projectConfigDir)
+              );
+              if (matched.length > 0) {
+                defaultCaliberHits = matched.map((m) => ({
+                  id: m.id,
+                  name: m.name,
+                  granularity: m.granularity ?? "per-row",
+                }));
+                caliberNote = formatDefaultCaliberNote(matched, {
+                  userOverride: hasExplicitCaliberOverride(args.user_intent),
+                });
+                const warn = checkGranularity(matched[0], args.user_intent, executedSql);
+                if (warn) {
+                  granularityWarning = warn.message;
+                  granularityWarningText = `\n\n${warn.message}`;
+                }
+              }
+            } catch {
+              // 默认口径标注是尽力而为的提示，失败不阻断查询
+            }
+          }
+
           // 6. 组装不确定性警告文本
           let uncertaintyText = "";
           if (uncertaintyWarnings.length > 0) {
@@ -197,14 +302,18 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
               `\n\n建议：运行 describe_data("${args.table_name}") 确认字段含义后再分析。`;
           }
 
-          const resultText = text + dictWarning + uncertaintyText;
+          const resultText = verifiedNote + caliberNote + granularityWarningText + text + dictWarning + uncertaintyText;
           return {
             content: [{ type: "text", text: l2Note ? `${l2Note}\n\n${resultText}` : resultText }],
             details: {
               toolName: "query_data",
-              sql: args.sql,
+              sql: executedSql,
+              submittedSql: args.sql,
               userIntent: args.user_intent,
               assumptions: args.assumptions ?? null,
+              verified: verifiedHit,
+              defaultCaliber: defaultCaliberHits,
+              granularityWarning,
               autoConfirmedWrite,
               l2NoteProvided: l2Note.length > 0,
               totalRowCount: result.totalRowCount,
@@ -223,7 +332,7 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
         },
         {},
         {
-          sql: args.sql,
+          sql: executedSql,
           tableName: args.table_name,
           engine: rt.engine,
           toolName: "query_data",
@@ -235,7 +344,7 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
       if (!recovery.result && recovery.error && rt.queryMemory) {
         rt.queryMemory.recordFailedQuery({
           naturalLanguageQuery: args.user_intent,
-          sql: args.sql,
+          sql: executedSql,
           errorMessage: recovery.error,
         });
       }

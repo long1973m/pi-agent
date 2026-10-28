@@ -660,3 +660,25 @@ describe("附加: calculateEvidenceCoverage", () => {
     assert.strictEqual(calculateEvidenceCoverage(pkg), 0.5);
   });
 });
+
+// ============================================================================
+// TR-1: 可信链路外显 — 固定四段式链路区块
+// ============================================================================
+
+describe("TR-1: 可信链路外显 — 固定四段式链路区块", () => {
+  it("渲染输出包含口径来源/数字溯源/局限关键字，且四段按固定顺序呈现", () => {
+    const pkg = createMockEvidencePackage({
+      metrics: [{ id: "m-1", name: "活跃用户口径", definition: "最近7天有登录", datasets: [], confirmedAt: "2026-01-01" }],
+      limitations: [{ id: "limit-1", description: "字段 status 语义不确定", severity: "medium", source: "dictionary:sales.status" }],
+    });
+    const draft = createMockDraft();
+    const { html } = renderAnalysisReport({
+      draft, evidence: pkg, reportId: "rpt-tr1-001", sourceSessionReportId: "", sourceSessionId: "sess-001", generatedAt: new Date().toISOString(), reportsDir: "/tmp/reports",
+    });
+    // 断言 1：固定四段式关键字外显
+    assert.ok(html.includes("口径来源") && html.includes("数字溯源") && html.includes("局限"));
+    // 断言 2：四段按 口径来源 → SQL → 数字溯源 → 局限 固定顺序呈现
+    const order = ["① 口径来源", "② SQL — 核心 SQL", "③ 数字溯源", "④ 局限"].map((s) => html.indexOf(s));
+    assert.ok(order.every((i) => i >= 0) && order[0] < order[1] && order[1] < order[2] && order[2] < order[3]);
+  });
+});

@@ -172,4 +172,17 @@ export interface MetricEntry {
   appliedAssumption?: string;
   /** v0.10 A-6: 旧口径迁移标记——true 时为只读"历史口径"，不参与常规 CRUD 与 L0 指标注入 */
   legacyCaliber?: boolean;
+  /** v0.16 DC-1: 条目类型——"default-caliber" 为项目级默认口径（缺省视为普通指标定义） */
+  kind?: "default-caliber";
+  /** v0.16 D-2: 粒度（口径一等字段；缺省视为 per-row 并提示补全） */
+  granularity?: MetricGranularity;
+  /** v0.16 DC-1: 分母说明（如"有效订单数"） */
+  denominator?: string;
+  /** v0.16 DC-1: 是否含退货/取消单 */
+  includeReturns?: boolean;
+  /** v0.16 D-1: 是否启用（缺省 true；false 为用户停用默认口径） */
+  active?: boolean;
 }
+
+/** v0.16 D-2: 度量粒度 */
+export type MetricGranularity = "per-row" | "per-order" | "per-customer" | "per-product";

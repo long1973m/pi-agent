@@ -358,10 +358,10 @@ async function runRegressionTests(): Promise<void> {
   const exportBlockDetails = exportBlockResult.details as any;
   assert("export blocks write SQL", exportBlockDetails?.blocked === true);
 
-  // T9c: 不支持格式
+  // T9c: 不支持格式（v0.15 EX-1 后 xlsx 已是支持格式，改用 pdf 验证未知格式拒绝）
   const exportFmtResult = await exportTool.execute(
     "test",
-    { sql: "SELECT 1", format: "xlsx", output_path: join(EVAL_DIR, "bad.xlsx") },
+    { sql: "SELECT 1", format: "pdf", output_path: join(EVAL_DIR, "bad.pdf") },
     undefined,
     undefined,
     mockCtx

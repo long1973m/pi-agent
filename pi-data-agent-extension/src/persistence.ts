@@ -11,7 +11,7 @@
 
 import { mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { DataDictionaryEntry, QueryMemory, PersistableData, PersistenceLevel, CaliberEntry } from "./types.js";
+import type { DataDictionaryEntry, QueryMemory, PersistableData, PersistenceLevel, CaliberEntry, VerifiedQueryEntry } from "./types.js";
 
 /** 持久化管理器 */
 export class PersistenceManager {
@@ -167,6 +167,27 @@ export class PersistenceManager {
     }
 
     return merged;
+  }
+
+  // ============================================================================
+  // 已验证查询（v0.15 VQ-1：知识层，project 层）
+  // ============================================================================
+
+  /** 保存已验证查询 */
+  saveVerifiedQueries(entries: VerifiedQueryEntry[]): void {
+    this.writeJson(this.getFilePath("project", "verified-queries.json"), entries);
+  }
+
+  /** 读取已验证查询（兼容数组 / RevisionedData 两种落盘格式） */
+  loadVerifiedQueries(): VerifiedQueryEntry[] {
+    const raw = this.readJson<
+      VerifiedQueryEntry[] | { data: VerifiedQueryEntry[]; revision: number } | { entries: VerifiedQueryEntry[] }
+    >(this.getFilePath("project", "verified-queries.json"));
+    if (raw === undefined) return [];
+    if (Array.isArray(raw)) return raw;
+    if (raw && typeof raw === "object" && "data" in raw && Array.isArray(raw.data)) return raw.data;
+    if (raw && typeof raw === "object" && "entries" in raw && Array.isArray(raw.entries)) return raw.entries;
+    return [];
   }
 
   // ============================================================================

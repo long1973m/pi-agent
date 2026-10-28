@@ -279,6 +279,10 @@ export interface QueryMemoryEntry {
   status?: string;
   /** v0.10 A-5: 用户手动固定——不参与容量淘汰，注入 L0 导航层"用户的高频/固定分析" */
   pinned?: boolean;
+  /** v0.15 VQ-4: 纠错候选——同问法下被修正后的 SQL（晋升推荐来源，仍是记忆层线索而非知识） */
+  corrected?: boolean;
+  /** v0.15 VQ-4: 被替换的原 SQL（纠错溯源） */
+  previousSql?: string;
 }
 
 /** 失败查询分类 */
@@ -313,6 +317,45 @@ export interface QueryMemory {
   maxEntries: number;
   /** 记忆条目 */
   entries: QueryMemoryEntry[];
+}
+
+// ============================================================================
+// 已验证查询（v0.15 VQ-1：知识层——口径定论资产）
+// ============================================================================
+
+/** 单条已验证查询（知识层，人审入库，不参与容量淘汰） */
+export interface VerifiedQueryEntry {
+  /** 唯一 ID */
+  id: string;
+  /** 规范问法 */
+  question: string;
+  /** 同义改写（命中检索用） */
+  questionVariants: string[];
+  /** 已验证 SQL（SELECT-only，入库时校验） */
+  sql: string;
+  /** 涉及表名（命中匹配用，小写） */
+  datasets: string[];
+  /** 入库时表结构指纹（漂移检测用；获取失败为 null） */
+  schemaFingerprint: string | null;
+  /** 关联指标口径 ID（可空） */
+  metricIds: string[];
+  /** 署名 */
+  verifiedBy: string;
+  /** 确认时间（ISO） */
+  verifiedAt: string;
+  /** 停用即不参与命中 */
+  enabled: boolean;
+  /** 命中次数 */
+  hitCount: number;
+  /** 最后命中时间 */
+  lastUsedAt?: string;
+  /** 口径备注 */
+  note?: string;
+}
+
+/** 已验证查询集合 */
+export interface VerifiedQueries {
+  entries: VerifiedQueryEntry[];
 }
 
 // ============================================================================

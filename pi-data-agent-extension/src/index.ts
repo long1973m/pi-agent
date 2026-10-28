@@ -53,6 +53,12 @@ import { createGetTableCardTool } from "./tools/get-table-card.js";
 import { createRunAnalysisTemplateTool } from "./tools/run-analysis-template.js";
 // v0.14 RM-2: 远程表物化到本地
 import { createMaterializeRemoteTableTool } from "./tools/materialize-remote.js";
+// v0.15 VQ: 已验证查询（知识层）
+import { VerifiedQueriesManager } from "./hooks/verified-queries.js";
+import { ensureDefaultCalibers } from "./metrics/default-calibers.js";
+import { createVerifyQueryTool } from "./tools/verify-query.js";
+// v0.15 SR: 定时报告
+import { createScheduleReportTool } from "./tools/schedule-report.js";
 import { generateDatasetFingerprintSync } from "./utils/dataset-fingerprint.js";
 import { startDashboard, stopDashboard, stopAllDashboards } from "./dashboard/lifecycle.js";
 import { createDashboardServer } from "./dashboard/server.js";
@@ -78,6 +84,8 @@ interface RuntimeContext {
   auditLog: AuditLogManager;
   /** v0.13 L2-1: 语义附注已交付清单（session 级；session_start 重建自然重置） */
   l2State: L2DeliveredState;
+  /** v0.15 VQ-1: 已验证查询管理器（知识层，project 层持久化） */
+  verifiedQueries: VerifiedQueriesManager;
   /** LLM 调用函数（session_start 时从 ctx.model 初始化） */
   callLLM?: (prompt: string, systemPrompt?: string) => Promise<string>;
 }
@@ -135,6 +143,12 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
     // 5.2 v0.10 A-3: 初始化表卡片存储
     const tableCards = new TableCardStore(config.projectConfigDir);
 
+    // 5.3 v0.15 VQ-1: 初始化已验证查询管理器（知识层）
+    const verifiedQueries = new VerifiedQueriesManager(persistence, config.maxVerifiedQueries);
+
+    // 5.4 v0.16 DC-1: 默认口径出厂种子幂等入库（仅当 metrics.json 无 default-caliber 条目时写入）
+    ensureDefaultCalibers(config.projectConfigDir);
+
     // 5.5 初始化 Audit Log
     const auditLog = new AuditLogManager(config.projectConfigDir);
     logger.debug("Audit log initialized");
@@ -166,6 +180,7 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
       tableCards,
       auditLog,
       l2State,
+      verifiedQueries,
     };
     runtime.sessionData.set("session_start_time", new Date().toISOString());
     runtime.sessionData.set("cwd", ctx.cwd);
@@ -356,6 +371,29 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
       }
     }
 
+    // v0.15 VQ-7: 已验证口径开场摘要（知识层 Top-N，跨会话共享轻量版；不含 SQL 全文控预算）
+    let verifiedContext = "";
+    if (runtime?.verifiedQueries) {
+      try {
+        const top = runtime.verifiedQueries.getTop(5);
+        if (top.length > 0) {
+          verifiedContext =
+            "\n\n## Verified Calibers (已验证口径)\n" +
+            "The user has verified the following query calibers (knowledge layer):\n" +
+            top
+              .map((e) => `- **Q: ${e.question}**${e.note ? ` → ${e.note}` : ""} [${e.verifiedAt.slice(0, 10)}]`)
+              .join("\n") +
+            "\nRules:\n" +
+            "- When a question clearly matches a verified caliber, query_data automatically executes the verified SQL and labels the result. Do NOT silently rewrite these calibers.\n" +
+            "- If the user intends to CHANGE a caliber, run the corrected query with use_verified:\"off\", then call verify_query(action=update) to update the entry.\n" +
+            "- When the user explicitly confirms a caliber (e.g. '就按这个口径', '记住这个口径'), call verify_query(action=confirm) ONCE to promote it into the knowledge layer.";
+          verifiedContext = truncateToBudget(verifiedContext, QUERY_MEMORY_CHAR_BUDGET);
+        }
+      } catch (err) {
+        logger.debug("Failed to build verified calibers context:", err);
+      }
+    }
+
     // v0.7: 字典状态权重规则
     const dictionaryStatusRules =
       "\n\n### Data Dictionary Status Weights\n"
@@ -392,6 +430,7 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
         + navContext
         + queryMemoryContext
         + caliberContext
+        + verifiedContext
         + dictionaryStatusRules
         + sessionReportRules,
     };
@@ -414,6 +453,7 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
       tableCards: runtime.tableCards,
       callLLM: runtime.callLLM,
       l2State: runtime.l2State,
+      verifiedQueries: runtime.verifiedQueries,
     };
   };
 
@@ -438,7 +478,9 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
   pi.registerTool(createRunAnalysisTemplateTool(toolParams));
   // v0.14 RM-2: 远程表物化到本地（探测→熔断→确认门→tmp→rename）
   pi.registerTool(createMaterializeRemoteTableTool(toolParams));
-  logger.debug("Registered 16 tools: load_data, describe_data, query_data, transform_data, list_datasets, ask_clarification, export_result, visualize, show_image, connect_database, confirm_dictionary, generate_report, generate_session_report, get_table_card, run_analysis_template, materialize_remote_table");
+  pi.registerTool(createVerifyQueryTool(toolParams));
+  pi.registerTool(createScheduleReportTool(toolParams));
+  logger.debug("Registered 18 tools: load_data, describe_data, query_data, transform_data, list_datasets, ask_clarification, export_result, visualize, show_image, connect_database, confirm_dictionary, generate_report, generate_session_report, get_table_card, run_analysis_template, materialize_remote_table, verify_query, schedule_report");
 
   // ========================================================================
   // Phase 3: tool_call Hook（主动反问拦截）

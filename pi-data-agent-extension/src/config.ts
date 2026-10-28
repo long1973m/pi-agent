@@ -47,6 +47,8 @@ export interface AppConfig {
   dbMaxMaterializeRows: number;
   /** v0.13 L2-1: query_data 语义附注开关（默认开）；噪音逃生阀，见 hooks/l2-injection.ts */
   l2InjectionEnabled: boolean;
+  /** v0.15 VQ-1: 已验证查询容量上限（知识层不驱逐，超限拒绝新入库并提示 revoke） */
+  maxVerifiedQueries: number;
 }
 
 /** 每次加载都按最终 cwd 创建默认配置，避免路径和数组跨实例共享。 */
@@ -70,6 +72,7 @@ function createDefaults(cwd: string): AppConfig {
     dbQueryTimeoutMs: 300000,
     dbMaxMaterializeRows: 500_000,
     l2InjectionEnabled: true,
+    maxVerifiedQueries: 200,
   };
 }
 
@@ -88,6 +91,7 @@ const ENV_MAP: Record<string, keyof AppConfig> = {
   PI_DATA_AGENT_DB_QUERY_TIMEOUT_MS: "dbQueryTimeoutMs",
   PI_DATA_AGENT_DB_MAX_MATERIALIZE_ROWS: "dbMaxMaterializeRows",
   PI_DATA_AGENT_L2_INJECTION: "l2InjectionEnabled",
+  PI_DATA_AGENT_MAX_VERIFIED_QUERIES: "maxVerifiedQueries",
 };
 
 /** 从环境变量读取配置 */
@@ -112,6 +116,7 @@ function readFromEnv(): Partial<AppConfig> {
       case "maxQueryMemoryEntries":
       case "previewLimit":
       case "visualizeMaxRows":
+      case "maxVerifiedQueries":
         result[configKey] = parseInt(value, 10);
         break;
       case "samplingStrategy":
@@ -212,6 +217,12 @@ export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
     merged.dbMaxMaterializeRows = 500_000;
   }
   merged.dbMaxMaterializeRows = Math.floor(merged.dbMaxMaterializeRows);
+
+  // v0.15 VQ-1: 已验证查询容量上限（非正整数/非有限数回落默认 200）
+  if (!Number.isFinite(merged.maxVerifiedQueries) || merged.maxVerifiedQueries <= 0) {
+    merged.maxVerifiedQueries = 200;
+  }
+  merged.maxVerifiedQueries = Math.floor(merged.maxVerifiedQueries);
 
   // 确保 uploads 目录始终在白名单中（上传功能的必要条件）
   if (!merged.allowedPaths.some((p) => p === merged.uploadsDir)) {

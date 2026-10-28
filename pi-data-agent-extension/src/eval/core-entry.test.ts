@@ -35,6 +35,8 @@ const EXPECTED_TOOLS = [
   "get_table_card",
   "run_analysis_template",
   "materialize_remote_table",
+  "verify_query",
+  "schedule_report",
 ];
 
 /** stub ExtensionAPI：捕获事件处理器 / 工具 / 命令注册 */
