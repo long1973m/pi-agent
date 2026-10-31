@@ -275,6 +275,9 @@ async function connectSqlite(
       `Table schemas:\n${schemaLines}\n\n` +
       `Query example: SELECT * FROM ${alias}.table_name LIMIT 10`;
 
+    // v0.20: 连接成功后触发自动探索（后台，不阻塞返回）
+    if (rt.explore) void rt.explore.maybeGenerate(rt.engine, "connect_sqlite");
+
     return {
       content: [{ type: "text", text }],
       details: {
@@ -444,6 +447,9 @@ async function connectMysql(
     `IMPORTANT: This connection is forced READ_ONLY. Writes to the remote database are not ` +
     `supported — refuse any write requests. The server-side account should also be ` +
     `GRANT SELECT ONLY (client READ_ONLY alone is not a security boundary).`;
+
+  // v0.20: 连接成功后触发自动探索（后台，不阻塞返回）
+  if (rt.explore) void rt.explore.maybeGenerate(rt.engine, "connect_mysql");
 
   return {
     content: [{ type: "text", text }],

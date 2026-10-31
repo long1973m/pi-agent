@@ -93,9 +93,7 @@ export async function callLLM(
   } = options;
 
   const isAnthropic = api === "anthropic-messages";
-  const url = isAnthropic
-    ? `${baseUrl.replace(/\/+$/, "")}/v1/messages`
-    : `${baseUrl.replace(/\/+$/, "")}/v1/chat/completions`;
+  const url = resolveApiUrl(baseUrl, isAnthropic);
 
   // 构建请求头
   const reqHeaders: Record<string, string> = {
@@ -369,6 +367,20 @@ function parseFullResponse(
 /** sleep 工具函数 */
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 拼接 API 地址。
+ *
+ * `ctx.model.baseUrl` 有两种常见形态：`https://host` 和 `https://host/v1`
+ * （Pi 的 models.json 里两种都存在）。直接拼 `/v1/...` 会在第二种形态下
+ * 变成 `/v1/v1/...` 而 404，因此这里先判断是否已带版本前缀。
+ */
+export function resolveApiUrl(baseUrl: string, isAnthropic: boolean): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  const path = isAnthropic ? "/messages" : "/chat/completions";
+  if (/\/v1$/.test(base)) return `${base}${path}`;
+  return `${base}/v1${path}`;
 }
 
 // ---------------------------------------------------------------------------

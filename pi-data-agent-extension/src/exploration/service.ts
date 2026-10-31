@@ -1,0 +1,487 @@
+/**
+ * v0.20 — 探索服务
+ *
+ * 触发 → 收集 schema → 关系推断（无 LLM）→ LLM 提议看板 → 确定性校验 → 原子落盘。
+ *
+ * 约束：
+ * - 单飞（同一项目同时只有一轮）+ 合并（生成中再次触发只记 pending）
+ * - 可取消：每个检查点读 cancelRequested，取消后不写半成品
+ * - 失败保留旧产物，状态转 error/stale，不静默清空
+ */
+
+import { createHash } from "node:crypto";
+import { loadConfig, toSecurityConfig } from "../config.js";
+import { SecurityChecker } from "../security.js";
+import type { DuckDBEngine } from "../engine/duckdb.js";
+import { ConnectionConfigStore } from "../dashboard/services/connection-config-store.js";
+import { createLogger } from "../utils/logger.js";
+import { collectSchema, schemaFingerprint, selectPromptTables } from "./schema.js";
+import { buildEntities, buildMermaid, inferRelations, mergeRelations, probeRelations } from "./relations.js";
+import { proposeCards } from "./propose.js";
+import { runCardSql, validateCard } from "./validate.js";
+import { DashboardStore, RelationsStore } from "./store.js";
+import type {
+  CardData,
+  CardType,
+  DashboardCard,
+  DashboardPayload,
+  DashboardView,
+  ExplorationTable,
+  ExploreStatus,
+  RelationsPayload,
+  RelationsView,
+} from "./types.js";
+
+const logger = createLogger("exploration");
+
+type CallLLMFn = (prompt: string, systemPrompt?: string) => Promise<string>;
+
+export interface ExploreServiceOptions {
+  projectDir: string;
+  cwd: string;
+  callLLM?: CallLLMFn;
+  /** 是否连接成功后自动生成（PI_DATA_AGENT_AUTO_EXPLORE）；路由侧不传，避免覆盖运行时配置 */
+  autoExplore?: boolean;
+  /** 项目知识摘要（表卡片/口径），用于提示词增强（可选） */
+  getContextText?: () => string;
+}
+
+export interface CardPatch {
+  title?: string;
+  type?: CardType;
+  x?: string;
+  y?: string;
+  unit?: string;
+}
+
+/** 带 HTTP 语义的探索错误（路由直接映射） */
+export class ExploreError extends Error {
+  constructor(
+    message: string,
+    readonly status: number = 400,
+    readonly code: string = "EXPLORE_ERROR",
+  ) {
+    super(message);
+  }
+}
+
+/** 单张卡片的稳定 id（同一标题+SQL 重生成后不变） */
+function cardId(title: string, sql: string): string {
+  const hash = createHash("sha256").update(`${title}\u0000${sql}`).digest("hex").slice(0, 10);
+  return `card-${hash}`;
+}
+
+/** 项目级服务注册表（同一进程共享 running 状态） */
+const registry = new Map<string, ExploreService>();
+
+export function getExploreService(options: ExploreServiceOptions): ExploreService {
+  const existing = registry.get(options.projectDir);
+  if (existing) {
+    existing.update(options);
+    return existing;
+  }
+  const created = new ExploreService(options);
+  registry.set(options.projectDir, created);
+  return created;
+}
+
+/** 会话结束：取消所有进行中的探索并清空注册表 */
+export function cancelAllExplorations(): void {
+  for (const service of registry.values()) service.cancel();
+  registry.clear();
+}
+
+export class ExploreService {
+  private projectDir: string;
+  private cwd: string;
+  private callLLM?: CallLLMFn;
+  private autoExplore: boolean;
+  private getContextText?: () => string;
+  private security: SecurityChecker;
+
+  private running = false;
+  private pending = false;
+  private cancelRequested = false;
+  private lastError?: string;
+  private idleResolvers: Array<() => void> = [];
+
+  constructor(options: ExploreServiceOptions) {
+    this.projectDir = options.projectDir;
+    this.cwd = options.cwd;
+    this.callLLM = options.callLLM;
+    this.autoExplore = options.autoExplore ?? true;
+    this.getContextText = options.getContextText;
+    this.security = new SecurityChecker(toSecurityConfig(loadConfig({ cwd: options.cwd })));
+  }
+
+  update(options: ExploreServiceOptions): void {
+    this.callLLM = options.callLLM;
+    if (options.autoExplore !== undefined) this.autoExplore = options.autoExplore;
+    this.cwd = options.cwd;
+    if (options.getContextText) this.getContextText = options.getContextText;
+  }
+
+  cancel(): void {
+    this.cancelRequested = true;
+  }
+
+  /** 等当前生成结束（退出前给 DuckDB 一个安全的收尾窗口） */
+  async waitForIdle(timeoutMs = 3000): Promise<void> {
+    if (!this.running) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      this.idleResolvers.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  // ==========================================================================
+  // 状态与读取
+  // ==========================================================================
+
+  async status(engine: DuckDBEngine | null): Promise<ExploreStatus> {
+    const relations = new RelationsStore(this.projectDir).read();
+    const dashboard = new DashboardStore(this.projectDir).read();
+
+    let dashboardStatus = dashboard?.payload.status;
+    if (engine && dashboard && dashboardStatus !== "error") {
+      try {
+        const lite = await collectSchema(engine, { samples: false });
+        if (schemaFingerprint(lite) !== dashboard.payload.fingerprint) dashboardStatus = "stale";
+      } catch {
+        // schema 读取失败时刻保持原状态，不误报 stale
+      }
+    }
+
+    return {
+      running: this.running,
+      pending: this.pending,
+      error: this.lastError,
+      relations: {
+        exists: !!relations,
+        revision: relations?.revision ?? 0,
+        generatedAt: relations?.payload.generatedAt,
+        tableCount: relations?.payload.tables.length,
+      },
+      dashboard: {
+        exists: !!dashboard,
+        revision: dashboard?.revision ?? 0,
+        status: dashboardStatus,
+        generatedAt: dashboard?.payload.generatedAt,
+        cardCount: dashboard?.payload.cards.length,
+      },
+      autoExplore: this.autoExplore,
+    };
+  }
+
+  getRelations(): RelationsView | null {
+    const stored = new RelationsStore(this.projectDir).read();
+    if (!stored) return null;
+    return { ...stored.payload, revision: stored.revision };
+  }
+
+  async getDashboard(engine: DuckDBEngine | null): Promise<DashboardView | null> {
+    const stored = new DashboardStore(this.projectDir).read();
+    if (!stored) return null;
+
+    if (engine && stored.payload.status !== "error") {
+      try {
+        const lite = await collectSchema(engine, { samples: false });
+        if (schemaFingerprint(lite) !== stored.payload.fingerprint) {
+          return { ...stored.payload, status: "stale", revision: stored.revision };
+        }
+      } catch {
+        // 忽略：保持文件里的状态
+      }
+    }
+    return { ...stored.payload, revision: stored.revision };
+  }
+
+  async cardData(engine: DuckDBEngine, id: string): Promise<CardData> {
+    const stored = new DashboardStore(this.projectDir).read();
+    const card = stored?.payload.cards.find((item) => item.id === id);
+    if (!card) throw new ExploreError("卡片不存在", 404, "CARD_NOT_FOUND");
+
+    const { result, error } = await runCardSql(card, (sql) => engine.query(sql));
+    if (!result) {
+      throw new ExploreError(error ?? "SQL 执行失败", 500, "CARD_QUERY_FAILED");
+    }
+
+    return {
+      cardId: id,
+      columns: result.columns.map((column) => column.name),
+      rows: result.rows,
+      rowCount: result.rows.length,
+      truncated: result.truncated,
+      empty: result.rows.length === 0,
+    };
+  }
+
+  // ==========================================================================
+  // 生成
+  // ==========================================================================
+
+  /** 自动触发：已有看板且 schema 未变则短路 */
+  async maybeGenerate(engine: DuckDBEngine | null, reason: string): Promise<void> {
+    if (!this.autoExplore || !engine || this.running) return;
+
+    try {
+      const stored = new DashboardStore(this.projectDir).read();
+      const relations = new RelationsStore(this.projectDir).read();
+      if (stored && relations && stored.payload.status === "ready") {
+        const lite = await collectSchema(engine, { samples: false });
+        if (schemaFingerprint(lite) === stored.payload.fingerprint) return;
+      }
+    } catch (err) {
+      logger.debug(`自动探索跳过检查失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    logger.debug(`自动探索启动（${reason}）`);
+    void this.generate(engine);
+  }
+
+  /** 手动/自动生成入口：异步单飞，错误写入 status */
+  async generate(engine: DuckDBEngine | null): Promise<void> {
+    if (!engine) {
+      this.lastError = "数据库不可用，无法探索";
+      return;
+    }
+    if (this.running) {
+      this.pending = true;
+      return;
+    }
+
+    this.running = true;
+    this.lastError = undefined;
+    this.cancelRequested = false;
+
+    try {
+      do {
+        this.pending = false;
+        await this.runOnce(engine);
+      } while (this.pending && !this.cancelRequested);
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      logger.warn(`探索失败: ${this.lastError}`);
+    } finally {
+      this.running = false;
+      const resolvers = this.idleResolvers;
+      this.idleResolvers = [];
+      for (const resolve of resolvers) resolve();
+    }
+  }
+
+  private active(): boolean {
+    return !this.cancelRequested;
+  }
+
+  private async runOnce(engine: DuckDBEngine): Promise<void> {
+    const schema = await collectSchema(engine);
+    if (!this.active()) return;
+    if (schema.length === 0) {
+      this.lastError = "当前项目没有可探索的表";
+      return;
+    }
+
+    await this.generateRelations(schema);
+    if (!this.active()) return;
+
+    await this.generateDashboard(engine, schema);
+  }
+
+  private async generateRelations(schema: ExplorationTable[]): Promise<void> {
+    const previous = new RelationsStore(this.projectDir).read();
+    const inferred = [...probeRelations(), ...inferRelations(schema)];
+    const merged = mergeRelations(inferred, previous?.payload ?? { relations: [], rejectedRelations: [] });
+
+    const sourceKind = new ConnectionConfigStore(this.projectDir).read()?.kind ?? "local";
+    const payload: RelationsPayload = {
+      generatedAt: new Date().toISOString(),
+      sourceKind,
+      tables: schema.map((table) => table.displayName),
+      entities: buildEntities(schema),
+      relations: merged.relations,
+      rejectedRelations: merged.rejectedRelations,
+      mermaid: buildMermaid(schema, merged.relations),
+    };
+
+    new RelationsStore(this.projectDir).write(payload, -1);
+  }
+
+  private async generateDashboard(engine: DuckDBEngine, schema: ExplorationTable[]): Promise<void> {
+    const fingerprint = schemaFingerprint(schema);
+    const previous = new DashboardStore(this.projectDir).read();
+    const base = {
+      generatedAt: new Date().toISOString(),
+      fingerprint,
+      cards: previous?.payload.cards ?? [],
+      rejected: previous?.payload.rejected ?? [],
+    };
+
+    if (!this.callLLM) {
+      this.persistDashboard({ ...base, status: "error", error: "未配置模型，无法自动生成看板" });
+      return;
+    }
+
+    const proposal = await proposeCards(
+      selectPromptTables(schema),
+      this.callLLM,
+      this.getContextText?.(),
+    );
+    if (!this.active()) return;
+
+    if ("error" in proposal) {
+      this.persistDashboard({ ...base, status: "error", error: proposal.error });
+      return;
+    }
+
+    const cards: DashboardCard[] = [];
+    const rejected: Array<{ title: string; reason: string }> = [];
+
+    for (const candidate of proposal.cards) {
+      if (!this.active()) return;
+      const result = await validateCard(candidate, {
+        security: this.security,
+        tables: schema,
+        runSql: (sql) => engine.query(sql),
+      });
+
+      if (result.ok && result.card) {
+        cards.push({
+          id: cardId(result.card.title, result.card.sql),
+          title: result.card.title,
+          rationale: result.card.rationale,
+          type: result.card.type,
+          sql: result.card.sql,
+          x: result.card.x,
+          y: result.card.y,
+          unit: result.card.unit,
+          limit: result.card.limit,
+          updatedAt: new Date().toISOString(),
+        });
+      } else {
+        rejected.push({ title: candidate.title, reason: result.reason ?? "未通过校验" });
+      }
+    }
+
+    this.persistDashboard({
+      ...base,
+      status: "ready",
+      cards,
+      rejected,
+      error: cards.length === 0 ? "所有提议均未通过校验" : undefined,
+    });
+  }
+
+  private persistDashboard(payload: DashboardPayload): void {
+    new DashboardStore(this.projectDir).write(payload, -1);
+  }
+
+  // ==========================================================================
+  // 关系反馈
+  // ==========================================================================
+
+  /** 只重算关系（不调 LLM，同步返回最新视图） */
+  async regenerateRelations(engine: DuckDBEngine | null): Promise<RelationsView> {
+    if (!engine) throw new ExploreError("数据库不可用，无法生成关系图", 503, "ENGINE_UNAVAILABLE");
+    const schema = await collectSchema(engine);
+    if (schema.length === 0) throw new ExploreError("当前项目没有可探索的表", 400, "NO_TABLES");
+
+    await this.generateRelations(schema);
+    const view = this.getRelations();
+    if (!view) throw new ExploreError("关系图生成失败", 500, "RELATIONS_FAILED");
+    return view;
+  }
+
+  feedbackRelation(id: string, action: "confirm" | "reject", expectedRevision: number): RelationsView {
+    const stored = new RelationsStore(this.projectDir).read();
+    if (!stored) throw new ExploreError("尚未生成关系图", 404, "RELATIONS_NOT_FOUND");
+
+    const relation = stored.payload.relations.find((item) => item.id === id);
+    if (!relation) throw new ExploreError("关系不存在", 404, "RELATION_NOT_FOUND");
+
+    if (action === "confirm") {
+      relation.source = "confirmed";
+      relation.confidence = 1;
+    }
+
+    const relations = action === "reject"
+      ? stored.payload.relations.filter((item) => item.id !== id)
+      : stored.payload.relations;
+
+    const rejectedRelations = action === "reject"
+      ? [...stored.payload.rejectedRelations, { from: relation.from, to: relation.to, rejectedAt: new Date().toISOString() }]
+      : stored.payload.rejectedRelations;
+
+    const written = new RelationsStore(this.projectDir).write({
+      ...stored.payload,
+      relations,
+      rejectedRelations,
+    }, expectedRevision);
+
+    return { ...written.payload, revision: written.revision };
+  }
+
+  // ==========================================================================
+  // 卡片编辑
+  // ==========================================================================
+
+  async updateCard(
+    engine: DuckDBEngine,
+    id: string,
+    patch: CardPatch,
+    expectedRevision: number,
+  ): Promise<DashboardView> {
+    const stored = new DashboardStore(this.projectDir).read();
+    if (!stored) throw new ExploreError("尚未生成看板", 404, "DASHBOARD_NOT_FOUND");
+    const card = stored.payload.cards.find((item) => item.id === id);
+    if (!card) throw new ExploreError("卡片不存在", 404, "CARD_NOT_FOUND");
+
+    const merged: DashboardCard = {
+      ...card,
+      ...("title" in patch && patch.title ? { title: patch.title } : {}),
+      ...("type" in patch && patch.type ? { type: patch.type } : {}),
+      ...("x" in patch ? { x: patch.x } : {}),
+      ...("y" in patch ? { y: patch.y } : {}),
+      ...("unit" in patch ? { unit: patch.unit } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const schema = await collectSchema(engine, { samples: false });
+    const result = await validateCard(
+      { ...merged, limit: merged.limit },
+      { security: this.security, tables: schema, runSql: (sql) => engine.query(sql) },
+    );
+    if (!result.ok || !result.card) {
+      throw new ExploreError(result.reason ?? "卡片未通过校验", 400, "CARD_INVALID");
+    }
+
+    const updated: DashboardCard = {
+      ...merged,
+      title: result.card.title,
+      type: result.card.type,
+      x: result.card.x,
+      y: result.card.y,
+      unit: result.card.unit,
+      limit: result.card.limit,
+    };
+
+    const cards = stored.payload.cards.map((item) => (item.id === id ? updated : item));
+    const written = new DashboardStore(this.projectDir).write({ ...stored.payload, cards }, expectedRevision);
+    return { ...written.payload, revision: written.revision };
+  }
+
+  deleteCard(id: string, expectedRevision: number): DashboardView {
+    const stored = new DashboardStore(this.projectDir).read();
+    if (!stored) throw new ExploreError("尚未生成看板", 404, "DASHBOARD_NOT_FOUND");
+    if (!stored.payload.cards.some((item) => item.id === id)) {
+      throw new ExploreError("卡片不存在", 404, "CARD_NOT_FOUND");
+    }
+
+    const cards = stored.payload.cards.filter((item) => item.id !== id);
+    const written = new DashboardStore(this.projectDir).write({ ...stored.payload, cards }, expectedRevision);
+    return { ...written.payload, revision: written.revision };
+  }
+}

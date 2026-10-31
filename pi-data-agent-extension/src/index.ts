@@ -64,6 +64,8 @@ import { stopAllDashboards } from "./dashboard/lifecycle.js";
 import { startDashboardForProject } from "./dashboard/start-for-project.js";
 import type { DashboardDependencies } from "./dashboard/server.js";
 import { setDashboardDependencies } from "./runtime-state.js";
+import { getExploreService, cancelAllExplorations } from "./exploration/service.js";
+import type { ExploreService } from "./exploration/service.js";
 import { openBrowser } from "./utils/open-browser.js";
 import { generateAnalysisReport } from "./report/analysis/generate-analysis-report.js";
 import { ReportIndexService } from "./dashboard/services/report-index.js";
@@ -90,6 +92,8 @@ interface RuntimeContext {
   verifiedQueries: VerifiedQueriesManager;
   /** LLM 调用函数（session_start 时从 ctx.model 初始化） */
   callLLM?: (prompt: string, systemPrompt?: string) => Promise<string>;
+  /** v0.20: 自动探索服务（关系图 + 判断看板；进程级注册表按项目复用） */
+  explore?: ExploreService;
 }
 
 /**
@@ -222,6 +226,24 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
     // 8.6 v0.19 P1: 把 Dashboard 依赖交给进程内其它入口（bin/pida）
     setDashboardDependencies(toDashboardDependencies(rt));
 
+    // 8.7 v0.20: 自动探索服务（连接/加载成功后由工具侧触发）
+    rt.explore = getExploreService({
+      projectDir: rt.config.projectConfigDir,
+      cwd: rt.config.cwd,
+      callLLM: rt.callLLM,
+      autoExplore: rt.config.autoExplore,
+      getContextText: () => {
+        const lines: string[] = [];
+        for (const card of (rt.tableCards?.list().cards ?? []).slice(0, 10)) {
+          lines.push(`表 ${card.tableName}: ${card.summary}`);
+        }
+        for (const metric of listActiveMetricDefinitions(rt.config.projectConfigDir).slice(0, 10)) {
+          lines.push(`指标 ${metric.name}: ${metric.definition}`);
+        }
+        return lines.join("\n");
+      },
+    });
+
     // 9. v0.9 A-3: 环境自检 + 欢迎引导（异步执行，不阻塞 session_start）
     void (async () => {
       try {
@@ -254,6 +276,15 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
     logger.debug("Event: session_shutdown, reason:", event.reason);
 
     if (!runtime) return;
+
+    // 0. v0.20: 先停探索，避免 engine.close() 撞上进行中的查询
+    try {
+      const explore = runtime.explore;
+      cancelAllExplorations();
+      await explore?.waitForIdle(3000);
+    } catch {
+      // 退出路径尽力而为
+    }
 
     // 1. 保存内存中的数据字典和查询记忆到 project 层
     try {
@@ -480,6 +511,7 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
       callLLM: runtime.callLLM,
       l2State: runtime.l2State,
       verifiedQueries: runtime.verifiedQueries,
+      explore: runtime.explore,
     };
   };
 

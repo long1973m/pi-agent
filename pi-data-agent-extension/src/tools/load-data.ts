@@ -703,6 +703,9 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
         };
       }
 
+      // v0.20: 建表成功后触发自动探索（后台，不阻塞本次工具返回）
+      if (rt.explore) void rt.explore.maybeGenerate(rt.engine, "load_data");
+
       return recoveryResultToToolResult(recovery, "load_data");
     },
   };

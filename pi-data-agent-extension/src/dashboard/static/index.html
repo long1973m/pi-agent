@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Pi Data Agent Dashboard</title>
-<link rel="stylesheet" href="style.css?v=0.19.0">
+<link rel="stylesheet" href="style.css?v=0.20.0">
 <script>
   // 主题初始化（在 CSS 加载前执行，避免闪烁）
   const savedTheme = localStorage.getItem("dashboard-theme") || "dark";
@@ -16,7 +16,7 @@
   <nav class="sidebar">
     <div class="sidebar-header">
       <h1><svg class="sidebar-logo" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect width="16" height="16" rx="4" fill="url(#pda-logo-grad)"/><path d="M4.5 10.5 7 7l2 2 2.5-3.5" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="pda-logo-grad" x1="0" y1="0" x2="16" y2="16" gradientUnits="userSpaceOnUse"><stop stop-color="#8290f9"/><stop offset="1" stop-color="#5865f2"/></linearGradient></defs></svg>Pi Data Agent</h1>
-      <span class="version">v0.19</span>
+      <span class="version">v0.20</span>
       <!-- v0.12 M-8: 连接指示器——界面上能看出"正在连外网" -->
       <div class="connection-indicator" id="connection-indicator"></div>
       <button class="btn btn-sm theme-toggle" id="theme-toggle-btn" title="切换亮色/暗色主题" onclick="Dashboard.toggleTheme()" aria-label="切换亮色/暗色主题"><svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg><svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></button>
@@ -46,6 +46,7 @@
     <!-- 导航：对话（v0.19）/ 概览 / 数据 / 知识 / 产物 / 自动化 / SQL 历史 -->
     <ul class="nav-list">
       <li class="nav-item" data-tab="chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg>对话</li>
+      <li class="nav-item" data-tab="board"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg>看板</li>
       <li class="nav-item active" data-tab="overview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>概览</li>
       <li class="nav-item" data-tab="data"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>数据</li>
       <li class="nav-item" data-tab="knowledge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/><path d="M9 7h7"/><path d="M9 11h5"/></svg>知识</li>
@@ -95,6 +96,30 @@
             <button class="btn btn-primary" id="chat-send-btn" onclick="ChatModule.send()">发送</button>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- ===================== 看板（v0.20 自动探索） ===================== -->
+    <div id="tab-board" class="tab-panel">
+      <div class="panel-header">
+        <h2>看板</h2>
+        <div class="panel-header-actions">
+          <span class="header-meta" id="board-meta"></span>
+          <button class="btn btn-sm" type="button" onclick="BoardsModule.reload()">刷新</button>
+          <button class="btn btn-sm btn-primary" type="button" id="board-regenerate-btn" onclick="BoardsModule.regenerate()">重新生成</button>
+          <button class="btn btn-sm btn-danger" type="button" id="board-cancel-btn" onclick="BoardsModule.cancel()" hidden>取消生成</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="board-banner" id="board-banner" hidden></div>
+        <div class="board-grid" id="board-grid">
+          <div class="empty-state-rich">
+            <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg></span>
+            <p class="empty-state-title">还没有看板</p>
+            <p class="empty-state-text">连接或加载数据后会自动生成；也可以点右上角「重新生成」。</p>
+          </div>
+        </div>
+        <div class="board-rejected" id="board-rejected" hidden></div>
       </div>
     </div>
 
@@ -155,6 +180,7 @@
             <button class="subtab active" data-subtab="preview" onclick="Dashboard.switchSubTab('data','preview')">预览</button>
             <button class="subtab" data-subtab="profile" onclick="Dashboard.switchSubTab('data','profile')">体检</button>
             <button class="subtab" data-subtab="card" onclick="Dashboard.switchSubTab('data','card')">表卡片</button>
+            <button class="subtab" data-subtab="relations" onclick="Dashboard.switchSubTab('data','relations')">关系</button>
           </div>
           <div class="subtab-panel active" id="data-sub-preview">
             <div id="dataset-card-summary"></div>
@@ -171,6 +197,11 @@
           <div class="subtab-panel" id="data-sub-card">
             <div id="table-cards-content">
               <p class="empty-state">选择表后编辑用途、边界与字段含义。</p>
+            </div>
+          </div>
+          <div class="subtab-panel" id="data-sub-relations">
+            <div id="relations-content">
+              <p class="empty-state">加载或连接数据后，这里会显示数据关系图。</p>
             </div>
           </div>
         </section>
@@ -350,7 +381,7 @@
   </main>
 </div>
 <div class="toast-container" id="toast-container"></div>
-<script src="markdown.js?v=0.19.0"></script>
-<script src="app.js?v=0.19.0"></script>
+<script src="markdown.js?v=0.20.0"></script>
+<script src="app.js?v=0.20.0"></script>
 </body>
 </html>

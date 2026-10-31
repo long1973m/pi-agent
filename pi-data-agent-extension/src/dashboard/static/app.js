@@ -356,8 +356,8 @@
   // v0.17: last-tab key 升级为 v4；v1~v3 旧 key 读到即丢弃（不迁移不报错）
   const LAST_TAB_KEY = "dashboard-last-tab-v4";
   const LEGACY_LAST_TAB_KEYS = ["dashboard-last-tab", "dashboard-last-tab-v2", "dashboard-last-tab-v3"];
-  // 顺序与侧栏 nav 一致，Alt+1~7 对应
-  const VALID_TABS = ["chat", "overview", "data", "knowledge", "assets", "automation", "sql-history"];
+  // 顺序与侧栏 nav 一致，Alt+1~8 对应
+  const VALID_TABS = ["chat", "board", "overview", "data", "knowledge", "assets", "automation", "sql-history"];
 
   // 二级子 Tab 状态（一级 Tab → 当前子 Tab）
   const activeSubTabs = {
@@ -397,6 +397,7 @@
   function loadTab(tabId) {
     switch (tabId) {
       case "chat": ChatModule.init(); break;
+      case "board": BoardsModule.load(); break;
       case "overview": OverviewModule.load(); break;
       case "data": loadWorkbench(); break;
       case "knowledge": loadKnowledge(); break;
@@ -424,7 +425,9 @@
     });
 
     // 子 Tab 有独立数据源时按需加载（报告/图表/本地副本 各自一个接口）
-    if (tabId === "assets") {
+    if (tabId === "data" && subId === "relations") {
+      RelationsModule.load();
+    } else if (tabId === "assets") {
       if (subId === "reports") ReportsModule.load();
       else if (subId === "charts") ChartsModule.load();
       else if (subId === "materializations") MaterializationsModule.load();
@@ -4216,6 +4219,645 @@
 
   window.ChatModule = ChatModule;
 
+  // ========================================================================
+  // v0.20: 自动探索 —— 关系图与判断看板
+  //
+  // 关系图在「数据 > 关系」子 Tab；看板是独立一级 Tab。
+  // Mermaid / ECharts 作为 vendor 静态资源按需加载（首次进入才请求）。
+  // ========================================================================
+
+  const vendorScripts = new Map();
+
+  /** 按需加载 vendor 脚本（同一地址只加载一次） */
+  function loadVendorScript(src) {
+    if (vendorScripts.has(src)) return vendorScripts.get(src);
+    const promise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = src;
+      script.async = true;
+      script.onload = () => resolve();
+      script.onerror = () => {
+        vendorScripts.delete(src);
+        reject(new Error(`资源加载失败: ${src}`));
+      };
+      document.head.appendChild(script);
+    });
+    vendorScripts.set(src, promise);
+    return promise;
+  }
+
+  function chartColors() {
+    const dark = document.documentElement.getAttribute("data-theme") !== "light";
+    return {
+      text: dark ? "#aab3c5" : "#5b6475",
+      axis: dark ? "rgba(170, 179, 197, 0.35)" : "rgba(91, 100, 117, 0.35)",
+      split: dark ? "rgba(148, 163, 184, 0.12)" : "rgba(148, 163, 184, 0.22)",
+    };
+  }
+
+  function formatBoardValue(value, unit) {
+    if (value === null || value === undefined || value === "") return "—";
+    const asNumber = Number(value);
+    if (Number.isFinite(asNumber)) {
+      const formatted = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 }).format(asNumber);
+      return unit ? `${formatted} ${unit}` : formatted;
+    }
+    return String(value);
+  }
+
+  function numericCell(value) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  // ---------------------------------------------------------------- 关系图
+
+  const RELATION_SOURCE_LABELS = { inferred: "推断", confirmed: "已确认", constraint: "约束" };
+
+  const RelationsModule = {
+    loaded: false,
+    data: null,
+    mermaidSeq: 0,
+    eventsBound: false,
+
+    async load(force = false) {
+      if (this.loaded && !force) return;
+      this.loaded = true;
+      const box = document.getElementById("relations-content");
+      if (!box) return;
+      box.innerHTML = `<div class="skeleton">${[1, 2].map(() => '<div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div></div>').join("")}</div>`;
+      this.bindEvents();
+
+      try {
+        const res = await api.fetch("/explore/relations");
+        this.data = res.data || null;
+        await this.render();
+      } catch (err) {
+        box.innerHTML = `<p class="empty-state">关系图读取失败：${escapeHtml(err.message)}</p>`;
+      }
+    },
+
+    async render() {
+      const box = document.getElementById("relations-content");
+      if (!box) return;
+      const data = this.data;
+      if (!data) {
+        box.innerHTML = `<div class="empty-state-rich">
+          <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M9 6h6a3 3 0 0 1 3 3v6"/></svg></span>
+          <p class="empty-state-title">还没有关系图</p>
+          <p class="empty-state-text">连接或加载数据后会自动推断表间关系。</p>
+          <button class="btn btn-sm" type="button" onclick="RelationsModule.regenerate()">立即推断</button>
+        </div>`;
+        return;
+      }
+
+      const rows = data.relations.map((relation) => this.relationRow(relation)).join("");
+      box.innerHTML = `
+        <section class="panel relations-panel">
+          <div class="relations-head">
+            <span class="relations-meta">${escapeHtml(data.sourceKind)} · ${data.tables.length} 张表 · ${data.relations.length} 条关系</span>
+            <span class="relations-actions">
+              <button class="btn btn-sm" type="button" onclick="RelationsModule.copyMermaid()">复制 Mermaid</button>
+              <button class="btn btn-sm" type="button" onclick="RelationsModule.regenerate()">重新推断</button>
+            </span>
+          </div>
+          <div class="mermaid-canvas" id="mermaid-canvas"><div class="skeleton"><div class="skeleton-block"></div></div></div>
+          <div class="relations-list">${rows || '<p class="empty-state">没有推断出表间关系。若表里没有 xxx_id 一类的列，关系图可能只有实体。</p>'}</div>
+        </section>`;
+
+      const canvas = document.getElementById("mermaid-canvas");
+      try {
+        await this.renderMermaid(data.mermaid, canvas);
+      } catch (err) {
+        if (canvas) {
+          canvas.innerHTML = `<pre class="chat-pre">${escapeHtml(data.mermaid)}</pre>
+            <p class="empty-state">图形渲染失败（已回退为 Mermaid 文本）：${escapeHtml(err.message)}</p>`;
+        }
+      }
+    },
+
+    async renderMermaid(text, canvas) {
+      await loadVendorScript("/vendor/mermaid.min.js");
+      if (!window.mermaid) throw new Error("Mermaid 未加载");
+      window.mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: document.documentElement.getAttribute("data-theme") === "light" ? "default" : "dark",
+      });
+      this.mermaidSeq += 1;
+      const rendered = await window.mermaid.render(`pda-mermaid-${this.mermaidSeq}`, text);
+      canvas.innerHTML = rendered.svg;
+    },
+
+    relationRow(relation) {
+      const label = RELATION_SOURCE_LABELS[relation.source] || relation.source;
+      const confidence = Math.round((relation.confidence ?? 0) * 100);
+      const confirmButton = relation.source === "inferred"
+        ? `<button class="btn btn-sm btn-ghost" type="button" data-rel-confirm="${escapeHtml(relation.id)}">确认</button>`
+        : "";
+      return `<div class="relation-row">
+        <span class="relation-pair"><code>${escapeHtml(relation.from.table)}.${escapeHtml(relation.from.column)}</code>
+          <span class="relation-arrow">→</span>
+          <code>${escapeHtml(relation.to.table)}.${escapeHtml(relation.to.column)}</code></span>
+        <span class="relation-meta">${escapeHtml(label)} · 置信 ${confidence}%</span>
+        <span class="relation-actions">${confirmButton}
+          <button class="btn btn-sm btn-ghost" type="button" data-rel-reject="${escapeHtml(relation.id)}">删除</button>
+        </span>
+      </div>`;
+    },
+
+    bindEvents() {
+      if (this.eventsBound) return;
+      this.eventsBound = true;
+      document.addEventListener("click", (event) => {
+        const confirmButton = event.target.closest("[data-rel-confirm]");
+        if (confirmButton) {
+          this.feedback(confirmButton.dataset.relConfirm, "confirm");
+          return;
+        }
+        const rejectButton = event.target.closest("[data-rel-reject]");
+        if (rejectButton) this.feedback(rejectButton.dataset.relReject, "reject");
+      });
+    },
+
+    async feedback(id, action) {
+      try {
+        const res = await api.fetch("/explore/relations/feedback", {
+          method: "POST",
+          body: JSON.stringify({ id, action, expectedRevision: this.data ? this.data.revision : -1 }),
+        });
+        this.data = res.data;
+        await this.render();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    async regenerate() {
+      try {
+        const res = await api.fetch("/explore/relations/regenerate", { method: "POST" });
+        this.data = res.data;
+        await this.render();
+        showToast("关系已重新推断", "info");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    copyMermaid() {
+      if (!this.data || !this.data.mermaid) return;
+      copyToClipboard(this.data.mermaid);
+      showToast("Mermaid 已复制", "info");
+    },
+  };
+
+  window.RelationsModule = RelationsModule;
+
+  // ---------------------------------------------------------------- 判断看板
+
+  const CARD_TYPE_LABELS = { kpi: "KPI", line: "趋势", bar: "柱状", pie: "占比", scatter: "散点", table: "明细" };
+
+  const BoardsModule = {
+    loaded: false,
+    data: null,
+    status: null,
+    cardData: new Map(),
+    charts: [],
+    editingId: null,
+    pollTimer: null,
+    eventsBound: false,
+    resizeBound: false,
+
+    async load(force = false) {
+      if (this.loaded && !force) {
+        this.pollIfNeeded();
+        return;
+      }
+      this.loaded = true;
+      this.bindEvents();
+      const grid = document.getElementById("board-grid");
+      if (grid) grid.innerHTML = `<div class="skeleton">${[1, 2, 3, 4].map(() => '<div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>').join("")}</div>`;
+
+      try {
+        await Promise.all([this.fetchDashboard(), this.fetchStatus()]);
+        this.render();
+        this.pollIfNeeded();
+        await this.loadAllCardData();
+        this.renderCards();
+      } catch (err) {
+        if (grid) grid.innerHTML = `<p class="empty-state">看板读取失败：${escapeHtml(err.message)}</p>`;
+      }
+    },
+
+    async reload() {
+      await this.load(true);
+    },
+
+    async fetchDashboard() {
+      const res = await api.fetch("/dashboard");
+      this.data = res.data || null;
+    },
+
+    async fetchStatus() {
+      const res = await api.fetch("/explore/status");
+      this.status = res.data || null;
+    },
+
+    async loadAllCardData() {
+      this.cardData = new Map();
+      const cards = this.data ? this.data.cards : [];
+      await Promise.all(cards.map(async (card) => {
+        try {
+          const res = await api.fetch(`/dashboard/cards/${encodeURIComponent(card.id)}/data`);
+          this.cardData.set(card.id, res.data);
+        } catch (err) {
+          this.cardData.set(card.id, { error: err.message });
+        }
+      }));
+    },
+
+    async regenerate() {
+      try {
+        await api.fetch("/dashboard/regenerate", { method: "POST" });
+        showToast("已开始生成看板", "info");
+        await this.fetchStatus();
+        this.renderStatus();
+        this.pollIfNeeded();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    async cancel() {
+      try {
+        await api.fetch("/explore/cancel", { method: "POST" });
+        showToast("已请求取消", "info");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    pollIfNeeded() {
+      const active = !!(this.status && (this.status.running || this.status.pending));
+      const cancelBtn = document.getElementById("board-cancel-btn");
+      if (cancelBtn) cancelBtn.hidden = !active;
+      const regenBtn = document.getElementById("board-regenerate-btn");
+      if (regenBtn) regenBtn.disabled = active;
+
+      if (active && !this.pollTimer) {
+        this.pollTimer = setInterval(async () => {
+          try {
+            await this.fetchStatus();
+            const stillActive = !!(this.status && (this.status.running || this.status.pending));
+            this.renderStatus();
+            if (!stillActive) {
+              clearInterval(this.pollTimer);
+              this.pollTimer = null;
+              await Promise.all([this.fetchDashboard(), this.fetchStatus()]);
+              this.render();
+              await this.loadAllCardData();
+              this.renderCards();
+              this.pollIfNeeded();
+            }
+          } catch {
+            // 轮询失败下一轮再试
+          }
+        }, 2000);
+      } else if (!active && this.pollTimer) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = null;
+      }
+    },
+
+    render() {
+      this.renderStatus();
+      this.renderCards();
+    },
+
+    renderStatus() {
+      const meta = document.getElementById("board-meta");
+      const banner = document.getElementById("board-banner");
+      if (!meta || !banner) return;
+      const dashboard = this.data;
+      const status = this.status;
+
+      const parts = [];
+      if (dashboard && dashboard.generatedAt) parts.push(`上次生成 ${formatDate(dashboard.generatedAt)}`);
+      if (dashboard) parts.push(`${dashboard.cards.length} 张卡`);
+      if (status && status.autoExplore === false) parts.push("自动探索已关闭");
+      meta.textContent = parts.join(" · ");
+
+      if (status && (status.running || status.pending)) {
+        banner.hidden = false;
+        banner.textContent = "正在探索数据并生成看板…（可取消）";
+        return;
+      }
+      if (status && status.error) {
+        banner.hidden = false;
+        banner.textContent = `探索失败：${status.error}`;
+        return;
+      }
+      if (dashboard && dashboard.status === "stale") {
+        banner.hidden = false;
+        banner.textContent = "数据表结构可能已变化，建议重新生成看板。";
+        return;
+      }
+      if (dashboard && dashboard.status === "error" && dashboard.error) {
+        banner.hidden = false;
+        banner.textContent = `看板生成失败：${dashboard.error}`;
+        return;
+      }
+      banner.hidden = true;
+    },
+
+    renderCards() {
+      const grid = document.getElementById("board-grid");
+      const rejected = document.getElementById("board-rejected");
+      if (!grid || !rejected) return;
+
+      this.charts.forEach((chart) => {
+        try { chart.dispose(); } catch { /* 已释放 */ }
+      });
+      this.charts = [];
+
+      const cards = this.data ? this.data.cards : [];
+      if (cards.length === 0) {
+        grid.innerHTML = `<div class="empty-state-rich">
+          <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg></span>
+          <p class="empty-state-title">还没有看板</p>
+          <p class="empty-state-text">连接或加载数据后会自动生成；也可以点右上角「重新生成」。</p>
+        </div>`;
+      } else {
+        grid.innerHTML = cards.map((card) => this.cardHtml(card)).join("");
+        for (const card of cards) this.drawCardGraphic(card);
+      }
+
+      const rejectedItems = this.data && this.data.rejected ? this.data.rejected : [];
+      if (rejectedItems.length > 0) {
+        rejected.hidden = false;
+        rejected.innerHTML = `<div class="board-rejected-head">AI 提议但未通过校验（${rejectedItems.length}）</div>
+          <ul class="board-rejected-list">${rejectedItems.map((item) =>
+            `<li><strong>${escapeHtml(item.title)}</strong>：${escapeHtml(item.reason)}</li>`).join("")}</ul>`;
+      } else {
+        rejected.hidden = true;
+        rejected.innerHTML = "";
+      }
+    },
+
+    cardHtml(card) {
+      const typeLabel = CARD_TYPE_LABELS[card.type] || card.type;
+      const data = this.cardData.get(card.id);
+      const editing = this.editingId === card.id;
+
+      let body = "";
+      if (editing) {
+        body = `<div class="board-card-edit">
+          <label>标题<input class="inline-edit" data-edit-title value="${escapeHtml(card.title)}"></label>
+          <label>类型<select class="select" data-edit-type>${["kpi", "line", "bar", "pie", "scatter", "table"].map((type) =>
+            `<option value="${type}" ${type === card.type ? "selected" : ""}>${CARD_TYPE_LABELS[type]}</option>`).join("")}</select></label>
+          <label>维度 x<input class="inline-edit" data-edit-x value="${escapeHtml(card.x || "")}" placeholder="如 order_date"></label>
+          <label>指标 y<input class="inline-edit" data-edit-y value="${escapeHtml(card.y || "")}" placeholder="如 total"></label>
+          <label>单位<input class="inline-edit" data-edit-unit value="${escapeHtml(card.unit || "")}" placeholder="如 元"></label>
+          <div class="board-card-edit-actions">
+            <button class="btn btn-sm btn-primary" type="button" data-save-card="${escapeHtml(card.id)}">保存并重算</button>
+            <button class="btn btn-sm" type="button" data-cancel-edit="${escapeHtml(card.id)}">取消</button>
+          </div>
+        </div>`;
+      } else if (card.type === "kpi") {
+        body = this.kpiHtml(card, data);
+      } else if (card.type === "table") {
+        body = this.tableHtml(data);
+      } else {
+        body = `<div class="board-chart" id="board-chart-${escapeHtml(card.id)}">
+          <p class="empty-state">${data ? "无数据" : "加载中…"}</p>
+        </div>`;
+      }
+
+      return `<section class="board-card board-card-${card.type}" data-card-id="${escapeHtml(card.id)}">
+        <div class="board-card-head">
+          <span class="board-card-title">${escapeHtml(card.title)}</span>
+          <span class="board-card-tag">${typeLabel}</span>
+          <span class="board-card-actions">
+            ${editing ? "" : `<button class="btn btn-sm btn-ghost" type="button" data-edit-card="${escapeHtml(card.id)}">编辑</button>`}
+            <button class="btn btn-sm btn-ghost" type="button" data-delete-card="${escapeHtml(card.id)}">删除</button>
+          </span>
+        </div>
+        ${body}
+        ${card.rationale ? `<p class="board-card-rationale">${escapeHtml(card.rationale)}</p>` : ""}
+      </section>`;
+    },
+
+    kpiHtml(card, data) {
+      if (!data) return `<div class="board-kpi-value">…</div>`;
+      if (data.error) return `<div class="board-kpi-value board-kpi-error">读取失败</div>`;
+      if (!data.rows || data.rows.length === 0) return `<div class="board-kpi-value">—<span class="board-kpi-note">数据不足</span></div>`;
+      const index = card.y ? data.columns.findIndex((column) => column.toLowerCase() === card.y.toLowerCase()) : 0;
+      const value = data.rows[0][index >= 0 ? index : 0];
+      return `<div class="board-kpi-value">${escapeHtml(formatBoardValue(value, card.unit))}</div>`;
+    },
+
+    tableHtml(data) {
+      if (!data) return `<p class="empty-state">加载中…</p>`;
+      if (data.error) return `<p class="empty-state">读取失败：${escapeHtml(data.error)}</p>`;
+      if (!data.rows || data.rows.length === 0) return `<p class="empty-state">数据不足</p>`;
+      const rows = data.rows.slice(0, 50).map((row) => `<tr>${data.columns.map((_, index) =>
+        `<td>${escapeHtml(formatBoardValue(row[index]))}</td>`).join("")}</tr>`).join("");
+      return `<div class="board-table-wrap"><table class="board-table">
+        <thead><tr>${data.columns.map((column) => `<th>${escapeHtml(column)}</th>`).join("")}</tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+    },
+
+    drawCardGraphic(card) {
+      if (card.type === "kpi" || card.type === "table" || this.editingId === card.id) return;
+      const data = this.cardData.get(card.id);
+      const container = document.getElementById(`board-chart-${card.id}`);
+      if (!container) return;
+
+      if (!data) {
+        container.innerHTML = '<p class="empty-state">加载中…</p>';
+        return;
+      }
+      if (data.error) {
+        container.innerHTML = `<p class="empty-state">读取失败：${escapeHtml(data.error)}</p>`;
+        return;
+      }
+      if (!data.rows || data.rows.length === 0) {
+        container.innerHTML = '<p class="empty-state">数据不足</p>';
+        return;
+      }
+
+      const option = this.chartOption(card, data);
+      if (!option) {
+        container.innerHTML = '<p class="empty-state">无法绘制（检查维度与指标列）</p>';
+        return;
+      }
+
+      loadVendorScript("/vendor/echarts.min.js")
+        .then(() => {
+          if (!window.echarts) throw new Error("ECharts 未加载");
+          const chart = window.echarts.init(container);
+          chart.setOption(option);
+          this.charts.push(chart);
+          if (!this.resizeBound) {
+            this.resizeBound = true;
+            window.addEventListener("resize", () => {
+              this.charts.forEach((item) => { try { item.resize(); } catch { /* 已释放 */ } });
+            });
+          }
+        })
+        .catch((err) => {
+          container.innerHTML = `<p class="empty-state">图表渲染失败：${escapeHtml(err.message)}</p>`;
+        });
+    },
+
+    chartOption(card, data) {
+      const colors = chartColors();
+      const findIndex = (name) => data.columns.findIndex((column) => column.toLowerCase() === String(name || "").toLowerCase());
+      const xIndex = card.x ? findIndex(card.x) : 0;
+      const yIndex = card.y ? findIndex(card.y) : 1;
+      if (card.type === "scatter") {
+        if (xIndex < 0 || yIndex < 0) return null;
+        const points = data.rows
+          .map((row) => [numericCell(row[xIndex]), numericCell(row[yIndex])])
+          .filter((pair) => pair[0] !== null && pair[1] !== null);
+        return {
+          backgroundColor: "transparent",
+          textStyle: { color: colors.text },
+          grid: { left: 48, right: 20, top: 24, bottom: 36 },
+          tooltip: { trigger: "item" },
+          xAxis: { type: "value", axisLine: { lineStyle: { color: colors.axis } }, splitLine: { lineStyle: { color: colors.split } } },
+          yAxis: { type: "value", axisLine: { lineStyle: { color: colors.axis } }, splitLine: { lineStyle: { color: colors.split } } },
+          series: [{ type: "scatter", symbolSize: 8, data: points }],
+        };
+      }
+
+      if (xIndex < 0 || yIndex < 0) return null;
+      const categories = data.rows.map((row) => String(row[xIndex] ?? ""));
+      const values = data.rows.map((row) => numericCell(row[yIndex]) ?? 0);
+
+      if (card.type === "pie") {
+        return {
+          backgroundColor: "transparent",
+          textStyle: { color: colors.text },
+          tooltip: { trigger: "item", formatter: "{b}: {c} ({d}%)" },
+          series: [{
+            type: "pie",
+            radius: ["38%", "68%"],
+            label: { color: colors.text },
+            data: categories.map((name, index) => ({ name, value: values[index] })),
+          }],
+        };
+      }
+
+      const base = {
+        backgroundColor: "transparent",
+        textStyle: { color: colors.text },
+        grid: { left: 52, right: 20, top: 24, bottom: 48 },
+        tooltip: { trigger: "axis" },
+        xAxis: {
+          type: "category",
+          data: categories,
+          axisLine: { lineStyle: { color: colors.axis } },
+          axisLabel: { color: colors.text, interval: "auto" },
+        },
+        yAxis: {
+          type: "value",
+          axisLine: { lineStyle: { color: colors.axis } },
+          splitLine: { lineStyle: { color: colors.split } },
+          axisLabel: { color: colors.text },
+        },
+      };
+
+      if (card.type === "line") {
+        base.series = [{ type: "line", smooth: true, showSymbol: false, areaStyle: { opacity: 0.12 }, data: values }];
+      } else {
+        base.series = [{ type: "bar", data: values, barMaxWidth: 28 }];
+      }
+      return base;
+    },
+
+    bindEvents() {
+      if (this.eventsBound) return;
+      this.eventsBound = true;
+
+      document.addEventListener("click", async (event) => {
+        const editButton = event.target.closest("[data-edit-card]");
+        if (editButton) {
+          this.editingId = editButton.dataset.editCard;
+          this.renderCards();
+          return;
+        }
+        const cancelButton = event.target.closest("[data-cancel-edit]");
+        if (cancelButton) {
+          this.editingId = null;
+          this.renderCards();
+          return;
+        }
+        const saveButton = event.target.closest("[data-save-card]");
+        if (saveButton) {
+          await this.saveCard(saveButton.dataset.saveCard);
+          return;
+        }
+        const deleteButton = event.target.closest("[data-delete-card]");
+        if (deleteButton) {
+          await this.deleteCard(deleteButton.dataset.deleteCard);
+        }
+      });
+    },
+
+    async saveCard(id) {
+      const cardEl = document.querySelector(`.board-card[data-card-id="${CSS.escape(id)}"]`);
+      if (!cardEl || !this.data) return;
+      const read = (selector) => {
+        const field = cardEl.querySelector(selector);
+        return field ? field.value.trim() : "";
+      };
+      const body = {
+        expectedRevision: this.data.revision,
+        title: read("[data-edit-title]"),
+        type: read("[data-edit-type]"),
+        x: read("[data-edit-x]"),
+        y: read("[data-edit-y]"),
+        unit: read("[data-edit-unit]"),
+      };
+
+      try {
+        const res = await api.fetch(`/dashboard/cards/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify(body),
+        });
+        this.data = res.data;
+        this.editingId = null;
+        await this.loadAllCardData();
+        this.renderCards();
+        showToast("卡片已更新", "info");
+      } catch (err) {
+        if (err.code === "REVISION_CONFLICT") {
+          await this.reload();
+        }
+        showToast(err.message, "error");
+      }
+    },
+
+    async deleteCard(id) {
+      if (!this.data) return;
+      try {
+        const res = await api.fetch(`/dashboard/cards/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          body: JSON.stringify({ expectedRevision: this.data.revision }),
+        });
+        this.data = res.data;
+        this.cardData.delete(id);
+        this.renderCards();
+        showToast("卡片已删除", "info");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+  };
+
+  window.BoardsModule = BoardsModule;
+
   // Expose to modules
   window.Dashboard = {
     apiFetch: api.fetch.bind(api),
@@ -4355,7 +4997,7 @@
 
   // 全局键盘快捷键
   document.addEventListener("keydown", (e) => {
-    // Alt+1~7 切换一级 Tab（v0.19：对话 / 概览 / 数据 / 知识 / 产物 / 自动化 / SQL 历史）
+    // Alt+1~8 切换一级 Tab（v0.20：对话 / 看板 / 概览 / 数据 / 知识 / 产物 / 自动化 / SQL 历史）
     if (e.altKey && !e.ctrlKey && !e.metaKey) {
       const idx = parseInt(e.key, 10) - 1;
       if (idx >= 0 && idx < VALID_TABS.length) {

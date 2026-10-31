@@ -13,6 +13,7 @@ import type { QueryMemoryManager } from "../hooks/query-memory.js";
 import type { TableCardStore } from "../table-cards/store.js";
 import type { L2DeliveredState } from "../hooks/l2-injection.js";
 import type { VerifiedQueriesManager } from "../hooks/verified-queries.js";
+import type { ExploreService } from "../exploration/service.js";
 import { maskPII } from "../pii-guard.js";
 
 /** 工具运行时上下文 */
@@ -32,6 +33,8 @@ export interface ToolContext {
   l2State?: L2DeliveredState;
   /** v0.15 VQ-1: 已验证查询管理器（知识层；缺失时命中注入静默，兼容既有测试桩） */
   verifiedQueries?: VerifiedQueriesManager;
+  /** v0.20: 自动探索服务（连接/加载成功后触发关系图与看板生成；测试桩可缺省） */
+  explore?: ExploreService;
 }
 
 /** 工具注册参数 */

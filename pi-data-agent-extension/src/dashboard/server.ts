@@ -48,6 +48,7 @@ import { createOverviewRouter } from "./routes/overview.js";
 import { createScheduledTasksRouter } from "./routes/scheduled-tasks.js";
 import { createProjectsRouter } from "./routes/projects.js";
 import { createChatRouter } from "./routes/chat.js";
+import { createExploreRouter } from "./routes/explore.js";
 import { createProjectContext } from "./middleware/project-context.js";
 import { ProjectRegistry, makeProjectId } from "./services/project-registry.js";
 import { ProjectEnginePool } from "./services/project-scope.js";
@@ -183,6 +184,8 @@ export async function createDashboardServer(
     activeProjectId,
     activeUploadsDir: deps.uploadsDir,
   }));
+  // v0.20: 自动探索产物（关系图 / 看板）按项目作用域读写
+  app.use(createExploreRouter(deps));
 
   // ======== API 路由 ========
   app.use(createHealthRouter(writeToken));

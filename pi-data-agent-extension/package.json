@@ -1,6 +1,6 @@
 {
   "name": "pi-data-agent-extension",
-  "version": "0.19.1",
+  "version": "0.20.0",
   "description": "Natural-language data analysis for Pi: DuckDB querying, semantic data dictionary, analysis skills, charts, reports, and a local dashboard",
   "type": "module",
   "main": "dist/index.js",
@@ -16,7 +16,7 @@
   "homepage": "https://github.com/long1973m/pi-agent/tree/main/pi-data-agent-extension",
   "bugs": "https://github.com/long1973m/pi-agent/issues",
   "scripts": {
-    "build": "rm -rf dist && ./node_modules/.bin/tsc && cp -r src/dashboard/static dist/dashboard/",
+    "build": "rm -rf dist && ./node_modules/.bin/tsc && cp -r src/dashboard/static dist/dashboard/ && mkdir -p dist/dashboard/static/vendor && cp node_modules/mermaid/dist/mermaid.min.js node_modules/echarts/dist/echarts.min.js dist/dashboard/static/vendor/",
     "check": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -51,6 +51,7 @@
     "@types/express": "^4.17.21",
     "@types/node": "^22.0.0",
     "@vitest/coverage-v8": "^2.1.9",
+    "mermaid": "^11.17.2",
     "tsx": "^4.19.0",
     "typescript": "^5.9.3",
     "vitest": "^2.1.0"

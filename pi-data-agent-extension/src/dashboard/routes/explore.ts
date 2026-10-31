@@ -1,0 +1,195 @@
+/**
+ * v0.20 — 探索路由
+ *
+ * GET  /api/explore/status          状态（生成中 / pending / 产物 revision）
+ * GET  /api/explore/relations       关系 + Mermaid 文本
+ * POST /api/explore/relations/regenerate   只重算关系（不调 LLM）
+ * POST /api/explore/relations/feedback     确认 / 删除一条关系
+ * POST /api/explore/cancel          取消进行中的生成
+ * GET  /api/dashboard               看板卡片（不含数据）
+ * GET  /api/dashboard/cards/:id/data       按需执行卡片 SQL
+ * POST /api/dashboard/regenerate    重新生成看板（后台）
+ * PATCH  /api/dashboard/cards/:id   编辑卡片（会重新校验）
+ * DELETE /api/dashboard/cards/:id   删除卡片
+ *
+ * 全部按当前项目作用域（X-Project-Id）读写，engine 来自项目池。
+ */
+
+import { Router } from "express";
+import type { Request, Response } from "express";
+import { randomUUID } from "node:crypto";
+
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
+import type { DashboardDependencies } from "../server.js";
+import { getExploreService, ExploreError } from "../../exploration/service.js";
+import type { CardPatch } from "../../exploration/service.js";
+
+function fail(res: Response, status: number, code: string, message: string): void {
+  res.status(status).json({ error: { code, message }, meta: { requestId: randomUUID() } });
+}
+
+function handleError(res: Response, err: unknown): void {
+  if (err instanceof ExploreError) {
+    fail(res, err.status, err.code, err.message);
+    return;
+  }
+  const code = (err as { code?: string })?.code;
+  if (code === "REVISION_CONFLICT") {
+    fail(res, 409, "REVISION_CONFLICT", err instanceof Error ? err.message : "版本冲突");
+    return;
+  }
+  fail(res, 500, "EXPLORE_ERROR", err instanceof Error ? err.message : "探索操作失败");
+}
+
+function parseRevision(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : -1;
+}
+
+export function createExploreRouter(deps: DashboardDependencies): Router {
+  const router = Router();
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
+
+  const serviceFor = (res: Response) => {
+    const scope = scopeFor(res);
+    return getExploreService({
+      projectDir: scope.projectDir,
+      cwd: scope.cwd,
+      callLLM: deps.callLLM,
+    });
+  };
+
+  router.get("/api/explore/status", async (_req: Request, res: Response) => {
+    try {
+      const scope = scopeFor(res);
+      const service = serviceFor(res);
+      res.json({ data: await service.status(scope.engine), meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get("/api/explore/relations", (_req: Request, res: Response) => {
+    try {
+      const service = serviceFor(res);
+      res.json({ data: service.getRelations(), meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post("/api/explore/relations/regenerate", async (_req: Request, res: Response) => {
+    try {
+      const scope = scopeFor(res);
+      const service = serviceFor(res);
+      res.json({ data: await service.regenerateRelations(scope.engine), meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post("/api/explore/relations/feedback", (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const id = typeof body.id === "string" ? body.id : "";
+      const action = body.action === "confirm" || body.action === "reject" ? body.action : null;
+      if (!id || !action) {
+        fail(res, 400, "INVALID_FEEDBACK", "需要 id 与 action（confirm/reject）");
+        return;
+      }
+      const service = serviceFor(res);
+      const view = service.feedbackRelation(id, action, parseRevision(body.expectedRevision));
+      res.json({ data: view, meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post("/api/explore/cancel", (_req: Request, res: Response) => {
+    const service = serviceFor(res);
+    service.cancel();
+    res.json({ data: { cancelled: true }, meta: { requestId: randomUUID() } });
+  });
+
+  router.get("/api/dashboard", async (_req: Request, res: Response) => {
+    try {
+      const scope = scopeFor(res);
+      const service = serviceFor(res);
+      res.json({ data: await service.getDashboard(scope.engine), meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get("/api/dashboard/cards/:id/data", async (req: Request, res: Response) => {
+    try {
+      const scope = scopeFor(res);
+      if (!scope.engine) {
+        fail(res, 503, "ENGINE_UNAVAILABLE", scope.degradedMessage ?? "该项目数据库暂不可用");
+        return;
+      }
+      const service = serviceFor(res);
+      const data = await service.cardData(scope.engine, String(req.params.id));
+      res.json({ data, meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post("/api/dashboard/regenerate", (_req: Request, res: Response) => {
+    try {
+      const scope = scopeFor(res);
+      if (!scope.engine) {
+        fail(res, 503, "ENGINE_UNAVAILABLE", scope.degradedMessage ?? "该项目数据库暂不可用");
+        return;
+      }
+      const service = serviceFor(res);
+      void service.generate(scope.engine);
+      res.json({ data: { started: true }, meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.patch("/api/dashboard/cards/:id", async (req: Request, res: Response) => {
+    try {
+      const scope = scopeFor(res);
+      if (!scope.engine) {
+        fail(res, 503, "ENGINE_UNAVAILABLE", scope.degradedMessage ?? "该项目数据库暂不可用");
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const patch: CardPatch = {};
+      if (typeof body.title === "string") patch.title = body.title;
+      if (typeof body.type === "string") patch.type = body.type as CardPatch["type"];
+      if (typeof body.x === "string") patch.x = body.x;
+      if (typeof body.y === "string") patch.y = body.y;
+      if (typeof body.unit === "string") patch.unit = body.unit;
+
+      const service = serviceFor(res);
+      const view = await service.updateCard(
+        scope.engine,
+        String(req.params.id),
+        patch,
+        parseRevision(body.expectedRevision),
+      );
+      res.json({ data: view, meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.delete("/api/dashboard/cards/:id", (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const expectedRevision = parseRevision(body.expectedRevision ?? req.query.expectedRevision);
+      const service = serviceFor(res);
+      const view = service.deleteCard(String(req.params.id), expectedRevision);
+      res.json({ data: view, meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  return router;
+}

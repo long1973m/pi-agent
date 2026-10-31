@@ -3765,3 +3765,258 @@ body {
 [data-theme="light"] .chat-attachment {
   border-color: var(--border-strong);
 }
+
+/* ==========================================================================
+ * v0.20 自动探索：判断看板 + 关系图
+ * ======================================================================== */
+
+.board-banner {
+  margin-bottom: var(--space-3);
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--warning-subtle);
+  color: var(--warning);
+  font-size: 12px;
+}
+
+.board-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: var(--space-4);
+  align-items: stretch;
+}
+
+.board-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.board-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.board-card-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-high);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-card-tag {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-low);
+  flex-shrink: 0;
+}
+
+.board-card-actions {
+  display: inline-flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.board-kpi-value {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-high);
+  line-height: 1.2;
+  padding: var(--space-2) 0;
+  word-break: break-word;
+}
+
+.board-kpi-note {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-low);
+  margin-top: 4px;
+}
+
+.board-kpi-error {
+  color: var(--danger);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.board-chart {
+  width: 100%;
+  height: 220px;
+}
+
+.board-card-rationale {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-low);
+  line-height: 1.5;
+}
+
+.board-card-edit {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--space-2);
+}
+
+.board-card-edit label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-low);
+}
+
+.board-card-edit-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: var(--space-2);
+  justify-content: flex-end;
+}
+
+.board-table-wrap {
+  max-height: 220px;
+  overflow: auto;
+}
+
+.board-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.board-table th,
+.board-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.board-table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface-2);
+  color: var(--text-mid);
+  font-weight: 600;
+}
+
+.board-rejected {
+  margin-top: var(--space-5);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: var(--space-3) var(--space-4);
+}
+
+.board-rejected-head {
+  font-size: 12px;
+  color: var(--warning);
+  margin-bottom: var(--space-2);
+}
+
+.board-rejected-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text-low);
+  line-height: 1.7;
+}
+
+/* ---------------------------------------------------------------- 关系图 */
+
+.relations-panel {
+  margin: 0;
+}
+
+.relations-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-3);
+}
+
+.relations-meta {
+  font-size: 12px;
+  color: var(--text-low);
+}
+
+.relations-actions {
+  display: inline-flex;
+  gap: var(--space-2);
+}
+
+.mermaid-canvas {
+  overflow: auto;
+  background: var(--surface-deep);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: var(--space-4);
+  margin-bottom: var(--space-4);
+  min-height: 160px;
+  display: flex;
+  justify-content: center;
+}
+
+.mermaid-canvas svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.relations-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.relation-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  font-size: 12px;
+}
+
+.relation-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 220px;
+}
+
+.relation-pair code {
+  font-family: var(--font-mono);
+  color: var(--text-high);
+}
+
+.relation-arrow {
+  color: var(--text-low);
+}
+
+.relation-meta {
+  color: var(--text-low);
+  white-space: nowrap;
+}
+
+.relation-actions {
+  display: inline-flex;
+  gap: 4px;
+}

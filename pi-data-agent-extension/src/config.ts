@@ -49,6 +49,8 @@ export interface AppConfig {
   l2InjectionEnabled: boolean;
   /** v0.15 VQ-1: 已验证查询容量上限（知识层不驱逐，超限拒绝新入库并提示 revoke） */
   maxVerifiedQueries: number;
+  /** v0.20: 连接/加载数据后是否自动探索（关系图 + 判断看板），默认 true */
+  autoExplore: boolean;
 }
 
 /** 每次加载都按最终 cwd 创建默认配置，避免路径和数组跨实例共享。 */
@@ -73,6 +75,7 @@ function createDefaults(cwd: string): AppConfig {
     dbMaxMaterializeRows: 500_000,
     l2InjectionEnabled: true,
     maxVerifiedQueries: 200,
+    autoExplore: true,
   };
 }
 
@@ -92,6 +95,7 @@ const ENV_MAP: Record<string, keyof AppConfig> = {
   PI_DATA_AGENT_DB_MAX_MATERIALIZE_ROWS: "dbMaxMaterializeRows",
   PI_DATA_AGENT_L2_INJECTION: "l2InjectionEnabled",
   PI_DATA_AGENT_MAX_VERIFIED_QUERIES: "maxVerifiedQueries",
+  PI_DATA_AGENT_AUTO_EXPLORE: "autoExplore",
 };
 
 /** 从环境变量读取配置 */
@@ -112,6 +116,10 @@ function readFromEnv(): Partial<AppConfig> {
       case "debug":
         // 支持 PI_DATA_AGENT_DEBUG=1 或 true
         result.debug = value === "1" || value.toLowerCase() === "true";
+        break;
+      case "autoExplore":
+        // 支持 off / 0 / false 关闭；其余视为开启
+        result.autoExplore = !["off", "0", "false"].includes(value.toLowerCase());
         break;
       case "maxQueryMemoryEntries":
       case "previewLimit":
