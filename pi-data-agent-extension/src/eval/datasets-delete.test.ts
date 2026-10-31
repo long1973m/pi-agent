@@ -7,7 +7,7 @@
  * - D3: confirm 值与表名不匹配 → 400 CONFIRM_REQUIRED
  * - D4: 非法表名 → 400 INVALID_TABLE_NAME
  * - D5: 未知表 → 404 TABLE_NOT_FOUND
- * - D6: engine 为 null → 503 ENGINE_UNAVAILABLE
+ * - D6: engine 为 null → 503 PROJECT_ENGINE_UNAVAILABLE
  * - D7: 级联清理——表卡片与字典条目随删表一并清理
  *
  * 测试约束：独立临时目录（不写共享 session.duckdb），不依赖网络与真实 LLM。
@@ -209,7 +209,7 @@ describe("DELETE /api/datasets/:table（v0.12 删除表能力）", () => {
     expect(body?.error?.code).toBe("TABLE_NOT_FOUND");
   });
 
-  it("D6: engine 为 null → 503 ENGINE_UNAVAILABLE", async () => {
+  it("D6: engine 为 null → 503 PROJECT_ENGINE_UNAVAILABLE", async () => {
     tmpDir = mkdtempSync(join(tmpdir(), "pi-ds-delete-null-"));
     const config = makeIsolatedConfig(tmpDir);
     const router = createDatasetsRouter({
@@ -223,7 +223,7 @@ describe("DELETE /api/datasets/:table（v0.12 删除表能力）", () => {
       body: { confirm: "whatever" },
     });
     expect(statusCode).toBe(503);
-    expect(body?.error?.code).toBe("ENGINE_UNAVAILABLE");
+    expect(body?.error?.code).toBe("PROJECT_ENGINE_UNAVAILABLE");
   });
 
   it("D7: 级联清理——表卡片与字典条目随删表一并清理", async () => {

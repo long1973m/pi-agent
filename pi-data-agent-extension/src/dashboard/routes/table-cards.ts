@@ -13,6 +13,7 @@ import { randomUUID } from "node:crypto";
 import { TableCardStore, RevisionConflictError } from "../../table-cards/store.js";
 import type { TableCardUpdate } from "../../table-cards/store.js";
 import { draftCardForTable } from "../../table-cards/draft.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 
 /** 校验并提取可更新字段 */
@@ -31,11 +32,14 @@ function extractUpdate(body: Record<string, unknown>): TableCardUpdate {
 
 export function createTableCardsRouter(deps: DashboardDependencies): Router {
   const router = Router();
-  const store = new TableCardStore(deps.projectDir);
+  // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
+
 
   /** 全部卡片 */
   router.get("/api/table-cards", (_req: Request, res: Response) => {
     try {
+      const store = new TableCardStore(scopeFor(res).projectDir);
       const { cards, revision } = store.list();
       res.json({ data: { cards, revision }, meta: { requestId: randomUUID() } });
     } catch (err) {
@@ -46,6 +50,7 @@ export function createTableCardsRouter(deps: DashboardDependencies): Router {
 
   /** 单张卡片 */
   router.get("/api/table-cards/:table", (req: Request, res: Response) => {
+    const store = new TableCardStore(scopeFor(res).projectDir);
     const table = req.params.table as string;
     if (!/^[\w.-]+$/.test(table)) {
       res.status(400).json({ error: { code: "INVALID_TABLE_NAME", message: "无效的表名" }, meta: { requestId: randomUUID() } });
@@ -68,6 +73,7 @@ export function createTableCardsRouter(deps: DashboardDependencies): Router {
 
   /** 用户编辑 / 确认 */
   router.put("/api/table-cards/:table", (req: Request, res: Response) => {
+    const store = new TableCardStore(scopeFor(res).projectDir);
     const table = req.params.table as string;
     if (!/^[\w.-]+$/.test(table)) {
       res.status(400).json({ error: { code: "INVALID_TABLE_NAME", message: "无效的表名" }, meta: { requestId: randomUUID() } });
@@ -105,9 +111,12 @@ export function createTableCardsRouter(deps: DashboardDependencies): Router {
       return;
     }
 
+    const store = new TableCardStore(scopeFor(res).projectDir);
+    const scope = scopeFor(res);
+
     // 风格对齐字典推断路由：依赖缺失 → 503
-    if (!deps.engine) {
-      res.status(503).json({ error: { code: "ENGINE_UNAVAILABLE", message: "DuckDB 引擎不可用，请先在 TUI 中加载数据集" }, meta: { requestId: randomUUID() } });
+    if (!scope.engine) {
+      res.status(503).json({ error: { code: "PROJECT_ENGINE_UNAVAILABLE", message: scope.degradedMessage ?? "DuckDB 引擎不可用，请先在 TUI 中加载数据集", degraded: scope.degraded }, meta: { requestId: randomUUID() } });
       return;
     }
     if (!deps.callLLM) {
@@ -117,7 +126,7 @@ export function createTableCardsRouter(deps: DashboardDependencies): Router {
 
     // 表必须真实存在（schema 可读）
     try {
-      await deps.engine.getSchema(table);
+      await scope.engine.getSchema(table);
     } catch {
       res.status(404).json({ error: { code: "TABLE_NOT_FOUND", message: `表 "${table}" 在当前数据集中不存在` }, meta: { requestId: randomUUID() } });
       return;
@@ -126,7 +135,7 @@ export function createTableCardsRouter(deps: DashboardDependencies): Router {
     try {
       const recentQueries = deps.queryMemory?.getMemory()?.entries ?? [];
       const card = await draftCardForTable(
-        { store, engine: deps.engine, callLLM: deps.callLLM, recentQueries },
+        { store, engine: scope.engine, callLLM: deps.callLLM, recentQueries },
         table,
       );
       store.saveDraft(card);

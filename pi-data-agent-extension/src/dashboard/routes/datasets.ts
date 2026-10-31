@@ -20,11 +20,12 @@ import { normalizeSql } from "../../utils/sql-normalizer.js";
 import { quoteSqlIdentifier } from "../../utils/sql.js";
 import { TableCardStore } from "../../table-cards/store.js";
 import { createLogger } from "../../utils/logger.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 
 const logger = createLogger("datasets");
 
 export interface DatasetDependencies extends DashboardDependencies {
-  /** DuckDB 引擎（只读连接） */
+  /** @deprecated v0.18 起 engine 由请求作用域提供；保留此字段仅为兼容旧调用点 */
   engine: import("../../engine/duckdb.js").DuckDBEngine | null;
 }
 
@@ -93,12 +94,26 @@ function setCache(key: string, data: unknown): void {
 
 export function createDatasetsRouter(deps: DatasetDependencies): Router {
   const router = Router();
-  const reader = new DatasetReader(deps.engine);
+  // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
 
   /** 数据集列表 */
   router.get("/api/datasets", async (_req: Request, res: Response) => {
+    const scope = scopeFor(res);
+    // v0.18: engine 不可用（项目库被其它会话锁定）→ 503 并给出可读原因
+    if (!scope.engine) {
+      res.status(503).json({
+        error: {
+          code: "PROJECT_ENGINE_UNAVAILABLE",
+          message: scope.degradedMessage ?? "该项目数据库暂不可用",
+          degraded: scope.degraded,
+        },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
     try {
-      const datasets = await reader.listDatasets();
+      const datasets = await new DatasetReader(scope.engine).listDatasets();
       res.json({
         data: datasets,
         meta: { requestId: randomUUID() },
@@ -114,6 +129,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
 
   /** 数据预览 */
   router.get("/api/datasets/:table/preview", async (req: Request, res: Response) => {
+    const scope = scopeFor(res);
     const table = req.params.table as string;
     let rows = parseInt(req.query.rows as string, 10) || undefined;
 
@@ -144,7 +160,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
         return;
       }
 
-      const result = await reader.preview(table, rows);
+      const result = await new DatasetReader(scope.engine).preview(table, rows);
       setCache(cacheKey, result);
       res.json({
         data: result,
@@ -162,6 +178,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
 
   /** 表 Schema */
   router.get("/api/datasets/:table/schema", async (req: Request, res: Response) => {
+    const scope = scopeFor(res);
     const table = req.params.table as string;
 
     if (!/^[\w-]+$/.test(table)) {
@@ -183,7 +200,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
         return;
       }
 
-      const schema = await reader.getSchema(table);
+      const schema = await new DatasetReader(scope.engine).getSchema(table);
       setCache(cacheKey, schema);
       res.json({
         data: schema,
@@ -201,6 +218,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
 
   /** 列统计 */
   router.get("/api/datasets/:table/stats", async (req: Request, res: Response) => {
+    const scope = scopeFor(res);
     const table = req.params.table as string;
     const mode = (req.query.mode as string || "auto") as "auto" | "full" | "approximate" | "sample";
 
@@ -223,7 +241,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
         return;
       }
 
-      const result = await reader.getStats(table, mode);
+      const result = await new DatasetReader(scope.engine).getStats(table, mode);
       setCache(cacheKey, result);
       res.json({
         data: result,
@@ -241,6 +259,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
 
   /** 数据体检（v0.10.2 常驻化：任意选中表随时可取画像，不再限于上传后一次性展示） */
   router.get("/api/datasets/:table/profile", async (req: Request, res: Response) => {
+    const scope = scopeFor(res);
     const table = req.params.table as string;
 
     if (!/^[\w-]+$/.test(table)) {
@@ -251,16 +270,16 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
       return;
     }
 
-    if (!deps.engine) {
+    if (!scope.engine) {
       res.status(503).json({
-        error: { code: "ENGINE_UNAVAILABLE", message: "DuckDB 引擎不可用" },
+        error: { code: "PROJECT_ENGINE_UNAVAILABLE", message: scope.degradedMessage ?? "DuckDB 引擎不可用", degraded: scope.degraded },
         meta: { requestId: randomUUID() },
       });
       return;
     }
 
     try {
-      const tables = await deps.engine.getTables();
+      const tables = await scope.engine.getTables();
       if (!tables.includes(table)) {
         res.status(404).json({
           error: { code: "TABLE_NOT_FOUND", message: `表 ${table} 不存在` },
@@ -269,7 +288,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
         return;
       }
 
-      const profile = await profileTable(deps.engine, table);
+      const profile = await profileTable(scope.engine, table);
       res.json({
         data: { profile },
         meta: { requestId: randomUUID() },
@@ -303,6 +322,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
    * 反查不可靠，误删用户原始数据的风险高于收益。响应里提示用户自行处理。
    */
   router.delete("/api/datasets/:table", async (req: Request, res: Response) => {
+    const scope = scopeFor(res);
     const table = req.params.table as string;
 
     if (!/^[\w-]+$/.test(table)) {
@@ -325,16 +345,16 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
       return;
     }
 
-    if (!deps.engine) {
+    if (!scope.engine) {
       res.status(503).json({
-        error: { code: "ENGINE_UNAVAILABLE", message: "DuckDB 引擎不可用" },
+        error: { code: "PROJECT_ENGINE_UNAVAILABLE", message: scope.degradedMessage ?? "DuckDB 引擎不可用", degraded: scope.degraded },
         meta: { requestId: randomUUID() },
       });
       return;
     }
 
     try {
-      const tables = await deps.engine.getTables();
+      const tables = await scope.engine.getTables();
       if (!tables.includes(table)) {
         res.status(404).json({
           error: { code: "TABLE_NOT_FOUND", message: `表 ${table} 不存在` },
@@ -344,7 +364,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
       }
 
       // 1) 删表本体
-      await deps.engine.exec(`DROP TABLE ${quoteSqlIdentifier(table)}`);
+      await scope.engine.exec(`DROP TABLE ${quoteSqlIdentifier(table)}`);
 
       // 2) 级联清理关联资产
       const cleaned: { queryCache: number; tableCard: boolean; dictionary: boolean } = {
@@ -356,7 +376,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
       cleaned.queryCache = invalidateTableCache(table);
 
       try {
-        cleaned.tableCard = new TableCardStore(deps.projectDir).remove(table);
+        cleaned.tableCard = new TableCardStore(scope.projectDir).remove(table);
       } catch (cardErr) {
         logger.debug(`清理表卡片失败 ${table}: ${cardErr instanceof Error ? cardErr.message : String(cardErr)}`);
       }

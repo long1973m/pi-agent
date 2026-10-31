@@ -10,16 +10,18 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { VerifiedQueryStore } from "../services/verified-query-store.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 
 export function createVerifiedQueriesRouter(deps: DashboardDependencies): Router {
   const router = Router();
-  const store = new VerifiedQueryStore(deps.projectDir);
+  // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
 
   /** 已验证查询列表 */
   router.get("/api/verified-queries", (_req: Request, res: Response) => {
     try {
-      const verified = store.list();
+      const verified = new VerifiedQueryStore(scopeFor(res).projectDir).list();
       res.json({
         data: {
           verified: verified.map((e) => ({
@@ -54,7 +56,7 @@ export function createVerifiedQueriesRouter(deps: DashboardDependencies): Router
       return;
     }
     try {
-      const ok = store.toggle(id, enabled);
+      const ok = new VerifiedQueryStore(scopeFor(res).projectDir).toggle(id, enabled);
       if (!ok) {
         res.status(404).json({ error: { code: "VERIFIED_QUERY_NOT_FOUND", message: `已验证条目不存在: ${id}` }, meta: { requestId: randomUUID() } });
         return;
@@ -70,7 +72,7 @@ export function createVerifiedQueriesRouter(deps: DashboardDependencies): Router
   router.delete("/api/verified-queries/:id", (req: Request, res: Response) => {
     const id = req.params.id as string;
     try {
-      const ok = store.revoke(id);
+      const ok = new VerifiedQueryStore(scopeFor(res).projectDir).revoke(id);
       if (!ok) {
         res.status(404).json({ error: { code: "VERIFIED_QUERY_NOT_FOUND", message: `已验证条目不存在: ${id}` }, meta: { requestId: randomUUID() } });
         return;

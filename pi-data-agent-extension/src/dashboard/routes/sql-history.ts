@@ -11,15 +11,19 @@ import { randomUUID } from "node:crypto";
 import { QueryMemoryReader } from "../services/query-memory-reader.js";
 import { QueryMemoryStore, RevisionConflictError } from "../services/query-memory-store.js";
 import { writeTokenGuard } from "../middleware/write-token.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 
 export function createSqlHistoryRouter(deps: DashboardDependencies): Router {
   const router = Router();
-  const reader = new QueryMemoryReader(deps.projectDir, deps.engine);
-  const store = new QueryMemoryStore(deps.projectDir);
+  // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
 
   router.get("/api/sql-history", async (req: Request, res: Response) => {
     try {
+      const scope = scopeFor(res);
+      const reader = new QueryMemoryReader(scope.projectDir, scope.engine);
+      const store = new QueryMemoryStore(scope.projectDir);
       const page = parseInt(req.query.page as string, 10) || undefined;
       const size = parseInt(req.query.size as string, 10) || undefined;
       const status = req.query.status as string | undefined;
@@ -59,7 +63,7 @@ export function createSqlHistoryRouter(deps: DashboardDependencies): Router {
     }
 
     try {
-      const revisioned = store.read();
+      const revisioned = new QueryMemoryStore(scopeFor(res).projectDir).read();
       if (!revisioned) {
         return res.status(404).json({ error: { code: "ENTRY_NOT_FOUND", message: "SQL 记录不存在" } });
       }
@@ -90,12 +94,12 @@ export function createSqlHistoryRouter(deps: DashboardDependencies): Router {
       if (pinned !== undefined) entry.pinned = pinned;
 
       // 原子写入（AtomicStore 处理 revision 递增 + tmp/rename 原子替换）
-      const result = store.write(memory, expectedRevision ?? -1);
+      const result = new QueryMemoryStore(scopeFor(res).projectDir).write(memory, expectedRevision ?? -1);
 
       res.json({ data: entry, revision: result.revision, meta: { requestId: randomUUID() } });
     } catch (err) {
       if (err instanceof RevisionConflictError) {
-        const current = store.read();
+        const current = new QueryMemoryStore(scopeFor(res).projectDir).read();
         return res.status(409).json({
           error: {
             code: "REVISION_CONFLICT",

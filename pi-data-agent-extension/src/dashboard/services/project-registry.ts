@@ -1,0 +1,219 @@
+/**
+ * v0.18 PJ-1 — 全局项目注册表
+ *
+ * 数据住 ~/.config/pi-data-agent/projects.json（跨项目共享，不属于任何项目目录）。
+ * 一个项目 = 一个 <cwd>/.pi-data-agent/ 目录，项目内资产天然隔离，本表只维护
+ * 「有哪些项目、各自的数据源类型是什么、最近什么时候打开过」。
+ *
+ * 设计（spec D-3）：
+ * - id 由 projectDir 哈希生成，稳定可重建（目录不变则 id 不变）
+ * - 损坏时降级为空列表 + 告警，不阻断 Dashboard 启动
+ * - 当前 Pi 会话所在项目在 Dashboard 启动时自动注册（ensureActive）
+ */
+
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+
+/** 项目数据源类型 */
+export type ProjectKind = "local" | "mysql" | "sqlite";
+
+/** 数据源描述（不含任何凭据） */
+export interface ProjectSource {
+  dialect?: string;
+  host?: string;
+  port?: number;
+  database?: string;
+  user?: string;
+  /** sqlite 文件路径（相对 / 绝对均可） */
+  filePath?: string;
+}
+
+/** 一条项目注册记录 */
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  /** 项目数据目录绝对路径（<cwd>/.pi-data-agent） */
+  projectDir: string;
+  /** 项目工作目录绝对路径 */
+  cwd: string;
+  kind: ProjectKind;
+  source?: ProjectSource;
+  createdAt: string;
+  lastOpenedAt: string;
+}
+
+/** 注册表文件结构 */
+interface RegistryFile {
+  revision: number;
+  projects: ProjectRecord[];
+}
+
+/** 由 projectDir 生成稳定 id */
+export function makeProjectId(projectDir: string): string {
+  const h = createHash("sha1").update(resolve(projectDir)).digest("hex");
+  return `prj_${h.slice(0, 12)}`;
+}
+
+/**
+ * 项目注册表
+ *
+ * 写入方：Dashboard 启动（活跃项目自动注册）、POST /api/projects/register
+ * 读取方：GET /api/projects、project-context 中间件
+ */
+export class ProjectRegistry {
+  private filePath: string;
+  /** 内存缓存（避免每个请求都读盘；写入后失效） */
+  private cache: RegistryFile | null = null;
+
+  constructor(globalConfigDir: string) {
+    this.filePath = join(globalConfigDir, "projects.json");
+  }
+
+  /** 列出全部项目，最近打开的排前面 */
+  list(): ProjectRecord[] {
+    const data = this.read();
+    return [...data.projects].sort((a, b) =>
+      b.lastOpenedAt.localeCompare(a.lastOpenedAt)
+    );
+  }
+
+  /** 按 id 查（不存在返回 null） */
+  get(id: string): ProjectRecord | null {
+    return this.read().projects.find((p) => p.id === id) ?? null;
+  }
+
+  /** 按 projectDir 查（不存在返回 null） */
+  getByDir(projectDir: string): ProjectRecord | null {
+    const target = resolve(projectDir);
+    return this.read().projects.find((p) => resolve(p.projectDir) === target) ?? null;
+  }
+
+  /**
+   * 注册或更新项目（按 projectDir 去重）。
+   *
+   * 已存在时保留原 createdAt，更新 name/kind/source 并刷新 lastOpenedAt。
+   */
+  upsert(input: {
+    projectDir: string;
+    cwd?: string;
+    name?: string;
+    kind?: ProjectKind;
+    source?: ProjectSource;
+  }): ProjectRecord {
+    const data = this.read();
+    const projectDir = resolve(input.projectDir);
+    const id = makeProjectId(projectDir);
+    const now = new Date().toISOString();
+
+    const existing = data.projects.find((p) => p.id === id);
+    if (existing) {
+      if (input.name) existing.name = input.name;
+      if (input.kind) existing.kind = input.kind;
+      if (input.source) existing.source = input.source;
+      if (input.cwd) existing.cwd = resolve(input.cwd);
+      existing.lastOpenedAt = now;
+      this.write(data);
+      return existing;
+    }
+
+    const record: ProjectRecord = {
+      id,
+      name: input.name || defaultProjectName(input.cwd || dirname(projectDir)),
+      projectDir,
+      cwd: resolve(input.cwd || dirname(projectDir)),
+      kind: input.kind || "local",
+      source: input.source,
+      createdAt: now,
+      lastOpenedAt: now,
+    };
+    data.projects.push(record);
+    this.write(data);
+    return record;
+  }
+
+  /** 刷新最近打开时间（不改变其它字段） */
+  touch(id: string): boolean {
+    const data = this.read();
+    const p = data.projects.find((x) => x.id === id);
+    if (!p) return false;
+    p.lastOpenedAt = new Date().toISOString();
+    this.write(data);
+    return true;
+  }
+
+  /** 从列表移除（只移除注册记录，不动项目内的任何数据文件） */
+  remove(id: string): boolean {
+    const data = this.read();
+    const idx = data.projects.findIndex((p) => p.id === id);
+    if (idx < 0) return false;
+    data.projects.splice(idx, 1);
+    this.write(data);
+    return true;
+  }
+
+  /** 当前 revision（供前端乐观锁） */
+  revision(): number {
+    return this.read().revision;
+  }
+
+  private read(): RegistryFile {
+    if (this.cache) return this.cache;
+    if (!existsSync(this.filePath)) {
+      this.cache = { revision: 0, projects: [] };
+      return this.cache;
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, "utf-8")) as unknown;
+      if (
+        parsed && typeof parsed === "object" &&
+        Array.isArray((parsed as RegistryFile).projects)
+      ) {
+        const f = parsed as RegistryFile;
+        this.cache = {
+          revision: typeof f.revision === "number" ? f.revision : 0,
+          projects: f.projects.filter(isValidRecord),
+        };
+      } else {
+        this.cache = { revision: 0, projects: [] };
+      }
+    } catch (err) {
+      console.warn(`[ProjectRegistry] 注册表解析失败，降级为空列表: ${this.filePath}`, err);
+      this.cache = { revision: 0, projects: [] };
+    }
+    return this.cache;
+  }
+
+  private write(data: RegistryFile): void {
+    data.revision += 1;
+    const next: RegistryFile = { revision: data.revision, projects: data.projects };
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      writeFileSync(tmp, JSON.stringify(next, null, 2), "utf-8");
+      renameSync(tmp, this.filePath);
+      this.cache = next;
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* 清理失败忽略 */ }
+      throw err;
+    }
+  }
+}
+
+/** 校验单条记录结构（跳过残缺条目，不让一条坏数据拖垮全表） */
+function isValidRecord(value: unknown): value is ProjectRecord {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Partial<ProjectRecord>;
+  return (
+    typeof v.id === "string" && v.id.length > 0 &&
+    typeof v.projectDir === "string" && v.projectDir.length > 0 &&
+    typeof v.cwd === "string" &&
+    typeof v.name === "string"
+  );
+}
+
+/** 目录名 → 默认项目名（取其父目录名，比 .pi-data-agent 更有辨识度） */
+function defaultProjectName(cwd: string): string {
+  const parts = resolve(cwd).split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || "未命名项目";
+}

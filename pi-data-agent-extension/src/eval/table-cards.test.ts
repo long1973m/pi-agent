@@ -270,14 +270,14 @@ describe("A-3 表卡片起草", () => {
 });
 
 describe("A-3 表卡片 API", () => {
-  it("POST draft：无引擎 → 503 ENGINE_UNAVAILABLE；有引擎无 LLM → 503 LLM_UNAVAILABLE", async () => {
+  it("POST draft：无引擎 → 503 PROJECT_ENGINE_UNAVAILABLE；有引擎无 LLM → 503 LLM_UNAVAILABLE", async () => {
     const dir = makeTmpDir();
     const store = new TableCardStore(dir);
 
     const routerNoEngine = createTableCardsRouter({ projectDir: dir, cwd: dir, engine: null, uploadsDir: dir });
     const r1 = await invokeRouter(routerNoEngine, { method: "POST", path: "/api/table-cards/orders/draft", body: {} });
     expect(r1.statusCode).toBe(503);
-    expect(r1.body.error.code).toBe("ENGINE_UNAVAILABLE");
+    expect(r1.body.error.code).toBe("PROJECT_ENGINE_UNAVAILABLE");
 
     const eng = await setupEngine(true);
     const routerNoLLM = createTableCardsRouter({ projectDir: dir, cwd: dir, engine: eng, uploadsDir: dir });

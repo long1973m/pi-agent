@@ -23,13 +23,22 @@ import { RevisionConflictError } from "../services/atomic-store.js";
 import { inferDictionary } from "../../dictionary/inference/infer-dictionary.js";
 import type { DictionaryInferenceMode } from "../../types.js";
 import type { InferenceResult } from "../../dictionary/inference/types.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 
 export function createDictionariesRouter(deps: DashboardDependencies): Router {
   const router = Router();
-  const store = new DictionaryStore(deps.projectDir, deps.engine);
+  // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
+
+  /** v0.18: 每次请求按作用域构造 store（切项目即换目录与 engine） */
+  const storeFor = (res: Response) => {
+    const scope = scopeFor(res);
+    return { store: new DictionaryStore(scope.projectDir, scope.engine), scope };
+  };
 
   /** 表列表 */
   router.get("/api/dictionaries", async (_req: Request, res: Response) => {
+    const { store, scope } = storeFor(res);
     try {
       const { tables, revision } = await store.getTableList();
       res.json({
@@ -47,6 +56,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
 
   /** 单张表字段列表 */
   router.get("/api/dictionaries/:table", (req: Request, res: Response) => {
+    const { store, scope } = storeFor(res);
     const table = req.params.table as string;
 
     // 安全校验
@@ -83,6 +93,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
 
   /** 单字段编辑 */
   router.patch("/api/dictionaries/:table/:column", (req: Request, res: Response) => {
+    const { store, scope } = storeFor(res);
     const table = req.params.table as string;
     const column = req.params.column as string;
 
@@ -127,6 +138,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
 
   /** 批量确认 */
   router.patch("/api/dictionaries/:table", (req: Request, res: Response) => {
+    const { store, scope } = storeFor(res);
     const table = req.params.table as string;
 
     if (!/^[\w-]+$/.test(table)) {
@@ -171,6 +183,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
 
   /** 导出 Markdown */
   router.get("/api/dictionaries/:table/export", (req: Request, res: Response) => {
+    const { store, scope } = storeFor(res);
     const table = req.params.table as string;
     const format = req.query.format as string;
 
@@ -221,6 +234,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
    * Body: { mode: "empty-only" | "selected" | "force", columns?: string[], expectedRevision: number }
    */
   router.post("/api/dictionaries/:table/infer", async (req: Request, res: Response) => {
+    const { store, scope } = storeFor(res);
     const table = req.params.table as string;
 
     // 安全校验
@@ -262,7 +276,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
     }
 
     // 检查 DuckDB Engine 是否可用
-    if (!deps.engine) {
+    if (!scope.engine) {
       res.status(503).json({
         error: { code: "DICTIONARY_UNAVAILABLE", message: "数据字典未加载，请先在 TUI 中加载数据集" },
         meta: { requestId: randomUUID() },
@@ -310,11 +324,11 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
       const result: InferenceResult = await Promise.race([
         inferDictionary({
           tableName: table,
-          engine: deps.engine,
+          engine: scope.engine,
           dictionaryManager: dictManager,
           mode,
           selectedColumns: columns,
-          projectDir: deps.projectDir,
+          projectDir: scope.projectDir,
           callModel,
         }),
         timeoutPromise,
@@ -396,6 +410,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
    * Body: { columns: string[], expectedRevision: number }
    */
   router.post("/api/dictionaries/:table/infer-selected", async (req: Request, res: Response) => {
+    const { store, scope } = storeFor(res);
     const table = req.params.table as string;
 
     if (!/^[\w-]+$/.test(table)) {
@@ -424,7 +439,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
       return;
     }
 
-    if (!deps.engine) {
+    if (!scope.engine) {
       res.status(503).json({
         error: { code: "DICTIONARY_UNAVAILABLE", message: "数据字典未加载，请先在 TUI 中加载数据集" },
         meta: { requestId: randomUUID() },
@@ -468,11 +483,11 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
       const result: InferenceResult = await Promise.race([
         inferDictionary({
           tableName: table,
-          engine: deps.engine,
+          engine: scope.engine,
           dictionaryManager: dictManager,
           mode: "selected",
           selectedColumns: columns,
-          projectDir: deps.projectDir,
+          projectDir: scope.projectDir,
           callModel,
         }),
         timeoutPromise,
@@ -548,6 +563,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
    * 获取单列的 AI 建议详情
    */
   router.get("/api/dictionaries/:table/:column/suggestion", (req: Request, res: Response) => {
+    const { store, scope } = storeFor(res);
     const table = req.params.table as string;
     const column = req.params.column as string;
 
@@ -599,6 +615,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
    * Body: { action: "confirm" | "correct" | "uncertain", description?: string, expectedRevision: number }
    */
   router.patch("/api/dictionaries/:table/:column/review", (req: Request, res: Response) => {
+    const { store, scope } = storeFor(res);
     const table = req.params.table as string;
     const column = req.params.column as string;
 

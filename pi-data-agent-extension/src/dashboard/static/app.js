@@ -1,19 +1,23 @@
 /**
  * Pi Data Agent Dashboard — 前端完整应用
  *
- * 模块结构（v0.14：5 Tab — 数据工作台 / 报告 / 图表 / 本地副本 / SQL 历史）：
+ * v0.17 信息架构（按任务流分组，详见 pi-design/pi-dashboard-product-ia.md）：
+ *   概览     项目级状态快照 + 待办提醒 + 最近动态
+ *   数据     数据集主从浏览（左清单 / 右详情：预览 · 体检 · 表卡片）
+ *   知识     口径与语义资产（字段字典 · 指标口径 · 已验证口径）
+ *   产物     交付物（报告 · 图表 · 本地副本）
+ *   自动化   定时任务（只读）· 告警（规划）
+ *   SQL 历史 查询记录
+ *
+ * 模块结构：
  * 1. Core: API 客户端、工具函数、编辑守卫（EditGuard，未保存更改保护）
- * 2. Tab 导航（localStorage last-tab-v3，旧 v2/v1 key 丢弃）
- * 3. 报告中心模块（过程记录降级为底部折叠分组）
- * 4. 数据工作台（原"数据"+"语义"合并）：
- *    - 上传模块（模态弹窗，[＋] 按钮打开；413/错误人话映射）
- *    - 数据预览模块（下半区前 50 行预览 + 体检卡 + 表卡片摘要行）
- *    - 表卡片模块（查看/编辑两态）
- *    - 数据字典模块（字段条目查看/编辑两态）
- *    - 指标定义模块（卡片查看/编辑两态）
- * 5. 图表模块（GET /api/charts 分页 + 数据集筛选 + 放大查看 + 复制重跑指令）
- * 6. 本地副本模块（GET /api/materializations 物化清单 + 漂移状态徽章）
- * 7. SQL 历史模块
+ * 2. 一级 Tab 导航 + 二级子 Tab 导航
+ * 3. 概览模块（GET /api/overview）
+ * 4. 数据工作台（DatasetsModule 主从 + TableCardsModule）
+ * 5. 知识（DictionariesModule / MetricsModule / VerifiedQueriesModule）
+ * 6. 产物（ReportsModule / ChartsModule / MaterializationsModule）
+ * 7. 自动化（AutomationModule，GET /api/scheduled-tasks）
+ * 8. SQL 历史模块
  *
  * v0.10.1 变更：
  * - 上传 bug 三处修复（后端 70mb 专用解析器 + 前端 413/令牌错误映射理顺）
@@ -21,9 +25,17 @@
  * - AI 推断/AI 起草前端入口撤除（后端 draft API 保留，get_table_card 骨架卡兜底不变）
  * - 表卡片/指标定义/字段字典统一查看/编辑两态
  *
- * v0.14 变更：
- * - 新增图表 / 本地副本两个 Tab（纯前端，后端 API 已就绪）
- * - 富空态升级为「图标 + 标题 + 说明 + CTA」模板，区块统一 .panel 容器
+ * v0.14 变更：新增图表 / 本地副本 Tab；富空态升级；区块统一 .panel 容器
+ *
+ * v0.17 变更：
+ * - 5 Tab → 6 Tab，按任务流重组（概览 / 数据 / 知识 / 产物 / 自动化 / SQL 历史）
+ * - 数据 Tab 改主从布局：左侧表清单，右侧详情三子 Tab
+ * - 新增概览页与自动化页；指标定义与已验证口径从数据 Tab 迁入知识 Tab
+ *
+ * v0.19 变更（P2）：
+ * - 侧栏新增「对话」Tab（仅 `npx pida` 启动的面板可用），7 Tab：对话 / 概览 / 数据 / 知识 / 产物 / 自动化 / SQL 历史
+ * - 对话 = SSE 事件流 + 消息流（工具调用与 thinking 折叠）+ 附件（选择/拖拽/粘贴）+ 技能选择 + 写操作确认门
+ * - 模型输出先 escapeHtml 再走受限 Markdown（renderMarkdownSafe），不执行模型提供的 HTML
  */
 
 (function () {
@@ -35,6 +47,11 @@
 
   const API_BASE = "/api";
   let writeToken = "";
+  /**
+   * v0.18: 当前浏览的项目 id（空串 = 跟随 Pi 会话当前项目）。
+   * 所有请求经 api.fetch 自动带 X-Project-Id；后端据此解析 projectDir 与 engine。
+   */
+  let currentProjectId = "";
 
   /** 解析 fetch 响应为 JSON（失败时返回空对象，与原 api.fetch 行为一致） */
   async function parseJson(res) {
@@ -94,6 +111,9 @@
     async fetch(path, options = {}) {
       const url = `${API_BASE}${path}`;
       const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+      // v0.18: 所有请求带上当前浏览的项目；服务端据此解析 projectDir / engine。
+      // 未选项目时不带 header，后端回落为「Pi 会话当前项目」。
+      if (currentProjectId) headers["X-Project-Id"] = currentProjectId;
       const method = (options.method || "GET").toUpperCase();
       const writeMethods = ["POST", "PATCH", "DELETE", "PUT"];
       const isWrite = writeMethods.includes(method);
@@ -106,6 +126,10 @@
         // 自愈：写请求因令牌失效被拒时，刷新令牌并重试一次
         if (isWrite && data.error?.code === "INVALID_WRITE_TOKEN") {
           return retryWithFreshToken(path, options);
+        }
+        // v0.18: 项目 engine 不可用 → 顶部横幅说明原因（不阻断读 JSON 的页面）
+        if (data.error?.code === "PROJECT_ENGINE_UNAVAILABLE") {
+          ProjectsModule.showDegraded(data.error.message || "该项目数据库暂不可用");
         }
         throw toApiError(data, res, false);
       }
@@ -155,6 +179,9 @@
     history: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>',
     "bar-chart": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>',
     layers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>',
+    // v0.17: 概览 / 自动化 页新增两个图标
+    clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>',
+    bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
   };
 
   /** 富空态：文案沿用既有提示语；actionHtml 为可选行动按钮（无则省略） */
@@ -319,18 +346,26 @@
   };
 
   // ========================================================================
-  // Tab Navigation（v0.10.1：3 Tab — 数据工作台 / 报告 / SQL 历史）
+  // Tab Navigation（v0.17：6 Tab — 概览 / 数据 / 知识 / 产物 / 自动化 / SQL 历史）
   // ========================================================================
 
   const navItems = document.querySelectorAll(".nav-item");
   const panels = document.querySelectorAll(".tab-panel");
   const tabInitialized = {};
 
-  // v0.10.1: last-tab key 升级为 v3；旧 v1/v2 key 读到即丢弃（不迁移不报错）
-  const LAST_TAB_KEY = "dashboard-last-tab-v3";
-  const LEGACY_LAST_TAB_KEYS = ["dashboard-last-tab", "dashboard-last-tab-v2"];
-  // v0.14: 新增 charts / materializations（顺序与侧栏 nav 一致，Alt+1~5 对应）
-  const VALID_TABS = ["data", "reports", "charts", "materializations", "sql-history"];
+  // v0.17: last-tab key 升级为 v4；v1~v3 旧 key 读到即丢弃（不迁移不报错）
+  const LAST_TAB_KEY = "dashboard-last-tab-v4";
+  const LEGACY_LAST_TAB_KEYS = ["dashboard-last-tab", "dashboard-last-tab-v2", "dashboard-last-tab-v3"];
+  // 顺序与侧栏 nav 一致，Alt+1~7 对应
+  const VALID_TABS = ["chat", "overview", "data", "knowledge", "assets", "automation", "sql-history"];
+
+  // 二级子 Tab 状态（一级 Tab → 当前子 Tab）
+  const activeSubTabs = {
+    data: "preview",
+    knowledge: "dictionary",
+    assets: "reports",
+    automation: "schedules",
+  };
 
   // 注意：不在这里恢复上次 tab，因为此时模块还未定义，会触发 ReferenceError
   // 改为在 init() 完成后延迟恢复
@@ -346,30 +381,665 @@
       localStorage.setItem(LAST_TAB_KEY, tabId);
     }
 
+    // v0.17: 切 Tab 重置滚动位置——否则矮视口下会继承上一页的偏移，
+    // 把新页面标题顶出视口（.content 是滚动容器，不是 window）
+    const content = document.querySelector(".content");
+    if (content) content.scrollTop = 0;
+
     // 懒加载
     if (!tabInitialized[tabId]) {
       tabInitialized[tabId] = true;
-      switch (tabId) {
-        case "data": loadWorkbench(); break;
-        case "reports": ReportsModule.load(); break;
-        case "charts": ChartsModule.load(); break;
-        case "materializations": MaterializationsModule.load(); break;
-        case "sql-history": SqlHistoryModule.load(); break;
-      }
+      loadTab(tabId);
+    }
+  }
+
+  /** 按 Tab 加载对应模块（首次进入或强制刷新时调用） */
+  function loadTab(tabId) {
+    switch (tabId) {
+      case "chat": ChatModule.init(); break;
+      case "overview": OverviewModule.load(); break;
+      case "data": loadWorkbench(); break;
+      case "knowledge": loadKnowledge(); break;
+      case "assets": loadAssets(); break;
+      case "automation": AutomationModule.load(); break;
+      case "sql-history": SqlHistoryModule.load(); break;
     }
   }
 
   /**
-   * v0.10.2: 数据工作台统一表选择——DatasetsModule 的全局选择器是唯一入口，
-   * 表卡片/字段字典/体检卡/预览全部跟随它。首次加载时先确定全局表，
-   * 再让各分区以该表为目标初始化。
+   * 二级子 Tab 切换：容器 id 约定为 `{tabId}-sub-{subId}`，
+   * 按钮约定为 `#{tabId}-subtabs .subtab[data-subtab]`。
+   */
+  function switchSubTab(tabId, subId) {
+    const bar = document.getElementById(`${tabId}-subtabs`);
+    if (bar) {
+      bar.querySelectorAll(".subtab").forEach((b) => {
+        b.classList.toggle("active", b.dataset.subtab === subId);
+      });
+    }
+    activeSubTabs[tabId] = subId;
+
+    document.querySelectorAll(`[id^="${tabId}-sub-"]`).forEach((p) => {
+      p.classList.toggle("active", p.id === `${tabId}-sub-${subId}`);
+    });
+
+    // 子 Tab 有独立数据源时按需加载（报告/图表/本地副本 各自一个接口）
+    if (tabId === "assets") {
+      if (subId === "reports") ReportsModule.load();
+      else if (subId === "charts") ChartsModule.load();
+      else if (subId === "materializations") MaterializationsModule.load();
+    } else if (tabId === "knowledge" && subId === "verified") {
+      VerifiedQueriesModule.load();
+    } else if (tabId === "automation" && subId === "alerts") {
+      AutomationModule.renderAlerts();
+    }
+  }
+
+  /**
+   * v0.10.2: 数据工作台统一表选择——DatasetsModule 的左侧清单是唯一入口，
+   * 右侧预览/体检/表卡片全部跟随它。首次加载时先确定全局表，再让各分区初始化。
    */
   async function loadWorkbench() {
     await DatasetsModule.load();
     const target = DatasetsModule.currentTableName;
     TableCardsModule.load(target);
-    DictionariesModule.load(target);
+  }
+
+  /** 知识 Tab：字典跟随全局选表；指标与已验证口径在切到子 Tab 时懒加载 */
+  function loadKnowledge() {
+    DictionariesModule.load(DatasetsModule.currentTableName);
     MetricsModule.load();
+  }
+
+  /** 产物 Tab：默认子 Tab 为报告，其余在切换时加载 */
+  function loadAssets() {
+    const sub = activeSubTabs.assets || "reports";
+    if (sub === "reports") ReportsModule.load();
+    else if (sub === "charts") ChartsModule.load();
+    else if (sub === "materializations") MaterializationsModule.load();
+  }
+
+  // ========================================================================
+  // Module: 概览（v0.17，GET /api/overview 一次聚合）
+  // ========================================================================
+
+  const ATTENTION_LABELS = {
+    dictionary: "口径",
+    "stale-schema": "环境",
+    scheduler: "自动化",
+    materialization: "副本",
+    drift: "副本",
+  };
+
+  const OverviewModule = {
+    data: null,
+    /** v0.18: 当前项目基本情况（GET /api/projects/:id） */
+    projectInfo: null,
+
+    async load() {
+      const container = document.getElementById("overview-content");
+      if (!container) return;
+
+      try {
+        const res = await api.fetch("/overview");
+        this.data = res.data;
+        // v0.18: 当前项目基本情况（路径/数据源/体积/连接状态）
+        try {
+          const cur = ProjectsModule.current();
+          this.projectInfo = cur
+            ? (await api.fetch(`/projects/${cur.id}`)).data
+            : null;
+        } catch {
+          this.projectInfo = null;
+        }
+        this.render();
+      } catch (err) {
+        showError("overview-content", `概览加载失败: ${err.message}`);
+      }
+    },
+
+    /** v0.18: 项目基本情况卡——项目制下这是"我打开的是哪个库"的第一答案 */
+    renderProjectCard() {
+      const info = this.projectInfo;
+      if (!info) return "";
+      const kindLabel = PROJECT_KIND_LABELS[info.kind] || info.kind;
+      const src = info.source
+        ? (info.source.host
+          ? `${info.source.host}:${info.source.port || 3306}/${info.source.database || ""}`
+          : (info.source.filePath || "本地文件"))
+        : "本地文件 / 未连接远程";
+
+      const size = info.dbSizeBytes === null || info.dbSizeBytes === undefined
+        ? "—"
+        : `${(info.dbSizeBytes / 1024 / 1024).toFixed(1)} MB`;
+
+      const connState = info.engineAvailable
+        ? '<span class="tag status-user-confirmed">数据可读</span>'
+        : `<span class="tag status-uncertain" title="${escapeHtml(info.degradedMessage || "")}">仅元数据</span>`;
+
+      return `
+        <section class="panel">
+          <div class="semantics-section-title">当前项目</div>
+          <div class="project-info-grid">
+            <div class="project-info-item">
+              <span class="project-info-label">项目名</span>
+              <span class="project-info-value">${escapeHtml(info.name)}</span>
+            </div>
+            <div class="project-info-item">
+              <span class="project-info-label">数据源</span>
+              <span class="project-info-value"><span class="project-kind-badge kind-${info.kind}">${escapeHtml(kindLabel)}</span> <span class="num">${escapeHtml(src)}</span></span>
+            </div>
+            <div class="project-info-item">
+              <span class="project-info-label">状态</span>
+              <span class="project-info-value">${connState}</span>
+            </div>
+            <div class="project-info-item">
+              <span class="project-info-label">数据表</span>
+              <span class="project-info-value num">${info.tableCount === null ? "—" : `${info.tableCount} 张`}</span>
+            </div>
+            <div class="project-info-item">
+              <span class="project-info-label">数据库体积</span>
+              <span class="project-info-value num">${size}</span>
+            </div>
+            <div class="project-info-item project-info-wide">
+              <span class="project-info-label">项目目录</span>
+              <span class="project-info-value num project-info-path">${escapeHtml(info.cwd)}</span>
+            </div>
+          </div>
+          ${info.assets ? `
+          <div class="project-asset-row">
+            ${this.renderAssetChip("字段字典", info.assets.dictionaries, "knowledge")}
+            ${this.renderAssetChip("指标口径", info.assets.metrics, "knowledge")}
+            ${this.renderAssetChip("已验证口径", info.assets.verifiedQueries, "knowledge")}
+            ${this.renderAssetChip("SQL 历史", info.assets.sqlHistory, "sql-history")}
+            ${this.renderAssetChip("报告", info.assets.reports, "assets")}
+            ${this.renderAssetChip("定时任务", info.assets.scheduledTasks, "automation")}
+          </div>` : ""}
+        </section>
+      `;
+    },
+
+    renderAssetChip(label, count, tab) {
+      const n = count === null || count === undefined ? "—" : count;
+      return `<button class="asset-chip" onclick="Dashboard.switchTab('${tab}')">
+        <span class="asset-chip-count num">${n}</span>
+        <span class="asset-chip-label">${escapeHtml(label)}</span>
+      </button>`;
+    },
+
+    render() {
+      const container = document.getElementById("overview-content");
+      const d = this.data;
+      if (!container || !d) return;
+
+      const stampEl = document.getElementById("overview-generated-at");
+      if (stampEl) stampEl.textContent = d.generatedAt ? `更新于 ${formatDate(d.generatedAt)}` : "";
+
+      const datasets = d.datasets || [];
+      const totalRows = datasets.reduce((s, t) => s + (t.rowCount > 0 ? t.rowCount : 0), 0);
+      const kn = d.knowledge || {};
+      const dicts = kn.dictionaries;
+      const metrics = kn.metrics;
+      const verified = kn.verified;
+      const assets = d.assets || {};
+      const reports = assets.reports;
+      const charts = assets.charts;
+      const scheduled = (d.automation || {}).scheduled;
+
+      // 全新项目：不展示四张 0 值卡，改为三步引导
+      const isEmptyProject =
+        datasets.length === 0 &&
+        (!metrics || metrics.active === 0) &&
+        (!reports || reports.total === 0) &&
+        (!scheduled || scheduled.total === 0);
+
+      if (isEmptyProject) {
+        container.innerHTML = `
+          <section class="panel">
+            ${buildGuideEmptyStateHtml(
+              "database",
+              "这个项目还没有数据",
+              "三步开始：上传一份 CSV/Excel → 在「知识」里确认字段含义 → 回到对话窗口提问。",
+              '<button class="btn btn-sm btn-primary" onclick="Dashboard.openUploadModal()">＋ 上传数据</button>'
+            )}
+          </section>
+          <section class="panel">
+            <div class="semantics-section-title">能力速览</div>
+            <div class="overview-steps">
+              <div class="overview-step"><span class="overview-step-num">1</span><div><strong>数据</strong><p>本地 DuckDB 建表，不出机器；也支持 MySQL 只读与本地 SQLite。</p></div></div>
+              <div class="overview-step"><span class="overview-step-num">2</span><div><strong>知识</strong><p>字段字典、指标口径、已验证口径三层沉淀，口径确认一次全局沿用。</p></div></div>
+              <div class="overview-step"><span class="overview-step-num">3</span><div><strong>产物</strong><p>报告 / 图表 / 本地副本统一归档，每份结论带 SQL 与证据链。</p></div></div>
+              <div class="overview-step"><span class="overview-step-num">4</span><div><strong>自动化</strong><p>定时任务按 cron 周期跑数出报告，连续失败自动暂停。</p></div></div>
+            </div>
+          </section>
+        `;
+        return;
+      }
+
+      const cards = [
+        {
+          key: "datasets",
+          theme: "brand",
+          label: "数据集",
+          value: datasets.length,
+          unit: "张表",
+          sub: totalRows > 0 ? `共 ${totalRows.toLocaleString()} 行` : (d.env.engine === "ready" ? "暂无行数信息" : "引擎未就绪"),
+          tab: "data",
+        },
+        {
+          key: "knowledge",
+          theme: (dicts && dicts.pendingColumns > 0) ? "warning" : "success",
+          label: "口径资产",
+          value: (metrics ? metrics.active : 0) + (verified ? verified.total : 0),
+          unit: "条",
+          sub: dicts
+            ? (dicts.pendingColumns > 0
+              ? `${dicts.pendingColumns} 个字段待确认`
+              : `${dicts.tables} 张表字段已确认`)
+            : "字典不可用",
+          tab: "knowledge",
+        },
+        {
+          key: "assets",
+          theme: "info",
+          label: "产物",
+          value: (reports ? reports.total : 0) + (charts ? charts.total : 0),
+          unit: "份",
+          sub: reports && reports.latestAt
+            ? `最近 ${formatDate(reports.latestAt)}`
+            : "尚无产出",
+          tab: "assets",
+        },
+        {
+          key: "automation",
+          theme: (scheduled && scheduled.failing.length > 0) ? "danger" : "neutral",
+          label: "自动化",
+          value: scheduled ? scheduled.enabled : 0,
+          unit: "个启用",
+          sub: scheduled
+            ? (scheduled.failing.length > 0
+              ? `${scheduled.failing.length} 个任务异常`
+              : `共 ${scheduled.total} 个任务`)
+            : "暂无任务",
+          tab: "automation",
+        },
+      ];
+
+      const cardsHtml = cards.map((c) => `
+        <button class="stat-card stat-theme-${c.theme}" onclick="Dashboard.switchTab('${c.tab}')">
+          <span class="stat-label">${escapeHtml(c.label)}</span>
+          <span class="stat-value num">${Number(c.value).toLocaleString()}<span class="stat-unit">${escapeHtml(c.unit)}</span></span>
+          <span class="stat-sub">${escapeHtml(c.sub)}</span>
+        </button>
+      `).join("");
+
+      const attention = d.attention || [];
+      const attentionHtml = attention.length === 0
+        ? `<p class="empty-state">没有需要处理的事项。</p>`
+        : attention.map((a) => `
+          <button class="attention-row attention-${a.severity}" onclick="Dashboard.switchTab('${a.targetTab}')">
+            <span class="attention-kind">${escapeHtml(ATTENTION_LABELS[a.kind] || a.kind)}</span>
+            <span class="attention-body">
+              <span class="attention-title">${escapeHtml(a.title)}</span>
+              <span class="attention-detail">${escapeHtml(a.detail)}</span>
+            </span>
+            <span class="attention-arrow" aria-hidden="true">→</span>
+          </button>
+        `).join("");
+
+      const recent = d.recentQueries || [];
+      const recentHtml = recent.length === 0
+        ? `<p class="empty-state">还没有查询记录。在对话窗口提一个问题就会记在这里。</p>`
+        : recent.map((q) => `
+          <div class="recent-row">
+            <span class="recent-status ${q.success ? "ok" : "fail"}" title="${q.success ? "查询成功" : "查询失败"}"></span>
+            <span class="recent-intent">${escapeHtml(q.intent || "（无意图描述）")}</span>
+            <span class="recent-sql num" title="${escapeHtml(q.sql)}">${escapeHtml(truncate(q.sql, 60))}</span>
+            <span class="recent-time num">${formatDate(q.timestamp)}</span>
+          </div>
+        `).join("");
+
+      container.innerHTML = `
+        ${this.renderProjectCard()}
+
+        <div class="stat-grid">${cardsHtml}</div>
+
+        <section class="panel">
+          <div class="semantics-section-title">待处理
+            ${attention.length > 0 ? `<span class="count-badge">${attention.length}</span>` : ""}
+          </div>
+          ${attentionHtml}
+        </section>
+
+        <section class="panel">
+          <div class="semantics-section-title">最近查询</div>
+          ${recentHtml}
+        </section>
+      `;
+    },
+  };
+
+  /** 截断长文本，保留尾部提示 */
+  function truncate(text, max) {
+    const s = String(text ?? "");
+    return s.length > max ? `${s.slice(0, max)}…` : s;
+  }
+
+  // ========================================================================
+  // Module: 自动化（v0.17，GET /api/scheduled-tasks 只读）
+  // ========================================================================
+
+  const TASK_STATE_BADGES = {
+    enabled: { label: "启用", cls: "status-user-confirmed" },
+    paused: { label: "已暂停", cls: "status-ai-guessed" },
+    failed: { label: "自暂停", cls: "status-uncertain" },
+  };
+
+  const AutomationModule = {
+    tasks: [],
+
+    async load() {
+      const panel = document.getElementById("scheduled-tasks-panel");
+      if (!panel) return;
+      showLoading("scheduled-tasks-panel");
+
+      try {
+        const res = await api.fetch("/scheduled-tasks");
+        this.tasks = res.data?.tasks || [];
+        this.render();
+      } catch (err) {
+        showError("scheduled-tasks-panel", `加载失败: ${err.message}`);
+      }
+    },
+
+    render() {
+      const panel = document.getElementById("scheduled-tasks-panel");
+      if (!panel) return;
+
+      const intro = `<p class="panel-note">定时任务由对话中的 <code>schedule_report</code> 创建与管理（写操作需确认门）；此处为只读视图，显示运行状态与最近结果。</p>`;
+
+      if (this.tasks.length === 0) {
+        panel.innerHTML = intro + buildGuideEmptyStateHtml(
+          "clock",
+          "暂无定时任务",
+          "在对话里说「每天早上 9 点把 GMV 和订单量跑一份报告」，Agent 会创建任务并给出 crontab 安装指引。",
+          '<button class="btn btn-sm" onclick="AutomationModule.copyToolHint()">复制工具名</button>'
+        );
+        return;
+      }
+
+      const enabled = this.tasks.filter((t) => t.enabled).length;
+      const cards = this.tasks.map((t) => this.renderCard(t)).join("");
+
+      panel.innerHTML = `${intro}
+        <div class="charts-toolbar">
+          <span class="charts-count">共 <span class="num">${this.tasks.length}</span> 个任务 · 启用 <span class="num">${enabled}</span></span>
+        </div>
+        <div class="task-list">${cards}</div>`;
+    },
+
+    renderCard(t) {
+      const state = !t.enabled
+        ? (t.consecutiveFailures >= t.maxConsecutiveFailures ? "failed" : "paused")
+        : "enabled";
+      const badge = TASK_STATE_BADGES[state];
+
+      const lastRun = t.lastRun;
+      const lastRunLine = lastRun
+        ? `${formatDate(lastRun.ranAt)} · ${lastRun.queries.filter((q) => q.ok).length}/${lastRun.queries.length} 条查询成功`
+        : (t.lastRunAt ? `${formatDate(t.lastRunAt)}（无运行明细）` : "尚未运行");
+
+      const errLine = t.lastError
+        ? `<div class="task-error">${escapeHtml(t.lastError)}</div>`
+        : "";
+
+      const queryRows = (lastRun?.queries || []).slice(0, 5).map((q) => `
+        <div class="task-query-row">
+          <span class="recent-status ${q.ok ? "ok" : "fail"}"></span>
+          <span class="task-query-title">${escapeHtml(q.title)}</span>
+          <span class="num task-query-rows">${q.ok ? `${Number(q.rowCount || 0).toLocaleString()} 行` : escapeHtml(q.error || "失败")}</span>
+        </div>
+      `).join("");
+
+      return `
+        <div class="card task-card">
+          <div class="task-head">
+            <div class="task-head-main">
+              <span class="card-title" style="margin:0">${escapeHtml(t.name)}</span>
+              <span class="tag ${badge.cls}">${badge.label}</span>
+            </div>
+            <span class="task-cron num" title="cron 表达式">${escapeHtml(t.cron)}</span>
+          </div>
+          <div class="task-meta">
+            <span>${escapeHtml(String(t.queryCount))} 条查询</span>
+            <span class="task-meta-sep" aria-hidden="true">·</span>
+            <span>上次运行：${escapeHtml(lastRunLine)}</span>
+            ${t.consecutiveFailures > 0 ? `<span class="task-meta-sep" aria-hidden="true">·</span><span class="task-fail-count">连续失败 ${t.consecutiveFailures}/${t.maxConsecutiveFailures}</span>` : ""}
+          </div>
+          ${t.note ? `<div class="task-note">口径：${escapeHtml(t.note)}</div>` : ""}
+          ${errLine}
+          ${queryRows ? `<div class="task-queries">${queryRows}</div>` : ""}
+          <div class="task-foot">
+            <button class="btn btn-sm btn-ghost" onclick="AutomationModule.copyTaskHint('${escapeHtml(t.id)}')">复制任务指令</button>
+            ${t.lastReportPath ? `<span class="task-report-path num" title="${escapeHtml(t.lastReportPath)}">产物：${escapeHtml(basenameLike(t.lastReportPath))}</span>` : ""}
+          </div>
+        </div>
+      `;
+    },
+
+    /** 告警子 Tab：目前未实现，给明确说明而非假按钮 */
+    renderAlerts() {
+      const panel = document.getElementById("alerts-panel");
+      if (!panel) return;
+      panel.innerHTML = buildGuideEmptyStateHtml(
+        "bell",
+        "告警尚未接入",
+        "规划中的三类检测：指标阈值越界、查询返回空结果（数据断流）、SQL 执行失败。会复用定时任务的运行内核，目前请先用定时报告 + 人工复核的方式盯盘。",
+        ""
+      );
+    },
+
+    copyToolHint() {
+      copyToClipboard("schedule_report");
+    },
+
+    copyTaskHint(taskId) {
+      copyToClipboard(`schedule_report(action="run_now", task_id="${taskId}")`);
+    },
+  };
+
+  /** 从路径取文件名（用于展示产物名，不暴露完整本地路径） */
+  function basenameLike(p) {
+    const parts = String(p ?? "").split(/[\\/]/);
+    return parts[parts.length - 1] || String(p ?? "");
+  }
+
+  // ========================================================================
+  // Module: 项目切换器（v0.18，GET /api/projects）
+  // ========================================================================
+
+  const PROJECT_KIND_LABELS = {
+    mysql: "MySQL",
+    sqlite: "SQLite",
+    local: "本地文件",
+  };
+
+  const ProjectsModule = {
+    projects: [],
+    activeProjectId: "",
+    /** Pi 会话当前项目 id（对话所在项目，用于错位提示） */
+    sessionProjectId: "",
+
+    async load() {
+      try {
+        const res = await api.fetch("/projects");
+        this.projects = res.data?.projects || [];
+        this.sessionProjectId = res.data?.activeProjectId || "";
+
+        // 恢复上次浏览项目（localStorage），非法则回落到会话项目
+        const saved = localStorage.getItem("dashboard-project-id") || "";
+        const exists = this.projects.some((p) => p.id === saved);
+        currentProjectId = exists ? saved : this.sessionProjectId;
+
+        this.render();
+      } catch (err) {
+        const nameEl = document.getElementById("project-current-name");
+        if (nameEl) nameEl.textContent = "项目加载失败";
+        console.warn("[Projects] load failed:", err.message);
+      }
+    },
+
+    /** 当前浏览项目对象 */
+    current() {
+      return this.projects.find((p) => p.id === currentProjectId) || null;
+    },
+
+    render() {
+      const cur = this.current();
+      const nameEl = document.getElementById("project-current-name");
+      const kindEl = document.getElementById("project-current-kind");
+      if (nameEl) nameEl.textContent = cur ? cur.name : "未选择项目";
+      if (kindEl) {
+        kindEl.textContent = cur ? (PROJECT_KIND_LABELS[cur.kind] || cur.kind) : "";
+        kindEl.className = `project-kind-badge kind-${cur ? cur.kind : "local"}`;
+      }
+
+      this.renderMismatch();
+
+      const list = document.getElementById("project-menu-list");
+      if (!list) return;
+      list.innerHTML = this.projects.map((p) => {
+        const isCurrent = p.id === currentProjectId;
+        const isSession = p.id === this.sessionProjectId;
+        const src = p.source
+          ? (p.source.host ? `${p.source.host}/${p.source.database || ""}` : (p.source.filePath || ""))
+          : p.cwd;
+        return `
+          <li>
+            <button class="project-menu-item ${isCurrent ? "active" : ""}" role="option"
+                    aria-selected="${isCurrent}" onclick="ProjectsModule.select('${p.id}')">
+              <span class="project-menu-item-main">
+                <span class="project-menu-item-name">${escapeHtml(p.name)}</span>
+                <span class="project-menu-item-src num">${escapeHtml(src || "")}</span>
+              </span>
+              <span class="project-menu-item-tags">
+                <span class="project-kind-badge kind-${p.kind}">${escapeHtml(PROJECT_KIND_LABELS[p.kind] || p.kind)}</span>
+                ${isSession ? '<span class="tag status-user-confirmed">对话中</span>' : ""}
+              </span>
+            </button>
+          </li>`;
+      }).join("") || '<li><p class="empty-state" style="padding:16px">暂无项目</p></li>';
+    },
+
+    /** 浏览项目 ≠ 对话项目时给出错位提示（spec §6.2） */
+    renderMismatch() {
+      const el = document.getElementById("project-mismatch");
+      if (!el) return;
+      const cur = this.current();
+      const session = this.projects.find((p) => p.id === this.sessionProjectId);
+      if (!cur || !session || cur.id === session.id) {
+        el.hidden = true;
+        el.innerHTML = "";
+        return;
+      }
+      el.hidden = false;
+      el.innerHTML = `
+        <strong>正在浏览「${escapeHtml(cur.name)}」</strong>
+        <span>对话仍在「${escapeHtml(session.name)}」。切回终端进入该项目，才能在对话里继续分析它。</span>
+      `;
+    },
+
+    toggleMenu() {
+      const menu = document.getElementById("project-menu");
+      const btn = document.getElementById("project-current-btn");
+      if (!menu) return;
+      const next = menu.hidden;
+      menu.hidden = !next;
+      if (btn) btn.setAttribute("aria-expanded", String(next));
+    },
+
+    closeMenu() {
+      const menu = document.getElementById("project-menu");
+      const btn = document.getElementById("project-current-btn");
+      if (menu) menu.hidden = true;
+      if (btn) btn.setAttribute("aria-expanded", "false");
+    },
+
+    /**
+     * 切换浏览项目：更新 header → 清理前端缓存 → 重载当前 Tab。
+     *
+     * 注意不改变 Pi 会话所在项目——写操作（字典确认、表卡片等）仍作用于对话项目，
+     * 因此这里只做浏览态切换 + 错位提示（spec §9 红线 5）。
+     */
+    async select(projectId) {
+      if (projectId === currentProjectId) {
+        this.closeMenu();
+        return;
+      }
+      currentProjectId = projectId;
+      localStorage.setItem("dashboard-project-id", projectId);
+
+      // 清理跨项目的模块缓存，避免看到上一个项目的数据
+      DatasetsModule.currentTableName = null;
+      DatasetsModule.currentProfile = null;
+      DatasetsModule.lastDatasets = null;
+      window._tableCardsCache = null;
+      window._metricsCache = null;
+      ChartsModule.page = 1;
+      ChartsModule.dataset = "";
+      TabCardsReset();
+
+      this.render();
+      this.closeMenu();
+      this.clearDegraded();
+
+      // 重载当前可见 Tab
+      const active = document.querySelector(".nav-item.active")?.dataset.tab || "overview";
+      tabInitialized[active] = false;
+      loadTab(active);
+      // 侧栏连接指示器跟随项目
+      ConnectionsModule.refresh();
+      showToast(`已切换到「${this.current()?.name || projectId}」`, "success");
+    },
+
+    openRegisterHint() {
+      this.closeMenu();
+      showConfirm(
+        "新建项目需要先准备项目目录，然后在终端里操作。",
+        {
+          title: "如何新建项目",
+          confirmText: "复制命令",
+          cancelText: "关闭",
+          detail: [
+            "1. 新建目录并进入：mkdir -p ~/work/my-project && cd ~/work/my-project",
+            "2. 启动 pi 并加载本扩展，在该目录下说「连接 MySQL …」或「加载 data.csv」",
+            "3. 执行 /dashboard，该项目会自动出现在左侧项目列表",
+            "",
+            "项目 = 一个数据源。一个 MySQL 库、一个 SQLite 文件、或一批本地文件表各成一个项目。",
+          ].join("\n"),
+        }
+      ).then((ok) => { if (ok) copyToClipboard("mkdir -p ~/work/my-project && cd ~/work/my-project && pi"); });
+    },
+
+    /** 显示 engine 降级横幅（PROJECT_ENGINE_UNAVAILABLE 时由 api 层调用） */
+    showDegraded(message) {
+      const el = document.getElementById("degraded-banner");
+      if (!el) return;
+      el.hidden = false;
+      el.innerHTML = `<span class="degraded-icon" aria-hidden="true">⚠</span><span>${escapeHtml(message)}</span>`;
+    },
+
+    clearDegraded() {
+      const el = document.getElementById("degraded-banner");
+      if (!el) return;
+      el.hidden = true;
+      el.innerHTML = "";
+    },
+  };
+
+  /** 切项目时重置各 Tab 的懒加载标记（保留函数声明便于阅读） */
+  function TabCardsReset() {
+    Object.keys(tabInitialized).forEach((k) => { tabInitialized[k] = false; });
   }
 
   // ========================================================================
@@ -1445,11 +2115,8 @@
             <span>${badge}${staleTag} ${escapeHtml(card.summary)}</span>
           </div>`;
       } else {
-        container.innerHTML = `
-          <div class="profile-line" style="margin-bottom:8px;color:var(--muted)">
-            <span class="profile-icon">🗂️</span><span class="profile-label">表卡片</span>
-            <span>暂无表卡片——可在上方「表卡片」区点击「修改」手动填写</span>
-          </div>`;
+        // v0.17: 表卡片已是独立子 Tab，预览区不再重复营销占位行
+        container.innerHTML = "";
       }
     } catch { /* 卡片摘要失败不影响预览 */ }
   }
@@ -1583,7 +2250,7 @@
         this.lastDatasets = datasets;
 
         if (datasets.length === 0) {
-          // v0.14: 模板化富空态（图标 + 标题 + 说明 + CTA）
+          // v0.17: 主从布局——左侧空态也用富空态，右侧提示先选表
           document.getElementById("datasets-content").innerHTML = buildGuideEmptyStateHtml(
             "database",
             "暂无数据集",
@@ -1594,6 +2261,7 @@
             '<p class="empty-state">上传或加载数据后，此处显示前 50 行预览。</p>';
           const profileEl = document.getElementById("dataset-profile");
           if (profileEl) profileEl.innerHTML = '<p class="empty-state">暂无体检数据</p>';
+          this.renderDetailHead(null);
           this.currentTableName = null;
           return;
         }
@@ -1602,48 +2270,14 @@
         const selected = [this.requestedTable, lastDataset, datasets[0].name]
           .find((name) => name && datasets.some((d) => d.name === name));
 
-        // v0.10.1: 上半区只渲染表选择器顶栏；预览/体检卡容器为静态 DOM（下半区）
-        const html = `
-          <div style="display:flex;gap:16px;align-items:flex-end;flex-wrap:wrap">
-            <div>
-              <label style="font-size:12px;color:var(--muted)">数据集</label>
-              <select class="select" id="dataset-select" style="margin-top:4px">
-                ${datasets.map((d) => `<option value="${escapeHtml(d.name)}">${escapeHtml(d.name)} (${d.rowCount} rows, ${d.columnCount} cols)</option>`).join("")}
-              </select>
-            </div>
-            <div>
-              <label style="font-size:12px;color:var(--muted)">行数</label>
-              <select class="select" id="dataset-rows" style="margin-top:4px">
-                <option value="10">10</option>
-                <option value="50" selected>50</option>
-                <option value="100">100</option>
-                <option value="200">200</option>
-              </select>
-            </div>
-            <div class="toolbar-actions">
-              <button class="btn btn-sm btn-ghost" onclick="DatasetsModule.loadStats()">列统计</button>
-              <!-- v0.14: 危险操作与普通操作之间加分隔，避免权重接近 -->
-              <span class="action-divider" aria-hidden="true"></span>
-              <button class="btn btn-sm btn-danger" onclick="DatasetsModule.deleteCurrent()" title="从 DuckDB 中永久删除该表">删除表</button>
-            </div>
-          </div>
-        `;
-
-        document.getElementById("datasets-content").innerHTML = html;
-
-        const select = document.getElementById("dataset-select");
-        const rowsSelect = document.getElementById("dataset-rows");
-        select.value = selected;
         this.currentTableName = selected;
-        select.addEventListener("change", async () => {
-          // v0.10.2: 全局切表唯一入口——联动体检卡/表卡片/字典/预览（内含 EditGuard 检查）
-          const next = select.value;
-          const ok = await Dashboard.selectTable(next);
-          if (!ok) select.value = DatasetsModule.currentTableName ?? "";
-        });
-        rowsSelect.addEventListener("change", () => this.loadPreview(select.value, rowsSelect.value));
+        this.renderList(datasets, selected);
+        this.renderDetailHead(datasets.find((d) => d.name === selected) || null);
 
-        await this.loadPreview(selected, rowsSelect.value);
+        const rowsSelect = document.getElementById("dataset-rows");
+        const rows = rowsSelect ? rowsSelect.value : 50;
+
+        await this.loadPreview(selected, rows);
         // v0.10.2: 体检卡常驻化——上传联动注入的画像直接用，否则走接口拉取
         if (this.currentProfile && this.currentProfile.tableName === selected) {
           this.renderProfileCard(selected);
@@ -1653,6 +2287,128 @@
       } catch (err) {
         showError("datasets-content", `加载失败: ${err.message}`);
       }
+    },
+
+    /** v0.17: 左侧表清单（选中态即全局选表）；v0.18: 按 schema 分组（本地 / 远程库） */
+    renderList(datasets, selected) {
+      const container = document.getElementById("datasets-content");
+      if (!container) return;
+      container.innerHTML = `
+        <div class="master-head">
+          <span class="master-title">数据集</span>
+          <span class="count-badge">${datasets.length}</span>
+        </div>
+        <ul class="master-list" role="listbox" aria-label="数据集清单">
+          ${datasets.map((d) => `
+            <li>
+              <button class="master-item ${d.name === selected ? "active" : ""}"
+                      role="option" aria-selected="${d.name === selected}"
+                      data-table="${escapeHtml(d.name)}"
+                      onclick="DatasetsModule.onPick('${escapeHtml(d.name)}')">
+                <span class="master-item-name">${escapeHtml(d.name)}</span>
+                <span class="master-item-meta num">${d.rowCount >= 0 ? Number(d.rowCount).toLocaleString() : "?"} × ${d.columnCount >= 0 ? d.columnCount : "?"}</span>
+              </button>
+            </li>
+          `).join("")}
+        </ul>
+        <div class="master-foot">
+          <button class="btn btn-sm btn-ghost" onclick="DatasetsModule.showStructure()">查看数据库结构</button>
+        </div>
+      `;
+    },
+
+    /**
+     * v0.18: 数据库结构树（含 ATTACH 进来的远程库 schema）。
+     *
+     * 主页清单只列 main schema 的表（与 query_data 的可查范围一致）；
+     * 结构树额外展开各远程 alias，回答"这个项目的库里到底有什么"。
+     */
+    async showStructure() {
+      const cur = ProjectsModule.current();
+      if (!cur) return;
+      const panel = document.getElementById("data-sub-preview");
+      const preview = document.getElementById("dataset-preview");
+      if (!preview) return;
+      // 切到预览子 Tab 展示结构树
+      switchSubTab("data", "preview");
+      showLoading("dataset-preview");
+
+      try {
+        const res = await api.fetch(`/projects/${cur.id}/structure`);
+        const schemas = res.data?.schemas || [];
+
+        if (schemas.length === 0) {
+          preview.innerHTML = '<p class="empty-state">该项目还没有任何表。</p>';
+          return;
+        }
+
+        preview.innerHTML = schemas.map((s) => `
+          <div class="structure-schema">
+            <div class="structure-schema-head">
+              <span class="structure-schema-name num">${escapeHtml(s.schema)}</span>
+              <span class="project-kind-badge kind-${s.kind === "local" ? "local" : "mysql"}">${s.kind === "local" ? "本地" : "远程"}</span>
+              <span class="structure-schema-count num">${s.tables.length} 张表</span>
+            </div>
+            <table class="data-table structure-table">
+              <thead><tr><th>表名</th><th style="width:100px">行数</th><th style="width:70px">列数</th><th>字段</th></tr></thead>
+              <tbody>
+                ${s.tables.map((t) => `
+                  <tr>
+                    <td class="num">${escapeHtml(t.name)}</td>
+                    <td class="num">${t.rowCount >= 0 ? Number(t.rowCount).toLocaleString() : "—"}</td>
+                    <td class="num">${t.columnCount >= 0 ? t.columnCount : "—"}</td>
+                    <td class="structure-cols">${t.columns.slice(0, 8).map((c) => escapeHtml(c.name)).join("、")}${t.columns.length > 8 ? ` 等 ${t.columns.length} 列` : ""}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        `).join("");
+        if (panel) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } catch (err) {
+        showError("dataset-preview", `结构加载失败: ${err.message}`);
+      }
+    },
+
+    /** v0.17: 右侧详情头部（表名 + 规模 + 操作区） */
+    renderDetailHead(meta) {
+      const titleEl = document.getElementById("dataset-detail-title");
+      const subEl = document.getElementById("dataset-detail-sub");
+      const actionsEl = document.getElementById("dataset-detail-actions");
+      if (titleEl) titleEl.textContent = meta ? meta.name : "未选择数据集";
+      if (subEl) {
+        subEl.textContent = meta
+          ? `${meta.rowCount >= 0 ? Number(meta.rowCount).toLocaleString() : "?"} 行 × ${meta.columnCount >= 0 ? meta.columnCount : "?"} 列`
+          : "";
+      }
+      if (actionsEl) {
+        actionsEl.innerHTML = meta ? `
+          <label class="header-field-label" for="dataset-rows">预览行数</label>
+          <select class="select" id="dataset-rows" onchange="DatasetsModule.onRowsChange(this.value)">
+            <option value="10">10</option>
+            <option value="50" selected>50</option>
+            <option value="100">100</option>
+            <option value="200">200</option>
+          </select>
+          <button class="btn btn-sm btn-ghost" onclick="DatasetsModule.loadStats()">列统计</button>
+          <span class="action-divider" aria-hidden="true"></span>
+          <button class="btn btn-sm btn-danger" onclick="DatasetsModule.deleteCurrent()" title="从 DuckDB 中永久删除该表">删除表</button>
+        ` : "";
+      }
+    },
+
+    /** 左侧点击切表（走全局入口，含 EditGuard） */
+    async onPick(tableName) {
+      if (tableName === this.currentTableName) return;
+      const ok = await Dashboard.selectTable(tableName);
+      if (ok) {
+        this.renderList(this.lastDatasets || [], tableName);
+        this.renderDetailHead((this.lastDatasets || []).find((d) => d.name === tableName) || null);
+      }
+    },
+
+    onRowsChange(rows) {
+      if (this.currentTableName) this.loadPreview(this.currentTableName, rows);
     },
 
     /**
@@ -1666,8 +2422,7 @@
      * （表卡片/字段字典分区同步切过去，避免仍指向已删表）。
      */
     async deleteCurrent() {
-      const select = document.getElementById("dataset-select");
-      const table = select ? select.value : this.currentTableName;
+      const table = this.currentTableName;
       if (!table) {
         showToast("请先选择要删除的数据表", "warning");
         return;
@@ -1712,7 +2467,7 @@
         showToast(`已删除表「${table}」`, "success");
         await this.load();
 
-        // load() 已选好剩余首表并写入 currentTableName，据此联动其余分区
+        // load() 已选好剩余首表并写入 currentTableName，据此刷新右侧详情
         const next = this.currentTableName;
         if (next) {
           TableCardsModule.setTable(next);
@@ -1795,7 +2550,7 @@
     },
 
     async loadStats() {
-      const tableName = document.getElementById("dataset-select").value;
+      const tableName = this.currentTableName;
       if (!tableName) return;
       showLoading("dataset-stats");
       try {
@@ -2048,8 +2803,7 @@
             <div style="text-align:center;margin-top:16px">
               <button class="btn" onclick="MetricsModule.showCreateForm()">新建指标</button>
             </div>
-            <div id="verified-queries-content" style="margin-top:24px"></div>`;
-          VerifiedQueriesModule.load();
+            <div id="metrics-form-area" style="margin-top:16px"></div>`;
           return;
         }
 
@@ -2087,11 +2841,9 @@
             </div>
           </div>` : ""}
 
-          <div id="metrics-form-area" style="margin-top:16px"></div>
-          <div id="verified-queries-content" style="margin-top:24px"></div>`;
+          <div id="metrics-form-area" style="margin-top:16px"></div>`;
 
         document.getElementById("metrics-content").innerHTML = html;
-        VerifiedQueriesModule.load();
       } catch (err) {
         showError("metrics-content", `加载失败: ${err.message}`);
       }
@@ -2415,7 +3167,7 @@
     async load() {
       const panel = document.getElementById("charts-panel");
       if (!panel) return;
-      showLoading("charts-panel");
+      showLoading("charts-body");
 
       try {
         const qs = `page=${this.page}&size=${this.size}${this.dataset ? `&dataset=${encodeURIComponent(this.dataset)}` : ""}`;
@@ -2428,9 +3180,12 @@
 
         await this.syncDatasetFilter();
 
+        const body = document.getElementById("charts-body");
+        if (!body) return;
+
         // 空状态必须有引导：图表由 generate_report 产生
         if (this.items.length === 0) {
-          panel.innerHTML = buildGuideEmptyStateHtml(
+          body.innerHTML = buildGuideEmptyStateHtml(
             "bar-chart",
             "暂无图表",
             "图表由 <code>generate_report</code> 产生——在对话中让 Agent 生成分析报告后，图表会自动收录到这里。",
@@ -2439,7 +3194,7 @@
           return;
         }
 
-        panel.innerHTML = `
+        body.innerHTML = `
           <div class="charts-toolbar">
             <span class="charts-count">共 <span class="num">${this.total}</span> 张图表${this.dataset ? ` · 数据集：${escapeHtml(this.dataset)}` : ""}</span>
           </div>
@@ -2449,7 +3204,7 @@
           ${this.renderPagination()}
         `;
       } catch (err) {
-        showError("charts-panel", `加载失败: ${err.message}`);
+        showError("charts-body", `加载失败: ${err.message}`);
       }
     },
 
@@ -2752,9 +3507,13 @@
 
   window.SqlHistoryModule = SqlHistoryModule;
   window.MetricsModule = MetricsModule;
-  // v0.14: 两个新视图（侧栏 nav / header 下拉的 onclick 依赖 window 全局）
   window.ChartsModule = ChartsModule;
   window.MaterializationsModule = MaterializationsModule;
+  // v0.17: 概览 / 自动化（子 Tab 与复制按钮依赖 window 全局）
+  window.OverviewModule = OverviewModule;
+  window.AutomationModule = AutomationModule;
+  // v0.18: 项目切换器
+  window.ProjectsModule = ProjectsModule;
 
   // ========================================================================
   // v0.12 M-8: 连接指示器——活跃远程连接 + 白名单状态（GET /api/connections）
@@ -2784,6 +3543,679 @@
     },
   };
 
+  // ========================================================================
+  // v0.19: 对话 Tab（仅 `npx pida` 启动的面板可用）
+  //
+  // 数据流：EventSource(/api/chat/stream) → snapshot / item / delta / state / ui_request
+  // 编辑租约：最新标签页可写，其余只读（服务端 leaseHolder 判定）
+  // 渲染：模型输出一律先 escapeHtml 再走受限 Markdown，不执行任何模型提供的 HTML
+  // ========================================================================
+
+  const CHAT_CLIENT_KEY = "dashboard-chat-client-id";
+  const CHAT_MAX_ATTACHMENTS = 4;
+  const CHAT_MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+  const CHAT_ALLOWED_MIME = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+  const CHAT_EMPTY_STATE = `<div class="empty-state-rich">
+    <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg></span>
+    <p class="empty-state-title">开始分析</p>
+    <p class="empty-state-text">直接提问，或先在「数据」页上传文件。支持图片附件与技能选择。</p>
+  </div>`;
+
+  function chatClientId() {
+    let id = sessionStorage.getItem(CHAT_CLIENT_KEY);
+    if (!id) {
+      id = crypto.randomUUID ? crypto.randomUUID() : `c${Date.now()}${Math.random().toString(16).slice(2)}`;
+      sessionStorage.setItem(CHAT_CLIENT_KEY, id);
+    }
+    return id;
+  }
+
+  function chatTime(ts) {
+    if (!ts) return "";
+    try {
+      return new Date(ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+    } catch { return ""; }
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("读取文件失败"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  /**
+   * 受限 Markdown：实现在 markdown.js（可单测的安全边界），这里只做转发。
+   * 任何模型提供的 HTML 都会先转义，只放开受限语法。
+   */
+  function renderMarkdownSafe(source) {
+    if (window.DashboardMarkdown) return window.DashboardMarkdown.render(source);
+    return escapeHtml(source);
+  }
+
+  const ChatModule = {
+    loaded: false,
+    available: false,
+    clientId: chatClientId(),
+    es: null,
+
+    items: new Map(),
+    order: [],
+    skills: [],
+    showAllSkills: false,
+    selectedSkill: "",
+    attachments: [],
+
+    streaming: false,
+    leaseHolder: null,
+    contextPercent: null,
+    queueTotal: 0,
+    modelLabel: "",
+    sessionCwd: "",
+
+    renderQueue: new Set(),
+    renderTimer: null,
+    interactionsBound: false,
+
+    // ---------------------------------------------------------------- 初始化
+
+    async init() {
+      if (this.loaded) {
+        this.connect();
+        return;
+      }
+      try {
+        const res = await api.fetch("/chat/state");
+        this.loaded = true;
+        const data = res.data || {};
+        if (!data.available) {
+          this.available = false;
+          this.renderBanner();
+          this.updateComposer();
+          this.updateStatus();
+          return;
+        }
+        this.applySnapshot(data);
+        this.bindInteractions();
+        this.connect();
+      } catch (err) {
+        this.loaded = true;
+        this.available = false;
+        const banner = document.getElementById("chat-banner");
+        if (banner) {
+          banner.hidden = false;
+          banner.textContent = `对话状态读取失败: ${err.message}`;
+        }
+        this.updateComposer();
+      }
+    },
+
+    connect() {
+      if (this.es) return;
+      this.es = new EventSource(`${API_BASE}/chat/stream?clientId=${encodeURIComponent(this.clientId)}`);
+      this.es.onmessage = (event) => {
+        try {
+          this.handleEvent(JSON.parse(event.data));
+        } catch (err) {
+          console.warn("[Chat] 事件解析失败:", err.message);
+        }
+      };
+      this.es.onerror = () => { /* EventSource 自动重连；服务端按 Last-Event-ID 续传 */ };
+    },
+
+    bindInteractions() {
+      if (this.interactionsBound) return;
+      this.interactionsBound = true;
+
+      const panel = document.getElementById("chat-panel");
+      if (panel) {
+        panel.addEventListener("dragover", (event) => {
+          event.preventDefault();
+          panel.classList.add("drag-over");
+        });
+        panel.addEventListener("dragleave", () => panel.classList.remove("drag-over"));
+        panel.addEventListener("drop", (event) => {
+          event.preventDefault();
+          panel.classList.remove("drag-over");
+          this.handleFiles(event.dataTransfer ? event.dataTransfer.files : null);
+        });
+      }
+
+      const input = document.getElementById("chat-input");
+      if (input) {
+        input.addEventListener("paste", (event) => {
+          const files = [...((event.clipboardData && event.clipboardData.files) || [])];
+          if (files.length > 0) {
+            event.preventDefault();
+            this.handleFiles(files);
+          }
+        });
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+            event.preventDefault();
+            this.send();
+          }
+        });
+      }
+
+      // 确认卡按钮统一用事件委托（避免把模型/文案拼进 onclick）
+      const dialogs = document.getElementById("chat-dialogs");
+      if (dialogs) {
+        dialogs.addEventListener("click", (event) => {
+          const btn = event.target.closest("[data-dialog-id]");
+          if (!btn) return;
+          event.preventDefault();
+          const id = btn.dataset.dialogId;
+          const value = btn.dataset.dialogValue;
+          if (value === "__INPUT__") {
+            const field = dialogs.querySelector(`[data-dialog-input="${id}"]`);
+            this.respondDialog(id, field ? field.value : "");
+            return;
+          }
+          if (value === "__CANCEL__") {
+            this.respondDialog(id, null);
+            return;
+          }
+          this.respondDialog(id, value === "__ALLOW__" ? true : value);
+        });
+      }
+    },
+
+    // ---------------------------------------------------------------- 事件
+
+    handleEvent(envelope) {
+      const payload = envelope.payload || {};
+      switch (envelope.type) {
+        case "snapshot":
+          this.applySnapshot(payload);
+          break;
+        case "item":
+          this.upsert(payload);
+          break;
+        case "delta":
+          this.applyDelta(payload);
+          break;
+        case "item_end": {
+          const item = this.items.get(payload.itemId);
+          if (item) {
+            if (payload.text !== undefined) item.text = payload.text;
+            if (payload.thinking !== undefined) item.thinking = payload.thinking;
+            item.error = payload.error || undefined;
+            item.streaming = false;
+            this.replaceItem(item);
+          }
+          break;
+        }
+        case "tool_end":
+          this.upsert(payload);
+          break;
+        case "state":
+          this.applyState(payload);
+          break;
+        case "ui_request":
+          this.addDialog(payload);
+          break;
+        case "ui_closed":
+          this.closeDialog(payload.id);
+          break;
+        case "notice":
+          this.upsert(payload);
+          break;
+        case "error":
+          showToast(payload.message || "对话发生错误", "error");
+          break;
+        default:
+          break;
+      }
+    },
+
+    applySnapshot(snapshot) {
+      this.available = true;
+      this.items = new Map();
+      this.order = [];
+      for (const item of snapshot.items || []) {
+        this.items.set(item.id, item);
+        this.order.push(item.id);
+      }
+      this.skills = snapshot.skills || [];
+      this.sessionCwd = snapshot.sessionCwd || "";
+      this.modelLabel = snapshot.model ? snapshot.model.name : "";
+      this.streaming = !!snapshot.streaming;
+      this.leaseHolder = snapshot.leaseHolder || null;
+      this.applyUsage(snapshot.contextUsage);
+      this.applyQueue(snapshot.queue);
+      this.selectedSkill = "";
+      this.renderSkills();
+      this.renderMessages();
+      this.renderDialogs(snapshot.pendingDialogs || []);
+      this.renderBanner();
+      this.updateStatus();
+      this.updateComposer();
+    },
+
+    applyState(state) {
+      this.streaming = !!state.streaming;
+      this.leaseHolder = state.leaseHolder || null;
+      this.applyUsage(state.contextUsage);
+      this.applyQueue(state.queue);
+      this.updateStatus();
+      this.updateComposer();
+    },
+
+    applyUsage(usage) {
+      this.contextPercent = usage && typeof usage.percent === "number" ? usage.percent : null;
+    },
+
+    applyQueue(queue) {
+      this.queueTotal = queue ? (queue.steering || 0) + (queue.followUp || 0) : 0;
+    },
+
+    applyDelta(payload) {
+      const item = this.items.get(payload.itemId);
+      if (!item) return;
+      if (payload.kind === "thinking") item.thinking = `${item.thinking || ""}${payload.delta || ""}`;
+      else item.text = `${item.text || ""}${payload.delta || ""}`;
+      this.scheduleRender(item.id);
+    },
+
+    upsert(item) {
+      if (!item || !item.id) return;
+      if (!this.items.has(item.id)) {
+        this.order.push(item.id);
+        this.removeEmptyState();
+      }
+      this.items.set(item.id, item);
+      this.replaceItem(item);
+    },
+
+    scheduleRender(id) {
+      this.renderQueue.add(id);
+      if (this.renderTimer) return;
+      this.renderTimer = setTimeout(() => {
+        this.renderTimer = null;
+        for (const itemId of this.renderQueue) {
+          const item = this.items.get(itemId);
+          if (item) this.replaceItem(item);
+        }
+        this.renderQueue.clear();
+      }, 60);
+    },
+
+    // ---------------------------------------------------------------- 渲染
+
+    removeEmptyState() {
+      const box = document.getElementById("chat-messages");
+      if (!box) return;
+      const empty = box.querySelector(".empty-state-rich");
+      if (empty) empty.remove();
+    },
+
+    renderMessages() {
+      const box = document.getElementById("chat-messages");
+      if (!box) return;
+      if (this.order.length === 0) {
+        box.innerHTML = CHAT_EMPTY_STATE;
+        return;
+      }
+      box.innerHTML = this.order.map((id) => this.itemHtml(this.items.get(id))).join("");
+      this.scrollToBottom(true);
+    },
+
+    itemHtml(item) {
+      if (!item) return "";
+      const id = escapeHtml(item.id);
+
+      if (item.role === "user") {
+        const skill = item.skill ? `<span class="chat-skill-chip">技能 · ${escapeHtml(item.skill)}</span>` : "";
+        const thumbs = (item.attachments || []).map((attachment, index) =>
+          `<img class="chat-thumb" src="${escapeHtml(attachment.dataUrl)}" alt="附件 ${index + 1}" title="${escapeHtml(attachment.name || "")}">`).join("");
+        return `<div class="chat-msg chat-msg-user" data-id="${id}">
+          <div class="chat-msg-body">
+            ${skill}
+            ${item.text ? `<div class="chat-bubble">${escapeHtml(item.text)}</div>` : ""}
+            ${thumbs ? `<div class="chat-thumbs">${thumbs}</div>` : ""}
+          </div>
+          <span class="chat-msg-time">${chatTime(item.at)}</span>
+        </div>`;
+      }
+
+      if (item.role === "assistant") {
+        const thinking = item.thinking
+          ? `<details class="chat-thinking"><summary>思考过程</summary><div class="chat-thinking-body">${escapeHtml(item.thinking)}</div></details>`
+          : "";
+        const error = item.error ? `<div class="chat-error">${escapeHtml(item.error)}</div>` : "";
+        return `<div class="chat-msg chat-msg-assistant" data-id="${id}">
+          ${thinking}
+          <div class="chat-bubble md">${renderMarkdownSafe(item.text || "")}${item.streaming ? '<span class="chat-cursor"></span>' : ""}</div>
+          ${error}
+          <span class="chat-msg-time">${chatTime(item.at)}</span>
+        </div>`;
+      }
+
+      if (item.role === "tool") {
+        const tool = item.tool || {};
+        const status = tool.running ? "执行中" : (tool.isError ? "失败" : "完成");
+        const statusClass = tool.running ? "running" : (tool.isError ? "error" : "done");
+        const args = tool.args !== undefined
+          ? `<pre class="chat-pre">${escapeHtml(JSON.stringify(tool.args, null, 2))}</pre>`
+          : "";
+        const result = tool.resultText ? `<pre class="chat-pre">${escapeHtml(tool.resultText)}</pre>` : "";
+        return `<div class="chat-msg chat-msg-tool" data-id="${id}">
+          <details class="chat-tool">
+            <summary>
+              <span class="chat-tool-name">${escapeHtml(tool.name || "工具")}</span>
+              <span class="chat-tool-status ${statusClass}">${status}</span>
+            </summary>
+            ${args}${result}
+          </details>
+        </div>`;
+      }
+
+      const level = item.noticeLevel || "info";
+      return `<div class="chat-notice chat-notice-${escapeHtml(level)}" data-id="${id}">${escapeHtml(item.text || "")}</div>`;
+    },
+
+    replaceItem(item) {
+      const box = document.getElementById("chat-messages");
+      if (!box || !item) return;
+      const existing = box.querySelector(`[data-id="${CSS.escape(String(item.id))}"]`);
+      const holder = document.createElement("div");
+      holder.innerHTML = this.itemHtml(item);
+      const next = holder.firstElementChild;
+      if (!next) return;
+
+      if (existing) {
+        // 折叠状态（思考 / 工具详情）在重渲染后保留
+        const before = [...existing.querySelectorAll("details")];
+        const after = [...next.querySelectorAll("details")];
+        before.forEach((details, index) => {
+          if (after[index]) after[index].open = details.open;
+        });
+        existing.replaceWith(next);
+      } else {
+        box.appendChild(next);
+      }
+      this.scrollToBottom(false);
+    },
+
+    scrollToBottom(force) {
+      const box = document.getElementById("chat-messages");
+      if (!box) return;
+      const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+      if (force || nearBottom) box.scrollTop = box.scrollHeight;
+    },
+
+    renderSkills() {
+      const select = document.getElementById("chat-skill-select");
+      if (!select) return;
+      const list = this.showAllSkills ? this.skills : this.skills.filter((skill) => skill.owned);
+      const options = ['<option value="">不使用技能</option>'].concat(
+        list.map((skill) => `<option value="${escapeHtml(skill.name)}" title="${escapeHtml(skill.description || "")}">${escapeHtml(skill.name)}</option>`),
+      );
+      select.innerHTML = options.join("");
+      if (this.selectedSkill && !list.some((skill) => skill.name === this.selectedSkill)) {
+        this.selectedSkill = "";
+      }
+      select.value = this.selectedSkill;
+    },
+
+    setSkill(value) {
+      this.selectedSkill = value || "";
+    },
+
+    toggleAllSkills(checked) {
+      this.showAllSkills = !!checked;
+      this.renderSkills();
+    },
+
+    // ---------------------------------------------------------------- 状态 / 输入区
+
+    isWritable() {
+      // 必须等 SSE 建连后服务端把租约记到自己名下（snapshot/state 里 leaseHolder === clientId），
+      // 否则新标签页会在建连前抢在服务端 claim 之前发送，被 409 LEASE_REQUIRED 拒绝
+      return !!this.leaseHolder && this.leaseHolder === this.clientId;
+    },
+
+    updateStatus() {
+      const el = document.getElementById("chat-status");
+      const parts = [];
+      if (this.modelLabel) parts.push(this.modelLabel);
+      if (typeof this.contextPercent === "number") parts.push(`上下文 ${this.contextPercent}%`);
+      if (this.streaming) parts.push("执行中…");
+      else if (this.queueTotal > 0) parts.push(`队列 ${this.queueTotal}`);
+      if (el) el.textContent = parts.join(" · ");
+
+      const stopBtn = document.getElementById("chat-stop-btn");
+      if (stopBtn) stopBtn.hidden = !this.streaming;
+    },
+
+    updateComposer() {
+      const writable = this.available && this.isWritable();
+      for (const id of ["chat-input", "chat-send-btn", "chat-skill-select"]) {
+        const el = document.getElementById(id);
+        if (el) el.disabled = !writable;
+      }
+      const composer = document.getElementById("chat-composer");
+      if (composer) composer.hidden = !this.available;
+
+      const leaseHint = document.getElementById("chat-lease-hint");
+      if (leaseHint) {
+        if (!this.available) {
+          leaseHint.hidden = true;
+        } else if (this.leaseHolder && this.leaseHolder !== this.clientId) {
+          leaseHint.hidden = false;
+          leaseHint.textContent = "另一个标签页正在编辑";
+        } else if (!this.leaseHolder) {
+          leaseHint.hidden = false;
+          leaseHint.textContent = "正在连接…";
+        } else {
+          leaseHint.hidden = true;
+        }
+      }
+
+      const sendBtn = document.getElementById("chat-send-btn");
+      if (sendBtn) sendBtn.textContent = this.streaming ? "排队下一轮" : "发送";
+
+      const hint = document.getElementById("chat-hint");
+      if (hint) {
+        hint.textContent = !this.available
+          ? ""
+          : this.streaming
+            ? "执行中：发送的指令会排队，当前回合结束立即处理"
+            : "";
+      }
+    },
+
+    renderBanner() {
+      const el = document.getElementById("chat-banner");
+      if (!el) return;
+      if (!this.loaded) { el.hidden = true; return; }
+
+      if (!this.available) {
+        el.hidden = false;
+        el.className = "chat-banner";
+        el.innerHTML = "对话仅在 <code>npx pida</code> 启动的面板中可用；当前面板由 TUI 的 <code>/dashboard</code> 启动，请回终端对话。";
+        return;
+      }
+
+      const browsing = window.ProjectsModule && window.ProjectsModule.current ? window.ProjectsModule.current() : null;
+      if (browsing && browsing.cwd && this.sessionCwd && browsing.cwd !== this.sessionCwd) {
+        el.hidden = false;
+        el.className = "chat-banner";
+        el.textContent = `正在浏览「${browsing.name}」，对话仍在「${this.sessionCwd}」。`;
+        return;
+      }
+
+      el.hidden = true;
+    },
+
+    // ---------------------------------------------------------------- 发送 / 中断
+
+    async send() {
+      if (!this.available) return;
+      if (!this.isWritable()) {
+        showToast("另一个标签页正在编辑对话", "warning");
+        return;
+      }
+
+      const input = document.getElementById("chat-input");
+      const text = input ? input.value.trim() : "";
+      if (!text && !this.selectedSkill && this.attachments.length === 0) return;
+
+      const body = { text, clientId: this.clientId };
+      if (this.selectedSkill) body.skill = this.selectedSkill;
+      if (this.attachments.length > 0) {
+        body.images = this.attachments.map((attachment) => ({
+          name: attachment.name,
+          mimeType: attachment.mimeType,
+          dataUrl: attachment.dataUrl,
+        }));
+      }
+
+      try {
+        const res = await api.fetch("/chat/message", { method: "POST", body: JSON.stringify(body) });
+        if (input) input.value = "";
+        this.attachments = [];
+        this.selectedSkill = "";
+        this.renderAttachments();
+        const select = document.getElementById("chat-skill-select");
+        if (select) select.value = "";
+        if (res.data && res.data.queued) showToast("当前回合结束后发送", "info");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    async stop() {
+      try {
+        await api.fetch("/chat/stop", { method: "POST" });
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    // ---------------------------------------------------------------- 附件
+
+    pickFiles() {
+      const input = document.getElementById("chat-file-input");
+      if (input) input.click();
+    },
+
+    async handleFiles(fileList) {
+      const files = [...(fileList || [])];
+      for (const file of files) {
+        if (this.attachments.length >= CHAT_MAX_ATTACHMENTS) {
+          showToast(`最多 ${CHAT_MAX_ATTACHMENTS} 张图片`, "warning");
+          break;
+        }
+        if (!CHAT_ALLOWED_MIME.has(file.type)) {
+          showToast(`不支持的图片类型: ${file.type || file.name}`, "warning");
+          continue;
+        }
+        if (file.size > CHAT_MAX_IMAGE_BYTES) {
+          showToast(`图片过大（上限 6MB）: ${file.name}`, "warning");
+          continue;
+        }
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          this.attachments.push({ name: file.name, mimeType: file.type, dataUrl });
+        } catch (err) {
+          showToast(`读取失败: ${file.name}`, "error");
+        }
+      }
+      const picker = document.getElementById("chat-file-input");
+      if (picker) picker.value = "";
+      this.renderAttachments();
+    },
+
+    removeAttachment(index) {
+      this.attachments.splice(index, 1);
+      this.renderAttachments();
+    },
+
+    renderAttachments() {
+      const box = document.getElementById("chat-attachments");
+      if (!box) return;
+      if (this.attachments.length === 0) {
+        box.hidden = true;
+        box.innerHTML = "";
+        return;
+      }
+      box.hidden = false;
+      box.innerHTML = this.attachments.map((attachment, index) => `
+        <div class="chat-attachment">
+          <img src="${escapeHtml(attachment.dataUrl)}" alt="${escapeHtml(attachment.name || `图片 ${index + 1}`)}">
+          <button type="button" class="chat-attachment-remove" title="移除" onclick="ChatModule.removeAttachment(${index})">×</button>
+        </div>`).join("");
+    },
+
+    // ---------------------------------------------------------------- 确认门
+
+    renderDialogs(list) {
+      const box = document.getElementById("chat-dialogs");
+      if (!box) return;
+      box.innerHTML = "";
+      const dialogs = list || [];
+      for (const request of dialogs) this.addDialog(request);
+      box.hidden = dialogs.length === 0;
+    },
+
+    addDialog(request) {
+      const box = document.getElementById("chat-dialogs");
+      if (!box || !request || !request.id) return;
+      box.hidden = false;
+
+      const id = escapeHtml(request.id);
+      const title = escapeHtml(request.title || "需要确认");
+      const message = request.message ? `<p class="chat-dialog-message">${escapeHtml(request.message)}</p>` : "";
+      const timeout = request.timeout ? `<span class="chat-dialog-timeout">${Math.round(request.timeout / 1000)} 秒后自动拒绝</span>` : "";
+
+      let controls = "";
+      if (request.method === "confirm") {
+        controls = `<button type="button" class="btn btn-sm" data-dialog-id="${id}" data-dialog-value="__CANCEL__">拒绝</button>
+          <button type="button" class="btn btn-sm btn-primary" data-dialog-id="${id}" data-dialog-value="__ALLOW__">允许</button>`;
+      } else if (request.method === "select") {
+        controls = (request.options || []).map((option) =>
+          `<button type="button" class="btn btn-sm" data-dialog-id="${id}" data-dialog-value="${escapeHtml(option)}">${escapeHtml(option)}</button>`).join("")
+          + `<button type="button" class="btn btn-sm btn-ghost" data-dialog-id="${id}" data-dialog-value="__CANCEL__">取消</button>`;
+      } else {
+        controls = `<input class="inline-edit chat-dialog-input" data-dialog-input="${id}" placeholder="${escapeHtml(request.placeholder || "")}">
+          <button type="button" class="btn btn-sm btn-primary" data-dialog-id="${id}" data-dialog-value="__INPUT__">提交</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-dialog-id="${id}" data-dialog-value="__CANCEL__">取消</button>`;
+      }
+
+      box.insertAdjacentHTML("beforeend", `<div class="chat-dialog" data-dialog-card="${id}">
+        <div class="chat-dialog-head"><span class="chat-dialog-title">${title}</span>${timeout}</div>
+        ${message}
+        <div class="chat-dialog-actions">${controls}</div>
+      </div>`);
+      box.querySelector(`[data-dialog-card="${id}"]`).scrollIntoView({ block: "nearest" });
+    },
+
+    async respondDialog(id, value) {
+      try {
+        await api.fetch("/chat/dialog", { method: "POST", body: JSON.stringify({ id, value }) });
+      } catch (err) {
+        showToast(err.message, "warning");
+      } finally {
+        this.closeDialog(id);
+      }
+    },
+
+    closeDialog(id) {
+      const box = document.getElementById("chat-dialogs");
+      if (!box) return;
+      const card = box.querySelector(`[data-dialog-card="${id}"]`);
+      if (card) card.remove();
+      if (box.children.length === 0) box.hidden = true;
+    },
+  };
+
+  window.ChatModule = ChatModule;
+
   // Expose to modules
   window.Dashboard = {
     apiFetch: api.fetch.bind(api),
@@ -2791,6 +4223,17 @@
     showToast,
     getWriteToken: () => writeToken,
     refreshConnections: () => ConnectionsModule.refresh(),
+
+    /** 一级 Tab 跳转（概览卡片 / 待办行 / 内部联动共用） */
+    switchTab(tabId) {
+      if (VALID_TABS.includes(tabId)) switchTab(tabId);
+    },
+
+    /** 二级子 Tab 跳转（onclick 依赖 window 全局） */
+    switchSubTab(tabId, subId) {
+      switchSubTab(tabId, subId);
+    },
+
     toggleTheme() {
       const html = document.documentElement;
       const current = html.getAttribute("data-theme");
@@ -2893,19 +4336,26 @@
 
   document.addEventListener("click", (e) => {
     const btn = e.target.closest(".sql-copy-btn[data-sql-copy]");
-    if (!btn) return;
-    e.stopPropagation();
-    const code = btn.closest(".sql-code-wrapper")?.querySelector(".sql-code");
-    if (!code) return;
-    copyToClipboard(code.textContent || "");
-    btn.classList.add("copied");
-    btn.textContent = "已复制";
-    setTimeout(() => { btn.classList.remove("copied"); btn.textContent = "复制"; }, 2000);
+    if (btn) {
+      e.stopPropagation();
+      const code = btn.closest(".sql-code-wrapper")?.querySelector(".sql-code");
+      if (!code) return;
+      copyToClipboard(code.textContent || "");
+      btn.classList.add("copied");
+      btn.textContent = "已复制";
+      setTimeout(() => { btn.classList.remove("copied"); btn.textContent = "复制"; }, 2000);
+      return;
+    }
+
+    // v0.18: 点击项目菜单外部时收起
+    if (!e.target.closest("#project-switcher")) {
+      ProjectsModule.closeMenu();
+    }
   });
 
   // 全局键盘快捷键
   document.addEventListener("keydown", (e) => {
-    // Alt+1~5 切换 Tab（v0.14：数据 / 报告 / 图表 / 本地副本 / SQL 历史）
+    // Alt+1~7 切换一级 Tab（v0.19：对话 / 概览 / 数据 / 知识 / 产物 / 自动化 / SQL 历史）
     if (e.altKey && !e.ctrlKey && !e.metaKey) {
       const idx = parseInt(e.key, 10) - 1;
       if (idx >= 0 && idx < VALID_TABS.length) {
@@ -2934,6 +4384,9 @@
 
     console.log("[Dashboard] Initialized");
 
+    // v0.18: 先加载项目列表（后续所有请求要带 X-Project-Id）
+    await ProjectsModule.load();
+
     // v0.12 M-8: 初始化连接指示器
     ConnectionsModule.refresh();
 
@@ -2941,14 +4394,14 @@
     ReportsModule.bindSearchEvents();
 
     // 初始化完成后，恢复上次访问的 tab（此时所有模块已定义）
-    // v0.10.1: 旧版本 last-tab key（v1/v2）读到即丢弃（不迁移不报错）
+    // v0.17: 旧版本 last-tab key（v1~v3）读到即丢弃（不迁移不报错）
     LEGACY_LAST_TAB_KEYS.forEach((k) => localStorage.removeItem(k));
     // v0.11: 无 last-tab 或值不合法时也显式初始化默认面板——
-    // 全新环境（含 v3 key 升级后老用户首访）此前不会触发懒加载，
-    // 默认 active 的「数据」面板停留在静态占位直到手动切 Tab。
+    // 全新环境此前不会触发懒加载，默认 active 的面板停留在静态占位直到手动切 Tab。
     // switchTab 对已是 active 的面板幂等（classList.toggle 强制布尔），重复调用安全。
+    // v0.17: 默认落在「概览」——打开即知项目状态。
     const lastTab = localStorage.getItem(LAST_TAB_KEY);
-    switchTab(lastTab && VALID_TABS.includes(lastTab) ? lastTab : "data");
+    switchTab(lastTab && VALID_TABS.includes(lastTab) ? lastTab : "overview");
   } catch (err) {
       console.warn("[Dashboard] Init failed:", err.message);
       document.querySelectorAll(".panel-body").forEach((el) => {

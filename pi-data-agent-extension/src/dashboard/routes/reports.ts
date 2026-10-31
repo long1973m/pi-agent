@@ -15,15 +15,18 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeTokenGuard } from "../middleware/write-token.js";
 import { ReportIndexService } from "../services/report-index.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 
 export function createReportsRouter(deps: DashboardDependencies): Router {
   const router = Router();
-  const service = new ReportIndexService(deps.projectDir);
+  // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
 
   /** 报告列表（分页 + 筛选 + 类型过滤） */
   router.get("/api/reports", (req: Request, res: Response) => {
     try {
+      const service = new ReportIndexService(scopeFor(res).projectDir);
       const page = parseInt(req.query.page as string, 10) || undefined;
       const size = parseInt(req.query.size as string, 10) || undefined;
       const query = req.query.query as string | undefined;
@@ -100,7 +103,7 @@ export function createReportsRouter(deps: DashboardDependencies): Router {
       return;
     }
 
-    const report = service.get(reportId);
+    const report = new ReportIndexService(scopeFor(res).projectDir).get(reportId);
     if (!report) {
       res.status(404).json({
         error: { code: "REPORT_NOT_FOUND", message: "报告不存在" },
@@ -127,7 +130,7 @@ export function createReportsRouter(deps: DashboardDependencies): Router {
       return;
     }
 
-    const content = service.getContent(reportId);
+    const content = new ReportIndexService(scopeFor(res).projectDir).getContent(reportId);
     if (content === null) {
       res.status(404).json({
         error: { code: "REPORT_CONTENT_NOT_FOUND", message: "报告内容不存在或已损坏" },
@@ -155,7 +158,7 @@ export function createReportsRouter(deps: DashboardDependencies): Router {
     }
 
     // 读取 evidence JSON
-    const evidencePath = join(deps.projectDir, "reports", "evidence", `${reportId}.json`);
+    const evidencePath = join(scopeFor(res).projectDir, "reports", "evidence", `${reportId}.json`);
     if (!existsSync(evidencePath)) {
       res.status(404).json({
         error: { code: "EVIDENCE_NOT_FOUND", message: "该报告的证据文件不存在" },

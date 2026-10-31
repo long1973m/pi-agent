@@ -1,0 +1,364 @@
+/**
+ * v0.18 PJ-5 — 项目路由
+ *
+ * GET  /api/projects                  项目列表（含活跃标记）
+ * GET  /api/projects/:id              单项目基本情况
+ * GET  /api/projects/:id/structure    结构树（schema → tables → columns）
+ * POST /api/projects/register         注册新项目（写令牌）
+ *
+ * 全部只读聚合，单块失败降级为 null。密码永不进响应。
+ */
+
+import { Router } from "express";
+import type { Request, Response } from "express";
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { writeTokenGuard } from "../middleware/write-token.js";
+import { ProjectRegistry, makeProjectId, type ProjectKind, type ProjectSource } from "../services/project-registry.js";
+import { ConnectionConfigStore, passwordStorageEnabled } from "../services/connection-config-store.js";
+import type { ProjectEnginePool } from "../services/project-scope.js";
+import type { DuckDBEngine } from "../../engine/duckdb.js";
+
+export interface ProjectRouterDeps {
+  registry: ProjectRegistry;
+  pool: ProjectEnginePool;
+  activeProjectId: string;
+  /** 允许注册的路径白名单（与 config.allowedPaths 同源） */
+  allowedPaths: string[];
+}
+
+/** 结构树节点 */
+export interface StructureSchema {
+  schema: string;
+  kind: "local" | "remote";
+  tables: Array<{
+    name: string;
+    rowCount: number;
+    columnCount: number;
+    columns: Array<{ name: string; type: string }>;
+  }>;
+}
+
+export function createProjectsRouter(deps: ProjectRouterDeps): Router {
+  const router = Router();
+  const { registry, pool, activeProjectId, allowedPaths } = deps;
+
+  /** 项目列表 */
+  router.get("/api/projects", (_req: Request, res: Response) => {
+    try {
+      const projects = registry.list().map((p) => viewOf(p, activeProjectId));
+      res.json({
+        data: {
+          projects,
+          activeProjectId,
+          revision: registry.revision(),
+          passwordStorageEnabled: passwordStorageEnabled(),
+        },
+        meta: { requestId: randomUUID() },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: { code: "PROJECTS_LIST_ERROR", message: errMsg(err, "获取项目列表失败") },
+        meta: { requestId: randomUUID() },
+      });
+    }
+  });
+
+  /** 单项目基本情况 */
+  router.get("/api/projects/:id", async (req: Request, res: Response) => {
+    const project = registry.get(req.params.id as string);
+    if (!project) {
+      res.status(404).json({
+        error: { code: "PROJECT_NOT_FOUND", message: "项目不存在" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    const dbPath = join(project.projectDir, "session.duckdb");
+    const connStore = new ConnectionConfigStore(project.projectDir);
+    const conn = connStore.read();
+
+    // 体积与更新时间（文件可能不存在，都降级为 null）
+    let dbSizeBytes: number | null = null;
+    let dbUpdatedAt: string | null = null;
+    try {
+      if (existsSync(dbPath)) {
+        const st = statSync(dbPath);
+        dbSizeBytes = st.size;
+        dbUpdatedAt = st.mtime.toISOString();
+      }
+    } catch { /* 降级 */ }
+
+    // 资产计数（读 JSON，不需要 engine）
+    const assets = countAssets(project.projectDir);
+
+    // 表数与连接状态需要 engine
+    const acquired = await pool.acquire(project);
+    let tableCount: number | null = null;
+    if (acquired.engine) {
+      try {
+        const tables = await acquired.engine.getTables();
+        tableCount = tables.length;
+      } catch { /* 降级 */ }
+    }
+
+    res.json({
+      data: {
+        ...viewOf(project, activeProjectId),
+        dbSizeBytes,
+        dbUpdatedAt,
+        tableCount,
+        assets,
+        connection: conn
+          ? { kind: conn.kind, source: conn.source, savedAt: conn.savedAt, hasPassword: connStore.hasPassword() }
+          : null,
+        engineAvailable: Boolean(acquired.engine),
+        degraded: acquired.degraded ?? null,
+        degradedMessage: acquired.degradedMessage ?? null,
+      },
+      meta: { requestId: randomUUID() },
+    });
+  });
+
+  /** 结构树：本地 main + 各远程 ATTACH schema */
+  router.get("/api/projects/:id/structure", async (req: Request, res: Response) => {
+    const project = registry.get(req.params.id as string);
+    if (!project) {
+      res.status(404).json({
+        error: { code: "PROJECT_NOT_FOUND", message: "项目不存在" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    const acquired = await pool.acquire(project);
+    if (!acquired.engine) {
+      res.status(503).json({
+        error: {
+          code: "PROJECT_ENGINE_UNAVAILABLE",
+          message: acquired.degradedMessage ?? "该项目数据库暂不可用",
+          degraded: acquired.degraded,
+        },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    try {
+      const schemas = await buildStructure(acquired.engine, project.id === activeProjectId);
+      res.json({ data: { schemas }, meta: { requestId: randomUUID() } });
+    } catch (err) {
+      res.status(500).json({
+        error: { code: "PROJECT_STRUCTURE_ERROR", message: errMsg(err, "获取结构失败") },
+        meta: { requestId: randomUUID() },
+      });
+    }
+  });
+
+  /** 注册项目（写令牌） */
+  router.post("/api/projects/register", writeTokenGuard, (req: Request, res: Response) => {
+    const { cwd, name, kind, source } = req.body as {
+      cwd?: string;
+      name?: string;
+      kind?: ProjectKind;
+      source?: ProjectSource;
+    };
+
+    if (!cwd || typeof cwd !== "string") {
+      res.status(400).json({
+        error: { code: "INVALID_CWD", message: "缺少项目工作目录 cwd" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    // 白名单校验：只允许注册 allowedPaths 内的目录
+    const projectDir = join(cwd, ".pi-data-agent");
+    if (!isPathAllowed(cwd, allowedPaths)) {
+      res.status(403).json({
+        error: {
+          code: "PATH_NOT_ALLOWED",
+          message: `目录不在白名单内：${cwd}。请先在配置的 allowedPaths 中加入该路径。`,
+        },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    try {
+      const record = registry.upsert({
+        projectDir,
+        cwd,
+        name,
+        kind: kind ?? "local",
+        source,
+      });
+      res.json({ data: viewOf(record, activeProjectId), meta: { requestId: randomUUID() } });
+    } catch (err) {
+      res.status(500).json({
+        error: { code: "PROJECT_REGISTER_ERROR", message: errMsg(err, "注册项目失败") },
+        meta: { requestId: randomUUID() },
+      });
+    }
+  });
+
+  return router;
+}
+
+/** 注册表记录 → 前端视图（附加活跃标记与密码状态） */
+function viewOf(p: ReturnType<ProjectRegistry["list"]>[number], activeId: string) {
+  const conn = new ConnectionConfigStore(p.projectDir);
+  return {
+    id: p.id,
+    name: p.name,
+    cwd: p.cwd,
+    kind: p.kind,
+    source: p.source ?? null,
+    createdAt: p.createdAt,
+    lastOpenedAt: p.lastOpenedAt,
+    isActive: p.id === activeId,
+    hasSavedPassword: conn.hasPassword(),
+    dbExists: existsSync(join(p.projectDir, "session.duckdb")),
+  };
+}
+
+/** 读取项目内各资产计数（全部读 JSON，失败降级为 null） */
+function countAssets(projectDir: string) {
+  const revisionedArr = (v: unknown): unknown[] => {
+    if (v && typeof v === "object" && Array.isArray((v as { data?: unknown[] }).data)) {
+      return (v as { data: unknown[] }).data;
+    }
+    return Array.isArray(v) ? v : [];
+  };
+
+  /** 读 JSON 文件并按 pick 取数组；文件不存在 → 0，解析失败 → null */
+  const countJsonArray = (relPath: string, pick?: (v: unknown) => unknown[]): number | null => {
+    const path = join(projectDir, relPath);
+    if (!existsSync(path)) return 0;
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
+      return (pick ? pick(parsed) : revisionedArr(parsed)).length;
+    } catch {
+      return null;
+    }
+  };
+
+  return {
+    dictionaries: countJsonArray("data-dictionary.json"),
+    metrics: countJsonArray("metrics.json"),
+    verifiedQueries: countJsonArray("verified-queries.json"),
+    tableCards: countJsonArray("table-cards.json"),
+    sqlHistory: countJsonArray("query-memory.json", (v) => {
+      const entries = (v as { data?: { entries?: unknown[] } })?.data?.entries;
+      return Array.isArray(entries) ? entries : [];
+    }),
+    reports: countFiles(join(projectDir, "reports"), /\.html$/),
+    scheduledTasks: countJsonArray("scheduler/tasks.json"),
+  };
+}
+
+function countFiles(dir: string, pattern: RegExp): number | null {
+  if (!existsSync(dir)) return 0;
+  try {
+    return readdirSync(dir).filter((f) => pattern.test(f)).length;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 构建结构树。
+ *
+ * 本地表来自 main（table_catalog = current_database）；
+ * 远程表来自各 ATTACH 进来的 alias schema。行数逐表 COUNT（表多时会慢，
+ * 因此上限 200 张，超出部分 rowCount 返回 -1 表示未统计）。
+ */
+async function buildStructure(engine: DuckDBEngine, isActive: boolean): Promise<StructureSchema[]> {
+  const MAX_COUNT_TABLES = 200;
+
+  // 0. 当前连接自身的库名（DuckDB 用文件名作 database_name，不是 'main'）
+  let ownDatabase = "main";
+  try {
+    const own = await engine.query("SELECT current_database()");
+    ownDatabase = String(own.rows[0]?.[0] ?? "main");
+  } catch { /* 降级用 main */ }
+
+  // 1. 列出所有 schema（本地库 + 远程 alias）
+  const dbRow = await engine.query(
+    `SELECT database_name, type FROM duckdb_databases() ` +
+    `WHERE NOT internal AND database_name <> 'system' AND database_name <> 'temp' ` +
+    `ORDER BY database_name`
+  );
+  const databases = dbRow.rows.map((r) => ({
+    schema: String(r[0]),
+    type: String(r[1] ?? ""),
+  }));
+
+  const result: StructureSchema[] = [];
+  let counted = 0;
+
+  for (const db of databases) {
+    const escaped = db.schema.replace(/'/g, "''");
+    let tableNames: string[] = [];
+    try {
+      const t = await engine.query(
+        `SELECT table_name FROM information_schema.tables ` +
+        `WHERE table_catalog = '${escaped}' AND table_schema NOT IN ('information_schema','pg_catalog') ` +
+        `ORDER BY table_name`
+      );
+      tableNames = t.rows.map((r) => String(r[0]));
+    } catch {
+      tableNames = [];
+    }
+
+    // 本地库判定：DuckDB 用文件名作 database_name，与 current_database() 一致即为本地
+    const kind: StructureSchema["kind"] = db.schema === ownDatabase ? "local" : "remote";
+    const tables: StructureSchema["tables"] = [];
+
+    for (const name of tableNames) {
+      let columnCount = -1;
+      let columns: Array<{ name: string; type: string }> = [];
+      try {
+        const cols = await engine.query(
+          `SELECT column_name, data_type FROM information_schema.columns ` +
+          `WHERE table_catalog = '${escaped}' AND table_name = '${name.replace(/'/g, "''")}' ` +
+          `ORDER BY ordinal_position`
+        );
+        columns = cols.rows.map((r) => ({ name: String(r[0]), type: String(r[1]) }));
+        columnCount = columns.length;
+      } catch { /* 降级 */ }
+
+      let rowCount = -1;
+      if (counted < MAX_COUNT_TABLES) {
+        counted++;
+        try {
+          const ref = kind === "local" ? `"${name.replace(/"/g, '""')}"` : `"${db.schema.replace(/"/g, '""')}"."${name.replace(/"/g, '""')}"`;
+          const c = await engine.query(`SELECT COUNT(*) FROM ${ref}`);
+          rowCount = Number(c.rows[0]?.[0] ?? -1);
+        } catch { /* 降级 */ }
+      }
+
+      tables.push({ name, rowCount, columnCount, columns });
+    }
+
+    result.push({ schema: db.schema, kind, tables });
+  }
+
+  return result;
+}
+
+/** 路径白名单判定（相等或在其下） */
+function isPathAllowed(target: string, allowed: string[]): boolean {
+  const norm = (p: string) => p.replace(/\/+$/, "");
+  const t = norm(target);
+  return allowed.some((a) => {
+    const n = norm(a);
+    return t === n || t.startsWith(`${n}/`);
+  });
+}
+
+function errMsg(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}

@@ -2,7 +2,7 @@
 
 基于 [Pi Extension API](https://pi.dev) + DuckDB 的数据分析智能体扩展：让 Pi 具备加载数据、SQL 查询、可视化、生成报告的完整分析能力，并以数据字典、查询记忆、表卡片三层知识库沉淀分析资产。
 
-当前版本：**v0.14.4**（已发布 [npm](https://www.npmjs.com/package/pi-data-agent-extension)；易用性批次交付：Pi 打包、load_data F1/F2。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)）。
+当前版本：**v0.19.1**（已发布 [npm](https://www.npmjs.com/package/pi-data-agent-extension)；本版起用 `npx -p pi-data-agent-extension pida` 直启面板，并在面板「对话」页完成分析——流式问答、附件、技能选择、写操作确认门。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)）。
 
 ## 功能概览
 
@@ -12,7 +12,7 @@
 - **PM 分析模板（v0.13）**：`run_analysis_template` 一键跑漏斗 / 留存 cohort / A/B 检验——统计全部确定性计算（LLM 只解释不计算），uncertain 字段 fail-closed，结果自带"方法与局限"说明
 - **可视化**：matplotlib 静态图（bar/line/scatter/histogram/pie/box/heatmap），Python 失败时自动回退 CSV
 - **报告**：会话报告（HTML 单文件离线自包含）+ 正式分析报告（executive/detailed，证据覆盖度质量门）
-- **Dashboard**：本地 Web 界面，浏览报告与图表中心（缩略图卡 / 数据集筛选 / 分页 / 大图预览 / 一键复制重跑）、查看本地物化副本（行数漂移、体积变化、精度提示），管理数据字典与指标口径；深浅双主题，暗色为默认
+- **Dashboard + 面板对话（v0.19）**：`npx -p pi-data-agent-extension pida` 直启本地 Web 面板，按任务流分七个一级页：**对话**（流式问答 / 工具调用与思考折叠 / 图片附件 / 技能选择 / 写操作确认门）、**概览**（项目状态快照 + 待办提醒）、**数据**（主从浏览：左表清单 / 右预览·体检·表卡片）、**知识**（字段字典 / 指标口径 / 已验证口径）、**产物**（报告 / 图表 / 本地副本）、**自动化**（定时任务运行状态）、**SQL 历史**；深浅双主题，暗色为默认。对话消息在会话内存中保留，刷新不丢；多标签页仅最新一个可写，其余只读
 - **外部数据库**：MySQL 远程只读连接（v0.12），SQLite 本地文件；ATTACH 架构，远程表即普通 DuckDB 表，18 个工具可复用；MySQL 全链路已真机验收（v0.14.2），远程表物化见 `materialize_remote_table`
 - **已验证口径（v0.15）**：纠错/确认过的 Q→SQL 一键晋升为知识层资产（`verify_query`），同类问题自动沿用并标注「✓ 已验证口径」，表结构变更自动降级提示；记忆层自动沉淀纠错候选，晋升必经显式确认
 - **定时报告（v0.15）**：`schedule_report` 定义任务 + 系统 cron 调 headless `run-report.js` 周期跑数，离线 HTML 入报告库，静默期 + 连续失败自暂停，逐期对比；LLM 叙事可选（`PI_DATA_AGENT_LLM_*` 环境变量）
@@ -64,6 +64,19 @@ npm install
 npm run build
 pi -e /path/to/pi-data-agent-extension/dist/index.js
 ```
+
+**面板直启（v0.19，推荐日常使用）**：
+
+```bash
+# 不安装直接跑（注意带 -p 指定包名：npm 上已有同名包 pida）
+npx -p pi-data-agent-extension pida
+
+# 或全局安装后直接 pida
+npm install -g pi-data-agent-extension
+pida
+```
+
+在项目目录执行即可直接打开本地面板，不进入 TUI。常用参数 `pida --help`（`--port`、`--no-open`、`--session`、`--cwd`、`--model`）；`Ctrl+C` 退出时会关闭 DuckDB 连接并释放文件锁。TUI 里的 `/dashboard` 行为不变。
 
 Python 绘图依赖见 `requirements.txt`（matplotlib / pandas / seaborn / numpy / scipy），安装：`pip install -r requirements.txt`。测试继承调用方 PATH，不再注入个人虚拟环境；缺依赖时相关用例会明确 skip 并打印安装命令（不再伪装成测试失败）。历史依赖版本矩阵冲突仍见 `../specs/BACKLOG.md`，本次未验证全新安装。
 
@@ -150,3 +163,44 @@ pi-data-agent-extension/
 ## 版本历史
 
 各版本执行规范与交付评审见 `../specs/` 与本目录 `v0.*-REVIEW-REPORT.md` / `v0.*-DELIVERY-REPORT.md`；跨版本欠账统一收录在 `../specs/BACKLOG.md`。
+
+## Dashboard 信息架构（v0.17）
+
+六个一级页按**任务流**分组，而不是按功能名堆 Tab：
+
+| 一级页 | 内容 | 主要接口 |
+|--------|------|----------|
+| 概览 | 状态卡组（数据集/口径资产/产物/自动化）+ 待办提醒 + 最近查询 | `GET /api/overview` |
+| 数据 | 主从布局：左表清单，右详情三子 Tab（预览 / 体检 / 表卡片） | `/api/datasets*`、`/api/table-cards` |
+| 知识 | 三子 Tab：字段字典 / 指标口径 / 已验证口径 | `/api/dictionaries*`、`/api/metrics`、`/api/verified-queries` |
+| 产物 | 三子 Tab：报告 / 图表 / 本地副本 | `/api/reports`、`/api/charts`、`/api/materializations` |
+| 自动化 | 定时任务运行状态（只读）+ 告警（规划中） | `GET /api/scheduled-tasks` |
+| SQL 历史 | 查询记录与意图标注 | `/api/sql-history` |
+
+设计取舍：对话仍留在 Pi TUI，Dashboard 定位为**只读控制台 + 轻量编辑**；定时任务、已验证口径、物化副本的写操作统一走对话工具（保持单一写入方，避免前端与 Agent 共写同一 JSON）。完整设计见 [`../pi-design/pi-dashboard-product-ia.md`](../pi-design/pi-dashboard-product-ia.md)。
+
+新增的两个接口均为只读聚合：`/api/overview` 单块失败降级为 `null` 不影响整体；`/api/scheduled-tasks` 额外读取 `scheduler/runs/{taskId}.json` 提供上次运行明细。
+
+## 项目制（v0.18）
+
+**一个项目 = 一个数据源**（一个 MySQL 库 / 一个 SQLite 文件 / 一批本地文件表）。侧栏顶部可切换项目，切换后整个界面（数据、知识、产物、自动化）都指向该项目目录下的资产。设计见 [`../specs/v0.18-EXECUTION_SPEC.md`](../specs/v0.18-EXECUTION_SPEC.md)。
+
+| 组成 | 位置 |
+|------|------|
+| 项目注册表 | `~/.config/pi-data-agent/projects.json`（全局，跨项目共享） |
+| 项目资产 | `<cwd>/.pi-data-agent/`（字典/指标/口径/报告/记忆/定时任务/DuckDB 全在此，天然隔离） |
+| 数据源配置 | `<cwd>/.pi-data-agent/connection.json`（无密码） |
+| 数据源密码 | `<cwd>/.pi-data-agent/connection.secret`（0600，永不进响应/工具参数/日志） |
+
+**请求级作用域**：所有 `/api` 请求带 `X-Project-Id`，服务端解析为 `projectDir` + `engine`；未带则回落为 Pi 会话当前项目。
+
+**engine 池与 DuckDB 锁**（实测约束：DuckDB 文件跨进程不可并发打开，`read_only` 同样被拒）：
+- 活跃项目（Pi 会话所在）复用运行时 engine，不新建
+- 其它项目用独立 engine 独占打开，同一时刻最多 1 个，空闲 10 分钟或切回活跃项目时释放
+- 打开失败（被另一个 Pi 会话占用）→ 返回 `503 PROJECT_ENGINE_UNAVAILABLE`，页面顶部横幅说明原因；读 JSON 的能力（报告/字典/指标/口径/SQL 历史/定时任务）仍正常
+
+**对话错位提示**：切换浏览项目不改变 Pi 会话所在项目，因此当两者不一致时侧栏常驻警示，明确告知「对话仍在 X」，避免误以为对话已切过去。
+
+**密码落盘开关**：`PI_DATA_AGENT_STORE_DB_PASSWORD=off` 关闭落盘，退回「只存连接信息、密码每次输入」。
+
+

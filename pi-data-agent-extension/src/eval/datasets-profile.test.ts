@@ -6,7 +6,7 @@
  *   （rowCount / columnCount / suggestedQuestions / missingColumns）
  * - PF2: 未知表 → 404 TABLE_NOT_FOUND
  * - PF3: 非法表名 → 400 INVALID_TABLE_NAME
- * - PF4: engine 为 null → 503 ENGINE_UNAVAILABLE
+ * - PF4: engine 为 null → 503 PROJECT_ENGINE_UNAVAILABLE
  *
  * 测试约束：独立临时目录（不写共享 session.duckdb），不依赖网络与真实 LLM。
  */
@@ -164,7 +164,7 @@ describe("GET /api/datasets/:table/profile（v0.10.2 体检卡常驻化）", () 
     expect(body?.error?.code).toBe("INVALID_TABLE_NAME");
   });
 
-  it("PF4: engine 为 null 时返回 503 ENGINE_UNAVAILABLE", async () => {
+  it("PF4: engine 为 null 时返回 503 PROJECT_ENGINE_UNAVAILABLE", async () => {
     tmpDir = mkdtempSync(join(tmpdir(), "pi-ds-profile-null-"));
     const config = makeIsolatedConfig(tmpDir);
     const router = createDatasetsRouter({
@@ -177,6 +177,6 @@ describe("GET /api/datasets/:table/profile（v0.10.2 体检卡常驻化）", () 
       path: "/api/datasets/whatever/profile",
     });
     expect(statusCode).toBe(503);
-    expect(body?.error?.code).toBe("ENGINE_UNAVAILABLE");
+    expect(body?.error?.code).toBe("PROJECT_ENGINE_UNAVAILABLE");
   });
 });

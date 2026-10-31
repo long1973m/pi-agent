@@ -112,7 +112,17 @@ export class DuckDBEngine {
       this.connection.disconnectSync();
       this.connection = null;
     }
-    this.instance = null;
+    // v0.18: 必须显式关闭 instance，否则 DuckDB 文件锁要等 GC 才释放。
+    // 项目制下这会表现为「切回别的项目后，那个库仍被本进程锁着」，
+    // 导致真正的另一个 Pi 会话永远打不开它。
+    if (this.instance) {
+      try {
+        this.instance.closeSync();
+      } catch {
+        // 已关闭或内部已释放时忽略
+      }
+      this.instance = null;
+    }
     this.initialized = false;
     logger.debug("Disconnected");
   }

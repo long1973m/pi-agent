@@ -9,11 +9,13 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { ChartIndexService } from "../services/chart-index.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 
 export function createChartsRouter(deps: DashboardDependencies): Router {
   const router = Router();
-  const service = new ChartIndexService(deps.projectDir);
+  // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
 
   router.get("/api/charts", (req: Request, res: Response) => {
     try {
@@ -22,6 +24,8 @@ export function createChartsRouter(deps: DashboardDependencies): Router {
       const reportId = req.query.reportId as string | undefined;
       const dataset = req.query.dataset as string | undefined;
 
+      // v0.18: projectDir 按请求解析（切换项目即换目录）
+      const service = new ChartIndexService(scopeFor(res).projectDir);
       const result = service.list({ page, size, reportId, dataset });
       res.json({ data: result, meta: { requestId: randomUUID() } });
     } catch (err) {
@@ -37,7 +41,7 @@ export function createChartsRouter(deps: DashboardDependencies): Router {
       return;
     }
 
-    const chart = service.get(chartId);
+    const chart = new ChartIndexService(scopeFor(res).projectDir).get(chartId);
     if (!chart) {
       res.status(404).json({ error: { code: "CHART_NOT_FOUND", message: "图表不存在" }, meta: { requestId: randomUUID() } });
       return;

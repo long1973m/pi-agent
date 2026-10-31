@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Pi Data Agent Dashboard</title>
-<link rel="stylesheet" href="style.css?v=0.14.0">
+<link rel="stylesheet" href="style.css?v=0.19.0">
 <script>
   // 主题初始化（在 CSS 加载前执行，避免闪烁）
   const savedTheme = localStorage.getItem("dashboard-theme") || "dark";
@@ -16,22 +16,114 @@
   <nav class="sidebar">
     <div class="sidebar-header">
       <h1><svg class="sidebar-logo" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect width="16" height="16" rx="4" fill="url(#pda-logo-grad)"/><path d="M4.5 10.5 7 7l2 2 2.5-3.5" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="pda-logo-grad" x1="0" y1="0" x2="16" y2="16" gradientUnits="userSpaceOnUse"><stop stop-color="#8290f9"/><stop offset="1" stop-color="#5865f2"/></linearGradient></defs></svg>Pi Data Agent</h1>
-      <span class="version">v0.14</span>
+      <span class="version">v0.19</span>
       <!-- v0.12 M-8: 连接指示器——界面上能看出"正在连外网" -->
       <div class="connection-indicator" id="connection-indicator"></div>
       <button class="btn btn-sm theme-toggle" id="theme-toggle-btn" title="切换亮色/暗色主题" onclick="Dashboard.toggleTheme()" aria-label="切换亮色/暗色主题"><svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg><svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></button>
     </div>
+    <!-- v0.18: 项目切换器——一个项目 = 一个数据源（MySQL 库 / SQLite 文件 / 本地表集合） -->
+    <div class="project-switcher" id="project-switcher">
+      <button class="project-current" id="project-current-btn" onclick="ProjectsModule.toggleMenu()" aria-haspopup="listbox" aria-expanded="false">
+        <span class="project-current-main">
+          <span class="project-current-label">当前项目</span>
+          <span class="project-current-name" id="project-current-name">加载中…</span>
+        </span>
+        <span class="project-kind-badge" id="project-current-kind"></span>
+        <svg class="project-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <div class="project-menu" id="project-menu" hidden>
+        <div class="project-menu-head">切换项目</div>
+        <ul class="project-menu-list" id="project-menu-list" role="listbox"></ul>
+        <div class="project-menu-foot">
+          <button class="btn btn-sm btn-ghost" onclick="ProjectsModule.openRegisterHint()">＋ 新建项目</button>
+        </div>
+      </div>
+    </div>
+    <!-- v0.18: 对话项目与浏览项目不一致时提示（对话仍在 TUI 的当前项目） -->
+    <div class="project-mismatch" id="project-mismatch" hidden></div>
+    <!-- v0.18: 项目 engine 不可用时的降级横幅 -->
+    <div class="degraded-banner" id="degraded-banner" hidden></div>
+    <!-- 导航：对话（v0.19）/ 概览 / 数据 / 知识 / 产物 / 自动化 / SQL 历史 -->
     <ul class="nav-list">
-      <li class="nav-item active" data-tab="data"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>数据</li>
-      <li class="nav-item" data-tab="reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>报告</li>
-      <li class="nav-item" data-tab="charts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>图表</li>
-      <li class="nav-item" data-tab="materializations"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>本地副本</li>
+      <li class="nav-item" data-tab="chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg>对话</li>
+      <li class="nav-item active" data-tab="overview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>概览</li>
+      <li class="nav-item" data-tab="data"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>数据</li>
+      <li class="nav-item" data-tab="knowledge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/><path d="M9 7h7"/><path d="M9 11h5"/></svg>知识</li>
+      <li class="nav-item" data-tab="assets"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 7.5-9.17 4.16a2 2 0 0 1-1.66 0L2 7.5"/><path d="m22 12.5-9.17 4.16a2 2 0 0 1-1.66 0L2 12.5"/><path d="m22 17.5-9.17 4.16a2 2 0 0 1-1.66 0L2 17.5"/></svg>产物</li>
+      <li class="nav-item" data-tab="automation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>自动化</li>
       <li class="nav-item" data-tab="sql-history"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>SQL 历史</li>
     </ul>
   </nav>
   <main class="content">
-    <!-- v0.10.1: 数据 + 语义合并为一个工作台 Tab；v0.14: 新增 图表 / 本地副本（5 Tab：数据 / 报告 / 图表 / 本地副本 / SQL 历史） -->
-    <div id="tab-data" class="tab-panel active">
+
+    <!-- ===================== 对话（v0.19，仅 pida 入口可用） ===================== -->
+    <div id="tab-chat" class="tab-panel">
+      <div class="panel-header">
+        <h2>对话</h2>
+        <div class="panel-header-actions">
+          <span class="chat-status" id="chat-status"></span>
+          <button class="btn btn-sm btn-danger" id="chat-stop-btn" onclick="ChatModule.stop()" hidden>中断</button>
+        </div>
+      </div>
+      <div class="panel-body chat-panel" id="chat-panel">
+        <div class="chat-banner" id="chat-banner" hidden></div>
+        <div class="chat-messages" id="chat-messages">
+          <div class="empty-state-rich">
+            <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg></span>
+            <p class="empty-state-title">开始分析</p>
+            <p class="empty-state-text">直接提问，或先在「数据」页上传文件。支持图片附件与技能选择。</p>
+          </div>
+        </div>
+        <div class="chat-dialogs" id="chat-dialogs" hidden></div>
+        <div class="chat-composer" id="chat-composer">
+          <div class="chat-attachments" id="chat-attachments" hidden></div>
+          <div class="chat-composer-toolbar">
+            <button class="btn btn-sm btn-ghost" type="button" onclick="ChatModule.pickFiles()">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              附件
+            </button>
+            <input type="file" id="chat-file-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onchange="ChatModule.handleFiles(this.files)">
+            <select class="select chat-skill-select" id="chat-skill-select" onchange="ChatModule.setSkill(this.value)" title="本轮使用的技能">
+              <option value="">不使用技能</option>
+            </select>
+            <label class="chat-toggle-all"><input type="checkbox" id="chat-show-all-skills" onchange="ChatModule.toggleAllSkills(this.checked)"> 显示全部技能</label>
+            <span class="chat-lease-hint" id="chat-lease-hint" hidden>另一个标签页正在编辑</span>
+          </div>
+          <textarea class="chat-input" id="chat-input" rows="3" placeholder="描述你的分析需求，Enter 发送，Shift+Enter 换行"></textarea>
+          <div class="chat-composer-actions">
+            <span class="chat-hint" id="chat-hint"></span>
+            <button class="btn btn-primary" id="chat-send-btn" onclick="ChatModule.send()">发送</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== 概览 ===================== -->
+    <div id="tab-overview" class="tab-panel active">
+      <div class="panel-header">
+        <h2>概览</h2>
+        <div class="panel-header-actions">
+          <span class="header-meta" id="overview-generated-at"></span>
+          <button class="panel-refresh-btn" id="overview-refresh-btn" onclick="Dashboard.refreshPanel('overview')">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+            刷新
+          </button>
+        </div>
+      </div>
+      <div class="panel-body" id="overview-content">
+        <div class="skeleton" aria-hidden="true">
+          <div class="kpi-row">
+            <div class="skeleton-block"></div>
+            <div class="skeleton-block"></div>
+            <div class="skeleton-block"></div>
+            <div class="skeleton-block"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== 数据（主从布局） ===================== -->
+    <div id="tab-data" class="tab-panel">
       <div class="panel-header">
         <h2>数据</h2>
         <div class="panel-header-actions">
@@ -42,162 +134,199 @@
           </button>
         </div>
       </div>
-      <div class="panel-body" id="data-content">
-        <!-- v0.11 P2: 各区块初始占位由「加载中...」文本改为 shimmer 骨架屏 -->
-        <!-- v0.14: 各区块统一 .panel 容器（surface-1 底 + 细边框 + 圆角 + 标题行分隔） -->
-        <!-- ① 全局表选择器（唯一选择入口，联动下方全部区块） -->
-        <section class="panel data-section">
-          <div class="semantics-section-title">选择数据表</div>
-          <div id="datasets-content">
-            <div class="skeleton" aria-hidden="true">
-              <div class="skeleton-line medium"></div>
-              <div class="skeleton-line short"></div>
+      <div class="panel-body master-detail">
+        <!-- 左：数据集清单（DatasetsModule 渲染） -->
+        <aside class="master-pane" id="datasets-content" aria-label="数据集清单">
+          <div class="skeleton" aria-hidden="true">
+            <div class="skeleton-line medium"></div>
+            <div class="skeleton-line short"></div>
+          </div>
+        </aside>
+        <!-- 右：详情（子 Tab：预览 / 体检 / 表卡片） -->
+        <section class="detail-pane">
+          <div class="detail-head">
+            <div class="detail-head-main">
+              <h3 class="detail-title" id="dataset-detail-title">未选择数据集</h3>
+              <span class="detail-sub" id="dataset-detail-sub"></span>
+            </div>
+            <div class="detail-head-actions" id="dataset-detail-actions"></div>
+          </div>
+          <div class="subtab-bar" id="data-subtabs">
+            <button class="subtab active" data-subtab="preview" onclick="Dashboard.switchSubTab('data','preview')">预览</button>
+            <button class="subtab" data-subtab="profile" onclick="Dashboard.switchSubTab('data','profile')">体检</button>
+            <button class="subtab" data-subtab="card" onclick="Dashboard.switchSubTab('data','card')">表卡片</button>
+          </div>
+          <div class="subtab-panel active" id="data-sub-preview">
+            <div id="dataset-card-summary"></div>
+            <div id="dataset-preview">
+              <p class="empty-state">左侧选择表后，此处显示前 50 行预览。</p>
+            </div>
+            <div id="dataset-stats"></div>
+          </div>
+          <div class="subtab-panel" id="data-sub-profile">
+            <div id="dataset-profile">
+              <p class="empty-state">选择表后显示数据体检结果。</p>
             </div>
           </div>
-        </section>
-        <!-- ② 数据体检（常驻：跟随全局选中的表） -->
-        <section class="panel semantics-section">
-          <div class="semantics-section-title">数据体检</div>
-          <div id="dataset-profile">
-            <div class="skeleton" aria-hidden="true">
-              <div class="skeleton-line title"></div>
-              <div class="kpi-row">
-                <div class="skeleton-block"></div>
-                <div class="skeleton-block"></div>
-                <div class="skeleton-block"></div>
-                <div class="skeleton-block"></div>
-              </div>
-            </div>
-          </div>
-        </section>
-        <!-- ③ 表卡片编辑区 -->
-        <section class="panel semantics-section">
-          <div class="semantics-section-title">表卡片</div>
-          <div id="table-cards-content">
-            <div class="skeleton" aria-hidden="true">
-              <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
-              <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line short"></div></div>
-            </div>
-          </div>
-        </section>
-        <!-- ④ 字段字典编辑区 -->
-        <section class="panel semantics-section">
-          <div class="semantics-section-title">字段字典</div>
-          <div id="dictionaries-content">
-            <div class="skeleton" aria-hidden="true">
-              <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div><div class="skeleton-line short"></div></div>
-              <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
-            </div>
-          </div>
-        </section>
-        <!-- ⑤ 前 N 行数据预览 -->
-        <section class="panel data-section" id="data-preview-section">
-          <div class="semantics-section-title">数据预览</div>
-          <div id="dataset-card-summary"></div>
-          <div id="dataset-preview">
-            <p class="empty-state">选择上方表后此处显示前 50 行预览；新上传的表会自动定位到这里。</p>
-          </div>
-          <div id="dataset-stats"></div>
-        </section>
-        <!-- 指标定义（保留在数据工作台底部） -->
-        <section class="panel semantics-section">
-          <div class="semantics-section-title">指标定义</div>
-          <div id="metrics-content">
-            <div class="skeleton" aria-hidden="true">
-              <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line short"></div></div>
-              <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line medium"></div></div>
+          <div class="subtab-panel" id="data-sub-card">
+            <div id="table-cards-content">
+              <p class="empty-state">选择表后编辑用途、边界与字段含义。</p>
             </div>
           </div>
         </section>
       </div>
     </div>
-    <div id="tab-reports" class="tab-panel">
+
+    <!-- ===================== 知识 ===================== -->
+    <div id="tab-knowledge" class="tab-panel">
       <div class="panel-header">
-        <h2>报告</h2>
+        <h2>知识</h2>
         <div class="panel-header-actions">
-          <input class="inline-edit" id="report-search" placeholder="搜索报告..." value="" onkeydown="if(event.key==='Enter')ReportsModule.search()" />
-          <button class="btn btn-sm" onclick="ReportsModule.search()">搜索</button>
-          <button class="panel-refresh-btn" id="reports-refresh-btn" onclick="Dashboard.refreshPanel('reports')">
+          <span class="header-meta" id="knowledge-scope"></span>
+          <button class="panel-refresh-btn" onclick="Dashboard.refreshPanel('knowledge')">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
             刷新
           </button>
         </div>
       </div>
-      <div class="panel-body" id="reports-content">
-        <section class="panel">
-          <div class="reports-section-header">
-            正式分析报告 <span class="count-badge" id="analysis-count">0</span>
-          </div>
-          <div class="reports-grid" id="analysis-list">
-            <!-- v0.11 P2: 静态空态与 app.js 渲染的富空态结构保持一致（加载后会被替换） -->
-            <div class="empty-state-rich">
-              <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg></span>
-              <p class="empty-state-title">暂无正式分析报告</p>
-              <p class="empty-state-text">在终端完成分析后执行 /report，即可生成带图表的正式报告。</p>
-              <div class="empty-state-actions">
-                <button class="btn btn-sm" onclick="ReportsModule.toggleSessionRecords()">查看分析过程记录</button>
+      <div class="panel-body">
+        <div class="subtab-bar" id="knowledge-subtabs">
+          <button class="subtab active" data-subtab="dictionary" onclick="Dashboard.switchSubTab('knowledge','dictionary')">字段字典</button>
+          <button class="subtab" data-subtab="metrics" onclick="Dashboard.switchSubTab('knowledge','metrics')">指标口径</button>
+          <button class="subtab" data-subtab="verified" onclick="Dashboard.switchSubTab('knowledge','verified')">已验证口径</button>
+        </div>
+        <div class="subtab-panel active" id="knowledge-sub-dictionary">
+          <section class="panel">
+            <div id="dictionaries-content">
+              <div class="skeleton" aria-hidden="true">
+                <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div><div class="skeleton-line short"></div></div>
+                <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
               </div>
             </div>
-          </div>
-        </section>
-        <section class="panel">
-          <div class="reports-collapsed-group">
-            <button type="button" class="reports-collapsed-toggle" onclick="ReportsModule.toggleSessionRecords()">
-              <span class="reports-collapsed-arrow" id="session-records-arrow">▸</span>
-              分析过程记录 <span class="count-badge" id="session-count">0</span>
-            </button>
-            <div class="session-list" id="session-list" style="display:none">
+          </section>
+        </div>
+        <div class="subtab-panel" id="knowledge-sub-metrics">
+          <section class="panel">
+            <div id="metrics-content">
+              <div class="skeleton" aria-hidden="true">
+                <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line short"></div></div>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div class="subtab-panel" id="knowledge-sub-verified">
+          <section class="panel">
+            <div id="verified-queries-content">
+              <p class="empty-state">加载中…</p>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== 产物 ===================== -->
+    <div id="tab-assets" class="tab-panel">
+      <div class="panel-header">
+        <h2>产物</h2>
+        <div class="panel-header-actions">
+          <button class="panel-refresh-btn" onclick="Dashboard.refreshPanel('assets')">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+            刷新
+          </button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="subtab-bar" id="assets-subtabs">
+          <button class="subtab active" data-subtab="reports" onclick="Dashboard.switchSubTab('assets','reports')">报告 <span class="count-badge" id="analysis-count">0</span></button>
+          <button class="subtab" data-subtab="charts" onclick="Dashboard.switchSubTab('assets','charts')">图表</button>
+          <button class="subtab" data-subtab="materializations" onclick="Dashboard.switchSubTab('assets','materializations')">本地副本</button>
+        </div>
+        <div class="subtab-panel active" id="assets-sub-reports">
+          <section class="panel">
+            <div class="subtab-toolbar">
+              <input class="inline-edit" id="report-search" placeholder="搜索报告..." value="" onkeydown="if(event.key==='Enter')ReportsModule.search()" />
+              <button class="btn btn-sm" onclick="ReportsModule.search()">搜索</button>
+            </div>
+            <div class="reports-section-header">
+              正式分析报告
+            </div>
+            <div class="reports-grid" id="analysis-list">
               <div class="empty-state-rich">
-                <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg></span>
-                <p class="empty-state-text">暂无分析过程记录。在 TUI 中执行查询和可视化后，记录将在此显示</p>
+                <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg></span>
+                <p class="empty-state-title">加载中…</p>
               </div>
             </div>
-          </div>
-        </section>
+          </section>
+          <section class="panel">
+            <div class="reports-collapsed-group">
+              <button type="button" class="reports-collapsed-toggle" onclick="ReportsModule.toggleSessionRecords()">
+                <span class="reports-collapsed-arrow" id="session-records-arrow">▸</span>
+                分析过程记录 <span class="count-badge" id="session-count">0</span>
+              </button>
+              <div class="session-list" id="session-list" style="display:none">
+                <div class="empty-state-rich">
+                  <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg></span>
+                  <p class="empty-state-text">暂无分析过程记录。在 TUI 中执行查询和可视化后，记录将在此显示</p>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div class="subtab-panel" id="assets-sub-charts">
+          <section class="panel" id="charts-panel">
+            <div class="subtab-toolbar">
+              <label class="header-field-label" for="chart-dataset-filter">数据集</label>
+              <select class="select" id="chart-dataset-filter" onchange="ChartsModule.setDataset(this.value)">
+                <option value="">全部数据集</option>
+              </select>
+            </div>
+            <div id="charts-body">
+              <div class="skeleton" aria-hidden="true">
+                <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div class="subtab-panel" id="assets-sub-materializations">
+          <section class="panel" id="materializations-panel">
+            <div class="skeleton" aria-hidden="true">
+              <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
+            </div>
+          </section>
+        </div>
       </div>
     </div>
-    <div id="tab-charts" class="tab-panel">
+
+    <!-- ===================== 自动化 ===================== -->
+    <div id="tab-automation" class="tab-panel">
       <div class="panel-header">
-        <h2>图表</h2>
+        <h2>自动化</h2>
         <div class="panel-header-actions">
-          <label class="header-field-label" for="chart-dataset-filter">数据集</label>
-          <select class="select" id="chart-dataset-filter" onchange="ChartsModule.setDataset(this.value)">
-            <option value="">全部数据集</option>
-          </select>
-          <button class="panel-refresh-btn" id="charts-refresh-btn" onclick="Dashboard.refreshPanel('charts')">
+          <button class="panel-refresh-btn" onclick="Dashboard.refreshPanel('automation')">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
             刷新
           </button>
         </div>
       </div>
-      <div class="panel-body" id="charts-content">
-        <section class="panel" id="charts-panel">
-          <div class="skeleton" aria-hidden="true">
-            <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
-            <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line short"></div></div>
-          </div>
-        </section>
-      </div>
-    </div>
-    <div id="tab-materializations" class="tab-panel">
-      <div class="panel-header">
-        <h2>本地副本</h2>
-        <div class="panel-header-actions">
-          <button class="panel-refresh-btn" id="materializations-refresh-btn" onclick="Dashboard.refreshPanel('materializations')">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
-            刷新
-          </button>
+      <div class="panel-body">
+        <div class="subtab-bar" id="automation-subtabs">
+          <button class="subtab active" data-subtab="schedules" onclick="Dashboard.switchSubTab('automation','schedules')">定时任务</button>
+          <button class="subtab" data-subtab="alerts" onclick="Dashboard.switchSubTab('automation','alerts')">告警</button>
+        </div>
+        <div class="subtab-panel active" id="automation-sub-schedules">
+          <section class="panel" id="scheduled-tasks-panel">
+            <div class="skeleton" aria-hidden="true">
+              <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
+            </div>
+          </section>
+        </div>
+        <div class="subtab-panel" id="automation-sub-alerts">
+          <section class="panel" id="alerts-panel"></section>
         </div>
       </div>
-      <div class="panel-body" id="materializations-content">
-        <section class="panel" id="materializations-panel">
-          <div class="skeleton" aria-hidden="true">
-            <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
-            <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line short"></div></div>
-          </div>
-        </section>
-      </div>
     </div>
+
+    <!-- ===================== SQL 历史 ===================== -->
     <div id="tab-sql-history" class="tab-panel">
       <div class="panel-header">
         <h2>SQL 历史</h2>
@@ -209,7 +338,6 @@
         </div>
       </div>
       <div class="panel-body" id="sql-history-content">
-        <!-- v0.11 P2: 初始占位改为 shimmer 骨架屏；v0.14: 内容统一包进 .panel 容器 -->
         <section class="panel" id="sql-history-panel">
           <div class="skeleton" aria-hidden="true">
             <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line short"></div></div>
@@ -218,9 +346,11 @@
         </section>
       </div>
     </div>
+
   </main>
 </div>
 <div class="toast-container" id="toast-container"></div>
-<script src="app.js?v=0.14.0"></script>
+<script src="markdown.js?v=0.19.0"></script>
+<script src="app.js?v=0.19.0"></script>
 </body>
 </html>

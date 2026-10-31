@@ -8,6 +8,13 @@
 
 | 事项 | 来源版本 | 当前状态 | 备注 |
 |------|----------|----------|------|
+| `pida` 独立入口 + 面板内对话（一步到位） | v0.19（用户定，2026-10-29） | **已交付（v0.19，2026-10-30）** | P1：`npx -p pi-data-agent-extension pida` 同进程建会话 + `setUIContext` 注入（`hasUI=true`）+ 统一 `startDashboardForProject()`，`/dashboard` 改调同一入口；Ctrl+C 走 `session_shutdown` 关 DuckDB 再 `server.close()`，锁不残留。P2：侧栏「对话」Tab（SSE + Last-Event-ID 续传，gap 回退快照）、流式问答、工具/thinking 折叠、图片附件（≤4 张，选择/拖拽/粘贴）、技能选择（默认本扩展 5 个，可切全部 48 个）、写操作确认门（允许/拒绝，超时 fail-closed）、中断按钮、多标签编辑租约（最新可写，其余只读）、受限 Markdown 渲染（先转义）。测试 69 文件 / 550 用例（549 passed / 1 skipped）。spec：v0.19-EXECUTION_SPEC.md |
+| 项目制（左侧切项目 + 项目基本情况 + 结构树） | 用户需求（2026-10-29） | **已交付（v0.18，2026-10-29）** | 一个项目 = 一个数据源；`~/.config/pi-data-agent/projects.json` 注册表 + 请求级 `X-Project-Id` 作用域 + engine 池（单槽/空闲关闭/锁冲突降级为元数据模式）；密码落盘 0600 可开关；spec：v0.18-EXECUTION_SPEC.md |
+| Dashboard 内新建项目向导 | v0.18 §7 PJ-7 | 未开始 | 当前为「复制命令回终端建项目」的引导；完整向导依赖 Pi 侧目录切换 |
+| 跨项目联合查询 | v0.18 §8 | 不做 | 一个项目 = 一个数据源，跨库分析不在定位内 |
+| Dashboard 告警子 Tab（阈值 / 空结果 / 查询失败） | beacon 调研 §5 | 空态占位（v0.17） | 页面已留位，显示"告警尚未接入"；实现依赖 scheduler 运行内核复用 |
+| 字段语义角色 role（dimension/measure/time/entity-key） | beacon 调研 §6（P0） | 未开始 | 归因模板、粒度校验、图表推荐的共同前置 |
+| 归因模板（双因素拆解 / 维度贡献度 / LMDI） | beacon 调研 §3.1（P0） | 未开始 | 补最大功能缺口，同时解 DC-4「归因编造」；依赖 role |
 | PostgreSQL / MySQL 连接 | v0.2 §1.3（v0.3 再推） | MySQL 阶段 1 代码已交付（v0.12）；**真机验收主要项已过（v0.14.2，2026-10-10）**，PG 未开始 | §12 真机清单：成功连接、COUNT 下推、写入拦截、DECIMAL 精度已验证（本机沙箱 MySQL 8.4.7，7/7 通过，见 v0.14-EXECUTION_SPEC §11 v0.14.2）；**仍挂起**：慢查询中断可靠性、字符集专项（中文/emoji 往返）、多字节 collation。阻塞点：PG 未接入 |
 | 冷历史 embedding 召回 | v0.2 §1.3（v0.3 再推） | 未开始 | 查询记忆规模未到阈值；建议规模超千条后再评估 |
 | 本地模型支持（Ollama） | 初版 EXECUTION_SPEC §推迟表（v0.3+） | 未开始 | LLM 调用已收敛到 llm/call-llm.ts，可在此层扩展 |
@@ -27,7 +34,7 @@
 | 多用户、账号和远程访问 | v0.6 §Deferred | 未开始 | 当前定位为本地个人工具 |
 | 修改 DuckDB 物理 Schema | v0.6 §Deferred | 未开始 | 当前只维护字典元数据 |
 | 插件与主题系统 | v0.6 §Deferred | 未开始 | 当前阶段过度工程化 |
-| Web UI / 独立客户端 | v0.3 §Deferred | 部分交付（Dashboard） | v0.6-v0.10 已演进为本地 Dashboard；独立客户端仍未开始 |
+| Web UI / 独立客户端 | v0.3 §Deferred | 部分交付（Dashboard v0.17 完成信息架构产品化） | 六页任务流结构 + 只读聚合 API 已交付；独立客户端仍未开始，对话仍在 TUI |
 | 多引擎 Polars | v0.3 §Deferred | 未开始 | DuckDB 足够支撑 |
 | 完整 BI dashboard | v0.3 §Deferred | 未开始 | 超出 Agent MVP 边界 |
 | 数据字典 LLM 全自动化 | v0.2 §1.3（v0.3 再推） | 部分（confirm-dictionary 手动确认流） | API 能力与隐私边界未完全确认；交互重做见下条 |

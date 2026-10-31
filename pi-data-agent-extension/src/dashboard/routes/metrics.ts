@@ -11,16 +11,19 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { MetricStore, LegacyReadOnlyError } from "../services/metric-store.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 import { RevisionConflictError } from "../services/atomic-store.js";
 
 export function createMetricsRouter(deps: DashboardDependencies): Router {
   const router = Router();
-  const store = new MetricStore(deps.projectDir);
+  // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
 
   /** 指标列表（活跃定义 + 只读历史口径） */
   router.get("/api/metrics", (req: Request, res: Response) => {
     try {
+      const store = new MetricStore(scopeFor(res).projectDir);
       const includeArchived = req.query.includeArchived === "true";
       const active = store.list({ includeArchived });
       const legacy = store.listLegacy();
@@ -50,7 +53,7 @@ export function createMetricsRouter(deps: DashboardDependencies): Router {
     }
 
     try {
-      const result = store.create({
+      const result = new MetricStore(scopeFor(res).projectDir).create({
         name,
         definition,
         datasets: Array.isArray(datasets) ? datasets.map(String) : [],
@@ -94,7 +97,7 @@ export function createMetricsRouter(deps: DashboardDependencies): Router {
       if (notes !== undefined) updates.notes = typeof notes === "string" ? notes : String(notes);
       if (appliedAssumption !== undefined) updates.appliedAssumption = appliedAssumption;
 
-      const result = store.update(metricId, updates, expectedRevision);
+      const result = new MetricStore(scopeFor(res).projectDir).update(metricId, updates, expectedRevision);
 
       res.json({ data: result, meta: { requestId: randomUUID() } });
     } catch (err) {
@@ -122,7 +125,7 @@ export function createMetricsRouter(deps: DashboardDependencies): Router {
     const expectedRevision = req.body.expectedRevision ?? -1;
 
     try {
-      const result = store.archive(metricId, expectedRevision);
+      const result = new MetricStore(scopeFor(res).projectDir).archive(metricId, expectedRevision);
       res.json({ data: result, meta: { requestId: randomUUID() } });
     } catch (err) {
       if (err instanceof LegacyReadOnlyError) {

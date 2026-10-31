@@ -1,10 +1,13 @@
 {
   "name": "pi-data-agent-extension",
-  "version": "0.16.0",
+  "version": "0.19.1",
   "description": "Natural-language data analysis for Pi: DuckDB querying, semantic data dictionary, analysis skills, charts, reports, and a local dashboard",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "pida": "dist/bin/pida.js"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/long1973m/pi-agent.git",

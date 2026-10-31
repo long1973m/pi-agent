@@ -1,0 +1,738 @@
+/**
+ * v0.19 P2 — 面板对话服务
+ *
+ * 职责：
+ * 1. 订阅 AgentSession 事件，归并成「消息流条目 + 增量事件」
+ * 2. 维护 SSE 客户端与事件游标（Last-Event-ID 续传，gap 时回退权威快照）
+ * 3. 实现 WebUIBridge：把 ctx.ui.confirm/select/input 转发到面板，超时 fail-closed
+ * 4. 编辑租约：最新标签页夺取写权限，其余只读
+ *
+ * 事件流与时间线是两套视图：时间线用于新连接的快照，事件流用于在线增量。
+ */
+
+import type { Request, Response } from "express";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
+
+import type {
+  UIDialogRequest,
+  UIDialogResponse,
+  WebUIBridge,
+} from "../../bin/web-ui-context.js";
+import type {
+  ChatAttachment,
+  ChatEventEnvelope,
+  ChatEventType,
+  ChatItem,
+  ChatSendInput,
+  ChatSkillInfo,
+  ChatSnapshot,
+  PendingDialog,
+} from "./types.js";
+import { createLogger } from "../../utils/logger.js";
+
+const logger = createLogger("dashboard-chat");
+
+/** 事件缓冲区容量（超出后最旧的被丢弃；客户端游标落在缓冲区之前时改用快照） */
+const EVENT_BUFFER_LIMIT = 1500;
+
+/** 工具结果文本落库上限（避免长结果撑爆快照） */
+const TOOL_RESULT_LIMIT = 2000;
+
+/** 本扩展自带的数据技能（「技能 ▾」默认只列这些） */
+const DATA_SKILL_NAMES = new Set([
+  "data-cleaning",
+  "data-exploration",
+  "database-analysis",
+  "statistical-analysis",
+  "visualization",
+]);
+
+/** SSE 心跳间隔 */
+const HEARTBEAT_MS = 25_000;
+
+/** 对话框默认超时（毫秒） */
+const DEFAULT_DIALOG_TIMEOUT_MS = 120_000;
+
+interface PendingEntry {
+  request: PendingDialog;
+  resolve: (value: UIDialogResponse) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface SSEClient {
+  clientId: string;
+  res: Response;
+  heartbeat: NodeJS.Timeout;
+}
+
+export class ChatService implements WebUIBridge {
+  private readonly session: AgentSession;
+
+  private items: ChatItem[] = [];
+  private nextItemId = 1;
+  private seq = 1;
+  private events: ChatEventEnvelope[] = [];
+
+  private clients = new Set<SSEClient>();
+  private pending = new Map<string, PendingEntry>();
+
+  /** 编辑租约持有者（标签页 id） */
+  private lease: string | null = null;
+
+  private unsubscribe: (() => void) | null = null;
+  private currentAssistantId: string | null = null;
+  /** 已发出但尚未被 message_start 回显的用户消息数量 */
+  private pendingUserEcho = 0;
+  private disposed = false;
+
+  constructor(session: AgentSession) {
+    this.session = session;
+    this.unsubscribe = session.subscribe((event) => this.handleSessionEvent(event));
+  }
+
+  // ==========================================================================
+  // 生命周期
+  // ==========================================================================
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+
+    // 断开所有 SSE，避免 server.close 被长连接挂住
+    for (const client of this.clients) {
+      clearInterval(client.heartbeat);
+      try {
+        client.res.end();
+      } catch { /* 已断开 */ }
+    }
+    this.clients.clear();
+
+    // 挂起的对话框按拒绝处理（fail-closed）
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.resolve(defaultDialogValue(entry.request.method));
+      this.pending.delete(id);
+    }
+  }
+
+  // ==========================================================================
+  // 状态与快照
+  // ==========================================================================
+
+  snapshot(): ChatSnapshot {
+    const model = this.session.model;
+    return {
+      available: true,
+      sessionCwd: this.session.sessionManager.getCwd(),
+      model: model ? { provider: model.provider, id: model.id, name: model.name ?? model.id } : undefined,
+      streaming: this.session.isStreaming,
+      queue: {
+        steering: this.session.getSteeringMessages().length,
+        followUp: this.session.getFollowUpMessages().length,
+      },
+      contextUsage: this.session.getContextUsage(),
+      items: this.items.slice(),
+      pendingDialogs: [...this.pending.values()].map((entry) => entry.request),
+      skills: this.listSkills(),
+      leaseHolder: this.lease,
+      seq: this.seq - 1,
+    };
+  }
+
+  /** 技能清单（含 owned 标记，前端默认只列本扩展的 5 个数据技能） */
+  listSkills(): ChatSkillInfo[] {
+    try {
+      return this.session.resourceLoader.getSkills().skills.map((skill) => ({
+        name: skill.name,
+        description: skill.description,
+        owned: DATA_SKILL_NAMES.has(skill.name),
+      }));
+    } catch (err) {
+      logger.warn(`技能清单读取失败: ${errorText(err)}`);
+      return [];
+    }
+  }
+
+  // ==========================================================================
+  // SSE
+  // ==========================================================================
+
+  /**
+   * 建立 SSE 连接。
+   *
+   * - `clientId` 非空时即夺取编辑租约（最新标签页可写，旧标签收到 state 后转只读）
+   * - `Last-Event-ID` 落在缓冲区内 → 只补发该 id 之后的事件；否则下发完整快照
+   */
+  stream(req: Request, res: Response): void {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.write("retry: 3000\n\n");
+
+    const clientId = String(req.query.clientId ?? "");
+    if (clientId) {
+      this.claimLease(clientId);
+    }
+
+    const lastEventId = resolveLastEventId(req);
+    const earliest = this.events.length > 0 ? this.events[0].seq : this.seq;
+    if (lastEventId > 0 && lastEventId >= earliest - 1) {
+      for (const event of this.events) {
+        if (event.seq > lastEventId) writeEvent(res, event);
+      }
+    } else {
+      writeEvent(res, { seq: this.seq - 1, type: "snapshot", payload: this.snapshot() });
+    }
+
+    const client: SSEClient = {
+      clientId,
+      res,
+      heartbeat: setInterval(() => {
+        try {
+          res.write(": ping\n\n");
+        } catch { /* 连接已断 */ }
+      }, HEARTBEAT_MS),
+    };
+    this.clients.add(client);
+
+    req.on("close", () => {
+      clearInterval(client.heartbeat);
+      this.clients.delete(client);
+      if (this.lease !== null && this.lease === client.clientId) {
+        this.lease = null;
+        // 写标签页关闭后，把租约交给仍在线的最后一个标签页（否则剩余标签页会一直只读）
+        const next = [...this.clients].pop();
+        if (next && next.clientId) {
+          this.claimLease(next.clientId);
+        } else {
+          this.emitState();
+        }
+      }
+    });
+  }
+
+  // ==========================================================================
+  // 发送 / 中断 / 对话框
+  // ==========================================================================
+
+  /**
+   * 发送一轮消息。
+   *
+   * - 空闲 → 立即开始新一轮
+   * - 忙碌 → 以 followUp 排队（「打断」是独立的 stop 接口）
+   * - 选技能 → 用 `/skill:<name>` 让 SDK 按原生格式注入技能块
+   *
+   * 注意：`session.prompt()` 会等到整轮结束才 resolve，因此这里用
+   * `preflightResult` 只等「是否被接受」，接受后转入后台执行。
+   */
+  async sendMessage(input: ChatSendInput): Promise<{ queued: boolean }> {
+    if (this.disposed) throw new Error("对话已关闭");
+
+    const text = (input.text ?? "").trim();
+    const skillName = input.skill?.trim() || undefined;
+    const attachments = input.images ?? [];
+    if (!text && !skillName && attachments.length === 0) {
+      throw new ClientError("消息不能为空");
+    }
+
+    if (skillName && !this.listSkills().some((skill) => skill.name === skillName)) {
+      throw new ClientError(`未知技能: ${skillName}`);
+    }
+
+    const promptText = skillName
+      ? `/skill:${skillName}${text ? ` ${text}` : ""}`
+      : text;
+
+    // 乐观回显：队列中的消息也能立刻看到
+    this.addItem({
+      id: this.nextItemIdValue(),
+      role: "user",
+      at: Date.now(),
+      text,
+      skill: skillName,
+      attachments: attachments.length > 0 ? attachments : undefined,
+    });
+    this.pendingUserEcho += 1;
+
+    const streaming = this.session.isStreaming;
+    if (!streaming && !this.session.model) {
+      this.notice("尚未配置模型，无法发送消息", "error");
+      throw new ClientError("尚未配置模型，无法发送消息");
+    }
+
+    const images = attachments.map(toImageContent);
+    await new Promise<void>((resolve, reject) => {
+      let accepted = false;
+      let settled = false;
+      const running = this.session.prompt(promptText, {
+        ...(images.length > 0 ? { images } : {}),
+        ...(streaming ? { streamingBehavior: "followUp" as const } : {}),
+        preflightResult: (ok: boolean) => {
+          if (ok && !settled) {
+            settled = true;
+            accepted = true;
+            resolve();
+          }
+        },
+      });
+      void running.catch((err: unknown) => {
+        const text = errorText(err);
+        if (!accepted) {
+          settled = true;
+          reject(new ClientError(text));
+          return;
+        }
+        this.notice(`执行失败: ${text}`, "error");
+      });
+    });
+
+    return { queued: streaming };
+  }
+
+  /** 中断当前回合（等价 TUI 的 Esc） */
+  async abort(): Promise<void> {
+    try {
+      await this.session.abort();
+    } finally {
+      this.emitState();
+    }
+  }
+
+  /** 前端应答某个对话框（找不到则返回 false） */
+  respondDialog(id: string, value: UIDialogResponse): boolean {
+    const entry = this.pending.get(id);
+    if (!entry) return false;
+
+    const normalized = normalizeDialogValue(entry.request, value);
+    this.finishDialog(id, normalized, "answered");
+    return true;
+  }
+
+  isWritable(clientId: string): boolean {
+    if (!clientId) return true;
+    if (this.lease === null) {
+      this.claimLease(clientId);
+      return true;
+    }
+    return this.lease === clientId;
+  }
+
+  /** 夺取编辑租约（最新连接的标签页生效，旧标签收到 state 后转只读） */
+  claimLease(clientId: string): void {
+    if (!clientId || this.lease === clientId) return;
+    this.lease = clientId;
+    this.emitState();
+  }
+
+  // ==========================================================================
+  // WebUIBridge：对话框 + 通知
+  // ==========================================================================
+
+  request(request: UIDialogRequest): Promise<UIDialogResponse> {
+    if (this.disposed) return Promise.resolve(defaultDialogValue(request.method));
+
+    return new Promise<UIDialogResponse>((resolve) => {
+      const id = `dlg-${this.nextItemIdValue()}`;
+      const timeout = request.timeout && request.timeout > 0 ? request.timeout : DEFAULT_DIALOG_TIMEOUT_MS;
+      const pending: PendingDialog = {
+        id,
+        method: request.method,
+        title: request.title,
+        message: request.message,
+        options: request.options,
+        placeholder: request.placeholder,
+        timeout,
+        requestedAt: Date.now(),
+      };
+      const timer = setTimeout(() => {
+        this.finishDialog(id, defaultDialogValue(request.method), "timeout");
+      }, timeout);
+      timer.unref?.();
+
+      this.pending.set(id, { request: pending, resolve, timer });
+      this.emit("ui_request", pending);
+    });
+  }
+
+  notify(message: string, level: "info" | "warning" | "error" = "info"): void {
+    this.notice(message, level);
+  }
+
+  // ==========================================================================
+  // 内部：事件归并
+  // ==========================================================================
+
+  private handleSessionEvent(event: unknown): void {
+    if (this.disposed) return;
+    const typed = event as { type: string } & Record<string, unknown>;
+
+    switch (typed.type) {
+      case "agent_start":
+        this.emitState();
+        break;
+      case "agent_end":
+        this.emitState();
+        break;
+
+      case "message_start":
+        this.handleMessageStart(typed.message as ChatMessageLike);
+        break;
+      case "message_update":
+        this.handleMessageUpdate(
+          typed.message as ChatMessageLike,
+          typed.assistantMessageEvent as { type: string; delta?: string },
+        );
+        break;
+      case "message_end":
+        this.handleMessageEnd(typed.message as ChatMessageLike);
+        break;
+
+      case "tool_execution_start":
+        this.handleToolStart(
+          String(typed.toolCallId ?? ""),
+          String(typed.toolName ?? ""),
+          typed.args,
+        );
+        break;
+      case "tool_execution_end":
+        this.handleToolEnd(
+          String(typed.toolCallId ?? ""),
+          String(typed.toolName ?? ""),
+          typed.result,
+          typed.isError === true,
+        );
+        break;
+
+      case "queue_update":
+        this.emitState();
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  private handleMessageStart(message: ChatMessageLike): void {
+    if (message?.role === "user") {
+      if (this.pendingUserEcho > 0) {
+        this.pendingUserEcho -= 1;
+        return;
+      }
+      const { text, skill, attachments } = parseUserMessage(message);
+      this.addItem({
+        id: this.nextItemIdValue(),
+        role: "user",
+        at: message.timestamp ?? Date.now(),
+        text,
+        skill,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      });
+      return;
+    }
+
+    if (message?.role === "assistant") {
+      const item: ChatItem = {
+        id: this.nextItemIdValue(),
+        role: "assistant",
+        at: message.timestamp ?? Date.now(),
+        text: "",
+        thinking: "",
+        streaming: true,
+      };
+      this.currentAssistantId = item.id;
+      this.addItem(item);
+    }
+  }
+
+  private handleMessageUpdate(
+    _message: ChatMessageLike,
+    delta: { type: string; delta?: string },
+  ): void {
+    const id = this.currentAssistantId;
+    if (!id || !delta) return;
+    const item = this.findItem(id);
+    if (!item) return;
+
+    if (delta.type === "text_delta" && delta.delta) {
+      item.text = `${item.text ?? ""}${delta.delta}`;
+      this.emit("delta", { itemId: id, kind: "text", delta: delta.delta });
+    } else if (delta.type === "thinking_delta" && delta.delta) {
+      item.thinking = `${item.thinking ?? ""}${delta.delta}`;
+      this.emit("delta", { itemId: id, kind: "thinking", delta: delta.delta });
+    }
+  }
+
+  private handleMessageEnd(message: ChatMessageLike): void {
+    if (message?.role !== "assistant") return;
+
+    const id = this.currentAssistantId;
+    this.currentAssistantId = null;
+    if (!id) return;
+    const item = this.findItem(id);
+    if (!item) return;
+
+    const final = parseAssistantMessage(message);
+    item.text = final.text;
+    item.thinking = final.thinking;
+    item.streaming = false;
+    item.error = final.error;
+
+    this.emit("item_end", {
+      itemId: id,
+      text: item.text,
+      thinking: item.thinking,
+      error: item.error ?? null,
+      stopReason: final.stopReason,
+    });
+    this.emitState();
+  }
+
+  private handleToolStart(callId: string, name: string, args: unknown): void {
+    if (!callId) return;
+    const item: ChatItem = {
+      id: `tool-${callId}`,
+      role: "tool",
+      at: Date.now(),
+      tool: { callId, name, args, running: true },
+    };
+    const existing = this.findItem(item.id);
+    if (existing) {
+      existing.tool = item.tool;
+      this.emit("item", existing);
+      return;
+    }
+    this.items.push(item);
+    this.emit("item", item);
+  }
+
+  private handleToolEnd(callId: string, name: string, result: unknown, isError: boolean): void {
+    const id = `tool-${callId}`;
+    const item = this.findItem(id);
+    const tool: ChatItem["tool"] = {
+      callId,
+      name: item?.tool?.name ?? name,
+      args: item?.tool?.args,
+      resultText: truncate(toolResultText(result)),
+      isError,
+      running: false,
+    };
+
+    if (item) {
+      item.tool = tool;
+      this.emit("tool_end", item);
+      return;
+    }
+
+    const created: ChatItem = { id, role: "tool", at: Date.now(), tool };
+    this.items.push(created);
+    this.emit("tool_end", created);
+  }
+
+  // ==========================================================================
+  // 内部：时间线 / 事件
+  // ==========================================================================
+
+  private nextItemIdValue(): string {
+    const id = `item-${this.nextItemId}`;
+    this.nextItemId += 1;
+    return id;
+  }
+
+  private addItem(item: ChatItem): void {
+    this.items.push(item);
+    this.emit("item", item);
+  }
+
+  private findItem(id: string): ChatItem | undefined {
+    return this.items.find((item) => item.id === id);
+  }
+
+  private notice(message: string, level: "info" | "warning" | "error"): void {
+    logger.debug(`[chat] ${level}: ${message}`);
+    const prefix = level === "error" ? "[错误]" : level === "warning" ? "[注意]" : "";
+    // 终端仍可见（pida 启动日志），同时进面板消息流
+    console.log(`[pida]${prefix ? ` ${prefix}` : ""} ${message}`);
+
+    const item: ChatItem = {
+      id: this.nextItemIdValue(),
+      role: "notice",
+      at: Date.now(),
+      text: message,
+      noticeLevel: level,
+    };
+    this.items.push(item);
+    this.emit("notice", item);
+  }
+
+  private emitState(): void {
+    if (this.disposed) return;
+    this.emit("state", {
+      streaming: this.session.isStreaming,
+      queue: {
+        steering: this.session.getSteeringMessages().length,
+        followUp: this.session.getFollowUpMessages().length,
+      },
+      contextUsage: this.session.getContextUsage(),
+      leaseHolder: this.lease,
+    });
+  }
+
+  private emit(type: ChatEventType, payload: unknown): void {
+    const envelope: ChatEventEnvelope = { seq: this.seq, type, payload };
+    this.seq += 1;
+    this.events.push(envelope);
+    if (this.events.length > EVENT_BUFFER_LIMIT) {
+      this.events.splice(0, this.events.length - EVENT_BUFFER_LIMIT);
+    }
+    for (const client of this.clients) {
+      writeEvent(client.res, envelope);
+    }
+  }
+
+  private finishDialog(id: string, value: UIDialogResponse, reason: "answered" | "timeout"): void {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.pending.delete(id);
+    this.emit("ui_closed", { id, value, reason });
+    entry.resolve(value);
+  }
+}
+
+/** 参数错误（路由映射为 400） */
+export class ClientError extends Error {}
+
+// ============================================================================
+// 辅助
+// ============================================================================
+
+interface ChatContentBlock {
+  type: string;
+  text?: string;
+  thinking?: string;
+  data?: string;
+  mimeType?: string;
+  id?: string;
+  name?: string;
+}
+
+interface ChatMessageLike {
+  role?: string;
+  timestamp?: number;
+  content?: string | ChatContentBlock[];
+  stopReason?: string;
+  errorMessage?: string;
+}
+
+function parseUserMessage(message: ChatMessageLike): {
+  text: string;
+  skill?: string;
+  attachments: ChatAttachment[];
+} {
+  const blocks = Array.isArray(message.content) ? message.content : [];
+  const textBlocks = Array.isArray(message.content)
+    ? message.content.filter((block) => block.type === "text").map((block) => block.text ?? "")
+    : [String(message.content ?? "")];
+  const rawText = textBlocks.join("\n").trim();
+
+  let text = rawText;
+  let skill: string | undefined;
+  const parsed = parseSkillBlock(rawText);
+  if (parsed) {
+    text = parsed.userMessage ?? "";
+    skill = parsed.name;
+  }
+
+  const attachments: ChatAttachment[] = blocks
+    .filter((block) => block.type === "image" && block.data)
+    .map((block) => ({
+      mimeType: block.mimeType ?? "image/png",
+      dataUrl: `data:${block.mimeType ?? "image/png"};base64,${block.data}`,
+    }));
+
+  return { text, skill, attachments };
+}
+
+function parseAssistantMessage(message: ChatMessageLike): {
+  text: string;
+  thinking: string;
+  error?: string;
+  stopReason?: string;
+} {
+  const blocks = Array.isArray(message.content) ? message.content : [];
+  const text = blocks.filter((block) => block.type === "text").map((block) => block.text ?? "").join("");
+  const thinking = blocks.filter((block) => block.type === "thinking").map((block) => block.thinking ?? "").join("");
+  return {
+    text,
+    thinking,
+    error: message.stopReason === "error" ? message.errorMessage ?? "模型调用失败" : undefined,
+    stopReason: message.stopReason,
+  };
+}
+
+function toolResultText(result: unknown): string {
+  if (!result || typeof result !== "object") return "";
+  const content = (result as { content?: unknown }).content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (!block || typeof block !== "object") return "";
+      const typed = block as ChatContentBlock;
+      if (typed.type === "text") return typed.text ?? "";
+      if (typed.type === "image") return "[图片]";
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+function truncate(text: string): string {
+  if (text.length <= TOOL_RESULT_LIMIT) return text;
+  return `${text.slice(0, TOOL_RESULT_LIMIT)}\n…（已截断，共 ${text.length} 字）`;
+}
+
+function toImageContent(attachment: ChatAttachment): { type: "image"; data: string; mimeType: string } {
+  const match = attachment.dataUrl.match(/^data:([^;,]+);base64,(.*)$/);
+  if (!match) throw new ClientError("附件格式不是 base64 data URL");
+  return { type: "image", data: match[2], mimeType: match[1] };
+}
+
+function defaultDialogValue(method: UIDialogRequest["method"]): UIDialogResponse {
+  return method === "confirm" ? false : undefined;
+}
+
+function normalizeDialogValue(entry: PendingDialog, value: UIDialogResponse): UIDialogResponse {
+  if (entry.method === "confirm") return value === true;
+  if (typeof value !== "string") return undefined;
+  if (entry.method === "select") {
+    return entry.options?.includes(value) ? value : undefined;
+  }
+  return value;
+}
+
+function resolveLastEventId(req: Request): number {
+  const header = req.headers["last-event-id"];
+  const headerValue = Array.isArray(header) ? header[0] : header;
+  const raw = headerValue ?? req.query.lastEventId;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function writeEvent(res: Response, envelope: ChatEventEnvelope): void {
+  try {
+    res.write(`id: ${envelope.seq}\ndata: ${JSON.stringify(envelope)}\n\n`);
+  } catch (err) {
+    logger.debug(`SSE 写入失败: ${errorText(err)}`);
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

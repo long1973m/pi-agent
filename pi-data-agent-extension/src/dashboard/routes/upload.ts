@@ -32,6 +32,7 @@ import { profileTable } from "../../hooks/data-profile.js";
 import type { TableProfile } from "../../hooks/data-profile.js";
 import { createLogger } from "../../utils/logger.js";
 import { formatFileSize } from "../../utils/format.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 
 const logger = createLogger("upload");
 
@@ -146,11 +147,24 @@ export interface UploadDeps {
 
 /** 创建上传路由 */
 export function createUploadRouter(deps: UploadDeps): Router {
-  const { uploadsDir } = deps;
   const router = Router();
+
+  /** v0.18: 上传目录与 engine 按请求作用域解析（切项目即换目录） */
+  const scopeFor = (res: Response) => {
+    // UploadDeps 不含 projectDir/cwd（历史签名），回落时按 uploadsDir 的父目录推导
+    const fallback = fallbackScope({
+      projectDir: join(deps.uploadsDir, ".."),
+      cwd: join(deps.uploadsDir, "..", ".."),
+      uploadsDir: deps.uploadsDir,
+      engine: deps.engine,
+    });
+    const scope = scopeOf(res, fallback);
+    return { scope, uploadsDir: scope.uploadsDir };
+  };
 
   // ===== POST /api/upload =====
   router.post("/api/upload", async (req: Request, res: Response) => {
+    const { scope, uploadsDir } = scopeFor(res);
     try {
       const { filename, content, format } = req.body ?? {};
 
@@ -224,7 +238,7 @@ export function createUploadRouter(deps: UploadDeps): Router {
       // v0.9 A-2: 自动加载进 DuckDB（best-effort，失败不影响上传响应）
       const loaded = await autoLoadUploadedFile(
         {
-          engine: deps.engine ?? null,
+          engine: scope.engine ?? null,
           dataDictionary: deps.dataDictionary ?? null,
         },
         { filePath, originalName: filename, size: stats.size }
@@ -257,6 +271,7 @@ export function createUploadRouter(deps: UploadDeps): Router {
 
   // ===== GET /api/files =====
   router.get("/api/files", (_req: Request, res: Response) => {
+    const { uploadsDir } = scopeFor(res);
     try {
       if (!existsSync(uploadsDir)) {
         res.json({ data: [], meta: { requestId: randomUUID() } });
@@ -290,6 +305,7 @@ export function createUploadRouter(deps: UploadDeps): Router {
 
   // ===== DELETE /api/files/:name =====
   router.delete("/api/files/:name", (req: Request, res: Response) => {
+    const { uploadsDir } = scopeFor(res);
     try {
       const { name } = req.params;
 

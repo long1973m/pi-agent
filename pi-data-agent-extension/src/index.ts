@@ -60,8 +60,10 @@ import { createVerifyQueryTool } from "./tools/verify-query.js";
 // v0.15 SR: 定时报告
 import { createScheduleReportTool } from "./tools/schedule-report.js";
 import { generateDatasetFingerprintSync } from "./utils/dataset-fingerprint.js";
-import { startDashboard, stopDashboard, stopAllDashboards } from "./dashboard/lifecycle.js";
-import { createDashboardServer } from "./dashboard/server.js";
+import { stopAllDashboards } from "./dashboard/lifecycle.js";
+import { startDashboardForProject } from "./dashboard/start-for-project.js";
+import type { DashboardDependencies } from "./dashboard/server.js";
+import { setDashboardDependencies } from "./runtime-state.js";
 import { openBrowser } from "./utils/open-browser.js";
 import { generateAnalysisReport } from "./report/analysis/generate-analysis-report.js";
 import { ReportIndexService } from "./dashboard/services/report-index.js";
@@ -88,6 +90,26 @@ interface RuntimeContext {
   verifiedQueries: VerifiedQueriesManager;
   /** LLM 调用函数（session_start 时从 ctx.model 初始化） */
   callLLM?: (prompt: string, systemPrompt?: string) => Promise<string>;
+}
+
+/**
+ * 运行时上下文 → Dashboard 依赖
+ *
+ * `/dashboard` 命令与 `pida` 入口共用同一投影，保证面板拿到的 engine /
+ * 知识层管理器就是当前会话的那一份（同进程不会二次打开 DuckDB）。
+ */
+function toDashboardDependencies(rt: RuntimeContext): DashboardDependencies {
+  return {
+    projectDir: rt.config.projectConfigDir,
+    cwd: rt.config.cwd,
+    engine: rt.engine,
+    dictionaryManager: rt.dataDictionary,
+    queryMemory: rt.queryMemory,
+    callLLM: rt.callLLM,
+    uploadsDir: rt.config.uploadsDir,
+    globalConfigDir: rt.config.globalConfigDir,
+    allowedPaths: rt.config.allowedPaths,
+  };
 }
 
 const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
@@ -196,8 +218,11 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
       logger.debug("LLM not configured (no model or API key)");
     }
 
-    // 9. v0.9 A-3: 环境自检 + 欢迎引导（异步执行，不阻塞 session_start）
     const rt = runtime;
+    // 8.6 v0.19 P1: 把 Dashboard 依赖交给进程内其它入口（bin/pida）
+    setDashboardDependencies(toDashboardDependencies(rt));
+
+    // 9. v0.9 A-3: 环境自检 + 欢迎引导（异步执行，不阻塞 session_start）
     void (async () => {
       try {
         // Python 探测脚本路径（src/ 与 dist/ 相对 scripts/ 的层级一致）
@@ -264,6 +289,7 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
     const startTime = runtime.sessionData.get("session_start_time");
     const endTime = new Date().toISOString();
     logger.debug(`Session duration: ${startTime} -> ${endTime}`);
+    setDashboardDependencies(null);
     runtime = null;
   });
 
@@ -527,31 +553,8 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
 
       try {
         const rt = runtime;
-
-        // 先停掉旧实例（避免复用缓存了旧代码的进程）
-        await stopDashboard(rt.config.projectConfigDir);
-
-        const handle = await startDashboard(
-          {
-            projectDir: rt.config.projectConfigDir,
-            openBrowser: true,
-          },
-          async (port, writeToken) => {
-            return createDashboardServer(port, writeToken, {
-              projectDir: rt.config.projectConfigDir,
-              cwd: rt.config.cwd,
-              engine: rt.engine,
-              dictionaryManager: rt.dataDictionary,
-              queryMemory: rt.queryMemory,
-              callLLM: rt.callLLM,
-              uploadsDir: rt.config.uploadsDir,
-            });
-          }
-        );
-
-        // 打开浏览器
-        await openBrowser(handle.url);
-
+        // v0.19 P1: 与 `pida` 入口共用同一启动逻辑（端口扫描 / 写令牌 / 打开浏览器）
+        const handle = await startDashboardForProject(toDashboardDependencies(rt), { open: true });
         _ctx.ui?.notify(`Dashboard 已启动: ${handle.url}`, "info");
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

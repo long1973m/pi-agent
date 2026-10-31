@@ -13,6 +13,7 @@ import type { Request, Response } from "express";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { MaterializationStore, type MaterializationRecord } from "../../materialization-store.js";
+import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 
 /** 视图条目：记录 + 当前状态 */
@@ -29,10 +30,13 @@ interface MaterializationView extends MaterializationRecord {
 
 export function createMaterializationsRouter(deps: DashboardDependencies): Router {
   const router = Router();
-  const store = new MaterializationStore(join(deps.projectDir, "materializations.json"));
+  // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
+  const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
 
   router.get("/api/materializations", async (_req: Request, res: Response) => {
     try {
+      const scope = scopeFor(res);
+      const store = new MaterializationStore(join(scope.projectDir, "materializations.json"));
       const records = store.list();
       const views: MaterializationView[] = [];
 
@@ -40,15 +44,15 @@ export function createMaterializationsRouter(deps: DashboardDependencies): Route
         let currentRows: number | null = null;
         let localExists = false;
 
-        if (deps.engine) {
+        if (scope.engine) {
           try {
-            const check = await deps.engine.query(
+            const check = await scope.engine.query(
               `SELECT COUNT(*)::BIGINT FROM duckdb_tables() WHERE NOT internal ` +
                 `AND database_name = current_database() AND table_name = '${rec.targetTable.replace(/'/g, "''")}'`
             );
             localExists = Number(check.rows[0]?.[0] ?? 0) > 0;
             if (localExists) {
-              const cnt = await deps.engine.query(
+              const cnt = await scope.engine.query(
                 `SELECT COUNT(*) FROM main."${rec.targetTable.replace(/"/g, '""')}"`
               );
               currentRows = Number(cnt.rows[0]?.[0] ?? 0);
@@ -61,7 +65,7 @@ export function createMaterializationsRouter(deps: DashboardDependencies): Route
         const drift =
           currentRows !== null ? currentRows - rec.sourceRowCount : null;
         const driftState: MaterializationView["driftState"] = !localExists
-          ? deps.engine
+          ? scope.engine
             ? "dropped"
             : "unknown"
           : drift === null

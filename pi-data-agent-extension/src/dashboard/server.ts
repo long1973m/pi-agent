@@ -29,7 +29,7 @@ import { rateLimiter } from "./middleware/rate-limiter.js";
 import { securityHeaders } from "./middleware/security-headers.js";
 
 // 配置
-import { BODY_SIZE_LIMIT, UPLOAD_BODY_SIZE_LIMIT } from "./config.js";
+import { BODY_SIZE_LIMIT, UPLOAD_BODY_SIZE_LIMIT, CHAT_BODY_SIZE_LIMIT } from "./config.js";
 
 // 路由
 import { createHealthRouter } from "./routes/health.js";
@@ -44,10 +44,19 @@ import { createVerifiedQueriesRouter } from "./routes/verified-queries.js";
 import { createUploadRouter } from "./routes/upload.js";
 import { createTableCardsRouter } from "./routes/table-cards.js";
 import { createConnectionsRouter } from "./routes/connections.js";
+import { createOverviewRouter } from "./routes/overview.js";
+import { createScheduledTasksRouter } from "./routes/scheduled-tasks.js";
+import { createProjectsRouter } from "./routes/projects.js";
+import { createChatRouter } from "./routes/chat.js";
+import { createProjectContext } from "./middleware/project-context.js";
+import { ProjectRegistry, makeProjectId } from "./services/project-registry.js";
+import { ProjectEnginePool } from "./services/project-scope.js";
+import { ConnectionConfigStore } from "./services/connection-config-store.js";
 
 import type { DuckDBEngine } from "../engine/duckdb.js";
 import type { DataDictionaryManager } from "../hooks/data-dictionary.js";
 import type { QueryMemoryManager } from "../hooks/query-memory.js";
+import type { ChatService } from "./chat/service.js";
 import type { AppConfig } from "../config.js";
 import { createLogger } from "../utils/logger.js";
 
@@ -72,6 +81,12 @@ export interface DashboardDependencies {
   callLLM?: (prompt: string, systemPrompt?: string) => Promise<string>;
   /** 上传目录路径 */
   uploadsDir: string;
+  /** v0.18: 全局配置目录（项目注册表所在，默认 ~/.config/pi-data-agent） */
+  globalConfigDir?: string;
+  /** v0.18: 允许注册项目的路径白名单（默认 [cwd]） */
+  allowedPaths?: string[];
+  /** v0.19: 面板对话服务（仅 `pida` 入口注入；TUI 的 /dashboard 为 undefined） */
+  chat?: ChatService;
 }
 
 /**
@@ -112,6 +127,8 @@ export async function createDashboardServer(
   // v0.10.1: 上传路由专用 body parser（70MB）——必须挂在全局 256kb 解析器之前；
   // body-parser 解析成功后置 req._body=true，全局解析器会自动跳过，不会二次解析
   app.use("/api/upload", express.json({ limit: UPLOAD_BODY_SIZE_LIMIT }));
+  // v0.19: 对话消息可带图片，同样需要先于全局解析器挂载
+  app.use("/api/chat/message", express.json({ limit: CHAT_BODY_SIZE_LIMIT }));
 
   app.use(express.json({ limit: BODY_SIZE_LIMIT }));
 
@@ -131,10 +148,49 @@ export async function createDashboardServer(
 
   app.use(writeTokenGuard);   // 写令牌验证
 
+  // ======== v0.18 项目作用域 ========
+  // 注册表 + 活跃项目自动注册：Dashboard 启动即以「当前 Pi 会话所在项目」为默认上下文
+  const globalConfigDir = deps.globalConfigDir
+    ?? join(process.env.HOME ?? "~", ".config", "pi-data-agent");
+  const registry = new ProjectRegistry(globalConfigDir);
+  const activeProjectId = makeProjectId(deps.projectDir);
+  try {
+    const conn = new ConnectionConfigStore(deps.projectDir).read();
+    registry.upsert({
+      projectDir: deps.projectDir,
+      cwd: deps.cwd,
+      kind: conn?.kind ?? "local",
+      source: conn?.source,
+    });
+  } catch (err) {
+    logger.warn(`活跃项目自动注册失败（不影响 Dashboard 启动）: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const pool = new ProjectEnginePool(activeProjectId, deps.engine);
+
+  // 项目路由挂在作用域之前（它们本身管理项目列表，不需要作用域）
+  app.use(createProjectsRouter({
+    registry,
+    pool,
+    activeProjectId,
+    allowedPaths: deps.allowedPaths ?? [deps.cwd],
+  }));
+  // v0.19: 对话绑定 pida 启动时的会话项目，同样不经过项目作用域（切换浏览项目不影响对话）
+  app.use(createChatRouter(deps.chat ?? null));
+  // 其余 /api 请求解析项目作用域
+  app.use(createProjectContext({
+    registry,
+    pool,
+    activeProjectId,
+    activeUploadsDir: deps.uploadsDir,
+  }));
+
   // ======== API 路由 ========
   app.use(createHealthRouter(writeToken));
   // v0.12 M-8: 连接视图（活跃远程连接 + 白名单，只读无需写令牌）
   app.use(createConnectionsRouter(deps.cwd));
+  // v0.17: 概览聚合（首页一次拉齐全项目状态） + 定时任务只读清单
+  app.use(createOverviewRouter(deps));
+  app.use(createScheduledTasksRouter(deps));
 
   // v0.10.1: 上传成功后不再自动触发表卡片 LLM 起草（前端 AI 入口已撤除）；
   // draft API 路由与 ensureTableCard/draftCardWithLLM 函数保留，get_table_card 无卡片时仍有骨架卡兜底
@@ -192,6 +248,9 @@ export async function createDashboardServer(
         reject(err);
       }
     });
+
+    // v0.18: 服务关闭时释放池内 engine（避免 DuckDB 文件锁残留）
+    server.on("close", () => { void pool.dispose(); });
 
     server.listen(port, "127.0.0.1", () => {
       logger.debug(`HTTP server listening on 127.0.0.1:${port}`);

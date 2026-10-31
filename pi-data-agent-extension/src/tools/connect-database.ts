@@ -26,6 +26,8 @@ import {
   ensureExtensionLoaded,
   isAliasTaken,
 } from "../engine/remote-dialect.js";
+import { ConnectionConfigStore } from "../dashboard/services/connection-config-store.js";
+import { ProjectRegistry } from "../dashboard/services/project-registry.js";
 
 /** connect_database 参数（注意：禁止添加 password 字段——参数整体进 LLM context） */
 const ConnectDatabaseParams = Type.Object({
@@ -408,12 +410,37 @@ async function connectMysql(
     return `  - ${t.name}\n${colLines}`;
   }).join("\n");
 
+  // 6.5 v0.18: 把数据源身份写进项目（项目制——一个项目 = 一个数据源）
+  // 密码落盘受 PI_DATA_AGENT_STORE_DB_PASSWORD 控制；失败不阻断连接结果
+  let projectRegistered = false;
+  try {
+    new ConnectionConfigStore(rt.config.projectConfigDir).save(
+      {
+        kind: "mysql",
+        source: { dialect: "mysql", host, port, database, user },
+      },
+      password
+    );
+    new ProjectRegistry(rt.config.globalConfigDir).upsert({
+      projectDir: rt.config.projectConfigDir,
+      cwd: rt.config.cwd,
+      kind: "mysql",
+      source: { dialect: "mysql", host, port, database, user },
+    });
+    projectRegistered = true;
+  } catch {
+    // 注册失败不影响已建立的连接
+  }
+
   const text =
     `Connected to MySQL database (READ-ONLY): ${attachResult.endpoint}\n` +
     `Alias (schema): ${attachResult.alias}\n` +
     `Tables: ${tableSchemas.length}\n\n` +
     `Table schemas:\n${schemaLines}\n\n` +
     `Query example: SELECT * FROM ${attachResult.alias}.table_name LIMIT 10\n\n` +
+    (projectRegistered
+      ? `Project: 已把本连接登记为当前项目的数据源，Dashboard 左侧可直接切换查看。\n\n`
+      : "") +
     `IMPORTANT: This connection is forced READ_ONLY. Writes to the remote database are not ` +
     `supported — refuse any write requests. The server-side account should also be ` +
     `GRANT SELECT ONLY (client READ_ONLY alone is not a security boundary).`;
