@@ -25,10 +25,11 @@ export const BODY_SIZE_LIMIT = "256kb";
 export const UPLOAD_BODY_SIZE_LIMIT = "70mb";
 
 /**
- * v0.19 对话消息专用请求体限制（30MB）。
- * 消息可带 4 张图片（单张 base64 上限约 9MB），必须挂在全局 256kb 解析器之前。
+ * v0.19 对话消息专用请求体限制（40MB）。
+ * 消息可带 4 张图片（单张 base64 上限约 9MB → 4×9=36MB），30MB 会把合法负载先 413 掉；
+ * 必须挂在全局 256kb 解析器之前。
  */
-export const CHAT_BODY_SIZE_LIMIT = "30mb";
+export const CHAT_BODY_SIZE_LIMIT = "40mb";
 
 /**
  * 写令牌 header 名称（R-1 收敛：单一出处为主 config.ts 的 "X-Write-Token"，

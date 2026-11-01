@@ -62,6 +62,16 @@ export interface RejectedRelation {
   rejectedAt: string;
 }
 
+/** 生成关系图时保存的表结构快照（不含样例数据，供关系反馈后重建 Mermaid） */
+export interface RelationSchemaTable {
+  name: string;
+  displayName: string;
+  catalog: string;
+  schema: string;
+  rowCount?: number;
+  columns: ExplorationColumn[];
+}
+
 /** relations.json 的 data 部分 */
 export interface RelationsPayload {
   generatedAt: string;
@@ -73,12 +83,16 @@ export interface RelationsPayload {
   rejectedRelations: RejectedRelation[];
   /** 预生成的 Mermaid 文本（读取时无需再拿 schema） */
   mermaid: string;
+  /** 生成时的表结构快照；旧版本产物没有该字段 */
+  schema?: RelationSchemaTable[];
 }
 
 /** 展示用：关系接口返回 */
 export interface RelationsView extends RelationsPayload {
   revision: number;
   mermaid: string;
+  /** 旧版产物缺少结构快照：反馈后 Mermaid 无法重建，建议重新推断 */
+  needsRegenerate?: boolean;
 }
 
 /** 看板卡片类型 */

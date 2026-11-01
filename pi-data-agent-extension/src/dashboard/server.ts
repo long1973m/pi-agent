@@ -24,7 +24,7 @@ import { localOnly } from "./middleware/local-only.js";
 import { createHostCheck, dashboardAllowedHosts } from "./middleware/host-check.js";
 import { originCheck } from "./middleware/origin-check.js";
 import { writeTokenGuard, setWriteToken } from "./middleware/write-token.js";
-import { errorHandler } from "./middleware/error-handler.js";
+import { errorHandler, sanitizeErrorResponses } from "./middleware/error-handler.js";
 import { rateLimiter } from "./middleware/rate-limiter.js";
 import { securityHeaders } from "./middleware/security-headers.js";
 
@@ -118,11 +118,15 @@ export async function createDashboardServer(
   };
 
   app.use(securityHeaders);   // 安全响应头
+  // 统一收口路由内 500 响应的 err.message 路径脱敏（不改变 4xx 业务提示）
+  app.use(sanitizeErrorResponses);
   app.use(localOnly);         // 限制本地访问（socket.remoteAddress）
   // v0.11 S-3: Host 头校验——DNS rebinding 时 remoteAddress 恰为 127.0.0.1，
   // localOnly 拦不住；GET 接口无 Origin 校验，靠 Host 白名单兜底
   app.use(createHostCheck(() => dashboardAllowedHosts(resolvePort())));
-  app.use(rateLimiter);       // 请求频率限制
+  // 只对 /api 限流：静态资源与页面本身不占额度（否则生成期间 2 秒一次的轮询
+  // 会把同一 IP 的静态请求一起打到 429）
+  app.use("/api", rateLimiter);
   app.use(originCheck);       // Origin 校验
 
   // v0.10.1: 上传路由专用 body parser（70MB）——必须挂在全局 256kb 解析器之前；

@@ -222,7 +222,10 @@ describe("ChatService 发送", () => {
     });
     const images = fake.prompts[0].options.images as Array<{ type: string; data: string; mimeType: string }>;
     expect(images[0]).toEqual({ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" });
-    expect(chat.snapshot().items[0].attachments?.[0].dataUrl).toBe(dataUrl);
+    // 时间线只保留引用（不含 base64），原图从服务端缓存按 id 取
+    const ref = chat.snapshot().items[0].attachments?.[0];
+    expect(ref?.id).toBeTruthy();
+    expect(chat.getAttachment(ref!.id)).toEqual({ mimeType: "image/png", data: "iVBORw0KGgo=" });
   });
 
   it("空消息与未知技能被拒", async () => {
@@ -394,7 +397,7 @@ describe("对话路由参数校验", () => {
 
     const tooMany = makeResponse();
     findHandler(router, "post", "/api/chat/message")(
-      { body: { text: "x", images: new Array(5).fill({ mimeType: "image/png", dataUrl: "data:image/png;base64,AA" }) } } as Request,
+      { body: { text: "x", clientId: "tab-a", images: new Array(5).fill({ mimeType: "image/png", dataUrl: "data:image/png;base64,AA" }) } } as Request,
       tooMany,
     );
     expect(tooMany.statusCode).toBe(400);
@@ -402,13 +405,13 @@ describe("对话路由参数校验", () => {
 
     const badMime = makeResponse();
     findHandler(router, "post", "/api/chat/message")(
-      { body: { text: "x", images: [{ mimeType: "image/svg+xml", dataUrl: "data:image/svg+xml;base64,AA" }] } } as Request,
+      { body: { text: "x", clientId: "tab-a", images: [{ mimeType: "image/svg+xml", dataUrl: "data:image/svg+xml;base64,AA" }] } } as Request,
       badMime,
     );
     expect((badMime.body as { error: { code: string } }).error.code).toBe("INVALID_ATTACHMENT");
 
     const tooLong = makeResponse();
-    findHandler(router, "post", "/api/chat/message")({ body: { text: "x".repeat(20_001) } } as Request, tooLong);
+    findHandler(router, "post", "/api/chat/message")({ body: { text: "x".repeat(20_001), clientId: "tab-a" } } as Request, tooLong);
     expect((tooLong.body as { error: { code: string } }).error.code).toBe("MESSAGE_TOO_LONG");
   });
 
@@ -430,11 +433,11 @@ describe("对话路由参数校验", () => {
     const id = chat.snapshot().pendingDialogs[0].id;
 
     const okRes = makeResponse();
-    findHandler(router, "post", "/api/chat/dialog")({ body: { id, value: true } } as Request, okRes);
+    findHandler(router, "post", "/api/chat/dialog")({ body: { id, value: true, clientId: "tab-a" } } as Request, okRes);
     expect((okRes.body as { data: { ok: boolean } }).data.ok).toBe(true);
 
     const missingRes = makeResponse();
-    findHandler(router, "post", "/api/chat/dialog")({ body: { id: "dlg-missing", value: true } } as Request, missingRes);
+    findHandler(router, "post", "/api/chat/dialog")({ body: { id: "dlg-missing", value: true, clientId: "tab-a" } } as Request, missingRes);
     expect(missingRes.statusCode).toBe(404);
   });
 });

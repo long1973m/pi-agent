@@ -36,6 +36,12 @@ export function rateLimiter(req: Request, res: Response, next: NextFunction): vo
     return;
   }
 
+  // 探索状态轮询是前端 2 秒一次的只读探针，豁免以避免长时间生成时自伤 429
+  if (req.method === "GET" && (req.path === "/explore/status" || req.path === "/api/explore/status")) {
+    next();
+    return;
+  }
+
   const now = Date.now();
 
   // 定期清理过期条目

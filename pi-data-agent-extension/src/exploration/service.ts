@@ -34,6 +34,18 @@ import type {
 
 const logger = createLogger("exploration");
 
+/** 单张卡片 SQL 的执行超时（spec 要求 10 秒）；超时中断，避免拖死共享连接 */
+const CARD_SQL_TIMEOUT_MS = 10_000;
+
+/** 看板卡片总数上限（spec 4.3-5） */
+const MAX_DASHBOARD_CARDS = 8;
+
+/** KPI 卡片数量上限（spec 4.3-5） */
+const MAX_DASHBOARD_KPI = 4;
+
+/** 状态检查时 schema 指纹的缓存时长（避免每 2 秒轮询都全量扫 schema） */
+const STATUS_FINGERPRINT_TTL_MS = 15_000;
+
 type CallLLMFn = (prompt: string, systemPrompt?: string) => Promise<string>;
 
 export interface ExploreServiceOptions {
@@ -104,6 +116,8 @@ export class ExploreService {
   private cancelRequested = false;
   private lastError?: string;
   private idleResolvers: Array<() => void> = [];
+  /** status 轮询的 schema 指纹缓存（按 engine 实例 + TTL 失效） */
+  private statusFingerprint: { engine: DuckDBEngine; fingerprint: string; at: number } | null = null;
 
   constructor(options: ExploreServiceOptions) {
     this.projectDir = options.projectDir;
@@ -148,8 +162,8 @@ export class ExploreService {
     let dashboardStatus = dashboard?.payload.status;
     if (engine && dashboard && dashboardStatus !== "error") {
       try {
-        const lite = await collectSchema(engine, { samples: false });
-        if (schemaFingerprint(lite) !== dashboard.payload.fingerprint) dashboardStatus = "stale";
+        const fingerprint = await this.cachedStatusFingerprint(engine);
+        if (fingerprint !== dashboard.payload.fingerprint) dashboardStatus = "stale";
       } catch {
         // schema 读取失败时刻保持原状态，不误报 stale
       }
@@ -176,10 +190,27 @@ export class ExploreService {
     };
   }
 
+  /** 状态轮询用的 schema 指纹（TTL 缓存；生成/重算后主动失效） */
+  private async cachedStatusFingerprint(engine: DuckDBEngine): Promise<string> {
+    const now = Date.now();
+    const cached = this.statusFingerprint;
+    if (cached && cached.engine === engine && now - cached.at < STATUS_FINGERPRINT_TTL_MS) {
+      return cached.fingerprint;
+    }
+    const lite = await collectSchema(engine, { samples: false });
+    const fingerprint = schemaFingerprint(lite);
+    this.statusFingerprint = { engine, fingerprint, at: now };
+    return fingerprint;
+  }
+
   getRelations(): RelationsView | null {
     const stored = new RelationsStore(this.projectDir).read();
     if (!stored) return null;
-    return { ...stored.payload, revision: stored.revision };
+    return {
+      ...stored.payload,
+      revision: stored.revision,
+      needsRegenerate: !stored.payload.schema,
+    };
   }
 
   async getDashboard(engine: DuckDBEngine | null): Promise<DashboardView | null> {
@@ -204,7 +235,11 @@ export class ExploreService {
     const card = stored?.payload.cards.find((item) => item.id === id);
     if (!card) throw new ExploreError("卡片不存在", 404, "CARD_NOT_FOUND");
 
-    const { result, error } = await runCardSql(card, (sql) => engine.query(sql));
+    const { result, error } = await runCardSql(
+      card,
+      (sql) => engine.query(sql, CARD_SQL_TIMEOUT_MS),
+      this.security,
+    );
     if (!result) {
       throw new ExploreError(error ?? "SQL 执行失败", 500, "CARD_QUERY_FAILED");
     }
@@ -225,7 +260,12 @@ export class ExploreService {
 
   /** 自动触发：已有看板且 schema 未变则短路 */
   async maybeGenerate(engine: DuckDBEngine | null, reason: string): Promise<void> {
-    if (!this.autoExplore || !engine || this.running) return;
+    if (!this.autoExplore || !engine) return;
+    // 单飞 + 合并：生成中再次触发只记 pending，当前轮结束后再跑一次（spec §7）
+    if (this.running) {
+      this.pending = true;
+      return;
+    }
 
     try {
       const stored = new DashboardStore(this.projectDir).read();
@@ -256,6 +296,7 @@ export class ExploreService {
     this.running = true;
     this.lastError = undefined;
     this.cancelRequested = false;
+    this.statusFingerprint = null;
 
     try {
       do {
@@ -267,6 +308,8 @@ export class ExploreService {
       logger.warn(`探索失败: ${this.lastError}`);
     } finally {
       this.running = false;
+      // 无论正常结束、取消还是异常，都清掉 pending，避免状态接口永久显示「排队中」
+      this.pending = false;
       const resolvers = this.idleResolvers;
       this.idleResolvers = [];
       for (const resolve of resolvers) resolve();
@@ -305,6 +348,8 @@ export class ExploreService {
       relations: merged.relations,
       rejectedRelations: merged.rejectedRelations,
       mermaid: buildMermaid(schema, merged.relations),
+      // 只存结构，不存样例（样例可能含业务数据）
+      schema: schema.map(({ sample: _sample, ...structure }) => structure),
     };
 
     new RelationsStore(this.projectDir).write(payload, -1);
@@ -339,16 +384,27 @@ export class ExploreService {
 
     const cards: DashboardCard[] = [];
     const rejected: Array<{ title: string; reason: string }> = [];
+    let kpiCount = 0;
 
     for (const candidate of proposal.cards) {
       if (!this.active()) return;
       const result = await validateCard(candidate, {
         security: this.security,
         tables: schema,
-        runSql: (sql) => engine.query(sql),
+        runSql: (sql) => engine.query(sql, CARD_SQL_TIMEOUT_MS),
       });
 
       if (result.ok && result.card) {
+        // spec 4.3-5：卡片总数 ≤ 8，KPI ≤ 4
+        if (cards.length >= MAX_DASHBOARD_CARDS) {
+          rejected.push({ title: candidate.title, reason: `超过卡片总数上限（${MAX_DASHBOARD_CARDS}）` });
+          continue;
+        }
+        if (result.card.type === "kpi" && kpiCount >= MAX_DASHBOARD_KPI) {
+          rejected.push({ title: candidate.title, reason: `超过 KPI 卡片上限（${MAX_DASHBOARD_KPI}）` });
+          continue;
+        }
+        if (result.card.type === "kpi") kpiCount += 1;
         cards.push({
           id: cardId(result.card.title, result.card.sql),
           title: result.card.title,
@@ -386,6 +442,7 @@ export class ExploreService {
   /** 只重算关系（不调 LLM，同步返回最新视图） */
   async regenerateRelations(engine: DuckDBEngine | null): Promise<RelationsView> {
     if (!engine) throw new ExploreError("数据库不可用，无法生成关系图", 503, "ENGINE_UNAVAILABLE");
+    this.statusFingerprint = null;
     const schema = await collectSchema(engine);
     if (schema.length === 0) throw new ExploreError("当前项目没有可探索的表", 400, "NO_TABLES");
 
@@ -415,13 +472,23 @@ export class ExploreService {
       ? [...stored.payload.rejectedRelations, { from: relation.from, to: relation.to, rejectedAt: new Date().toISOString() }]
       : stored.payload.rejectedRelations;
 
+    // 关系变化后同步重建 Mermaid：否则「复制 Mermaid」/前端渲染拿到的仍是旧图
+    const mermaid = stored.payload.schema
+      ? buildMermaid(stored.payload.schema, relations)
+      : stored.payload.mermaid;
+
     const written = new RelationsStore(this.projectDir).write({
       ...stored.payload,
       relations,
       rejectedRelations,
+      mermaid,
     }, expectedRevision);
 
-    return { ...written.payload, revision: written.revision };
+    return {
+      ...written.payload,
+      revision: written.revision,
+      needsRegenerate: !written.payload.schema,
+    };
   }
 
   // ==========================================================================
@@ -452,7 +519,7 @@ export class ExploreService {
     const schema = await collectSchema(engine, { samples: false });
     const result = await validateCard(
       { ...merged, limit: merged.limit },
-      { security: this.security, tables: schema, runSql: (sql) => engine.query(sql) },
+      { security: this.security, tables: schema, runSql: (sql) => engine.query(sql, CARD_SQL_TIMEOUT_MS) },
     );
     if (!result.ok || !result.card) {
       throw new ExploreError(result.reason ?? "卡片未通过校验", 400, "CARD_INVALID");

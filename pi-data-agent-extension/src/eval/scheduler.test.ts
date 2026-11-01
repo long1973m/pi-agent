@@ -85,6 +85,19 @@ describe("scheduler runner", () => {
     expect(readdirSync(reportsDir).some((f) => f.endsWith(".html"))).toBe(true);
   });
 
+  it("配置 callLLM 时报告包含 LLM 自动叙述", async () => {
+    const task = makeTask();
+    const deps = {
+      ...makeDeps(() => okResult()),
+      callLLM: async () => "本期渠道分布稳定，未发现异常。",
+    };
+    const res = await runScheduledTask(task, deps);
+    expect(res.reportPath && existsSync(res.reportPath)).toBe(true);
+    const html = readFileSync(res.reportPath!, "utf-8");
+    expect(html).toContain("自动叙述");
+    expect(html).toContain("本期渠道分布稳定");
+  });
+
   it("任务 SQL 非只读时整任务中止（安全红线 1，执行前再校验）", async () => {
     const task = makeTask({
       queries: [{ title: "坏查询", sql: "DELETE FROM orders" }],

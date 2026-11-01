@@ -96,12 +96,29 @@ export function createChatRouter(chat: ChatService | null): Router {
     chat.stream(req, res);
   });
 
+  /** 附件按引用读取（时间线不再携带 base64） */
+  router.get("/api/chat/attachment/:id", (req: Request, res: Response) => {
+    if (!requireChat(chat, res)) return;
+    const attachment = chat.getAttachment(String(req.params.id));
+    if (!attachment) {
+      fail(res, 404, "ATTACHMENT_NOT_FOUND", "附件不存在或已过期");
+      return;
+    }
+    res.setHeader("Content-Type", attachment.mimeType);
+    res.setHeader("Cache-Control", "no-store");
+    res.send(Buffer.from(attachment.data, "base64"));
+  });
+
   /** 发送消息 */
   router.post("/api/chat/message", (req: Request, res: Response) => {
     if (!requireChat(chat, res)) return;
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     const clientId = typeof body.clientId === "string" ? body.clientId : "";
+    if (!clientId) {
+      fail(res, 400, "CLIENT_ID_REQUIRED", "缺少 clientId");
+      return;
+    }
     if (!chat.isWritable(clientId)) {
       fail(res, 409, "LEASE_REQUIRED", "另一个标签页正在编辑对话，请在该标签页操作");
       return;
@@ -135,8 +152,18 @@ export function createChatRouter(chat: ChatService | null): Router {
   });
 
   /** 中断当前回合 */
-  router.post("/api/chat/stop", (_req: Request, res: Response) => {
+  router.post("/api/chat/stop", (req: Request, res: Response) => {
     if (!requireChat(chat, res)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const clientId = typeof body.clientId === "string" ? body.clientId : "";
+    if (!clientId) {
+      fail(res, 400, "CLIENT_ID_REQUIRED", "缺少 clientId");
+      return;
+    }
+    if (!chat.isWritable(clientId)) {
+      fail(res, 409, "LEASE_REQUIRED", "另一个标签页正在编辑对话，请在该标签页操作");
+      return;
+    }
     chat.abort()
       .then(() => res.json({ data: { stopped: true }, meta: { requestId: randomUUID() } }))
       .catch((err: unknown) => {
@@ -148,6 +175,15 @@ export function createChatRouter(chat: ChatService | null): Router {
   router.post("/api/chat/dialog", (req: Request, res: Response) => {
     if (!requireChat(chat, res)) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
+    const clientId = typeof body.clientId === "string" ? body.clientId : "";
+    if (!clientId) {
+      fail(res, 400, "CLIENT_ID_REQUIRED", "缺少 clientId");
+      return;
+    }
+    if (!chat.isWritable(clientId)) {
+      fail(res, 409, "LEASE_REQUIRED", "另一个标签页正在编辑对话，请在该标签页操作");
+      return;
+    }
     const id = typeof body.id === "string" ? body.id : "";
     if (!id) {
       fail(res, 400, "INVALID_DIALOG", "缺少对话框 id");

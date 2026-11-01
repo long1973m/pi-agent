@@ -19,13 +19,15 @@ import { statSync } from "node:fs";
 import * as XLSX from "xlsx";
 import type { ToolContext, ToolRegisterParams } from "./tool-context.js";
 import { executeWithRecovery, recoveryResultToToolResult } from "../error-recovery.js";
-import { resolveConfirmGate } from "../security.js";
+import { resolveConfirmGate, validateWrappableSql } from "../security.js";
 import { formatFileSize } from "../utils/format.js";
 
 /** export-result 参数 */
 const ExportResultParams = Type.Object({
   sql: Type.String({
-    description: "要导出的 SQL 查询语句（SELECT），结果将被导出到文件",
+    description:
+      "要导出的 SQL 查询语句（SELECT），结果将被导出到文件。字符串只允许标准单引号写法；" +
+      "E'...' 与 $$...$$ 会被安全层拒绝。",
   }),
   output_path: Type.Optional(Type.String({
     description: "导出文件路径（默认: .pi-data-agent/output/export_<timestamp>.<format>）",
@@ -91,6 +93,17 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
         };
       }
 
+      // 2.5 结构校验：SQL 会被拼进 COPY (${sql})，必须确认它是单条、括号配平的查询，
+      // 否则 `SELECT 1) TO '/tmp/evil' ...` 这类输入可闭合外层括号注入第二条语句。
+      const structureError = validateWrappableSql(args.sql);
+      if (structureError) {
+        return {
+          content: [{ type: "text", text: `Security blocked: ${structureError}` }],
+          details: { toolName: "export_result", blocked: true, reason: "unsafe_sql_structure", detail: structureError },
+        };
+      }
+      const sql = args.sql.trim().replace(/;\s*$/, "");
+
       // 3. 确定输出路径和格式
       const format = (args.format ?? "csv").toLowerCase() as "csv" | "json" | "parquet" | "xlsx";
       const validFormats = ["csv", "xlsx", "json", "parquet"];
@@ -106,12 +119,7 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
         ? resolve(args.output_path)
         : join(rt.config.outputDir, `export_${Date.now()}.${defaultExt}`);
 
-      // 确保输出目录存在
-      const outputDir = outputPath.substring(0, outputPath.lastIndexOf("/"));
-      const { mkdirSync } = await import("node:fs");
-      mkdirSync(outputDir, { recursive: true });
-
-      // 4. 路径安全检查
+      // 4. 路径安全检查（先检查再建目录：越界路径不应被 mkdirSync 创建出来）
       const pathCheck = rt.security.checkPath(outputPath);
       if (pathCheck.action === "block") {
         return {
@@ -120,8 +128,16 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
         };
       }
 
+      // 确保输出目录存在
+      const outputDir = outputPath.substring(0, outputPath.lastIndexOf("/"));
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(outputDir, { recursive: true });
+
       // 5. 确认写操作（fail-closed：无 UI 且未显式配置 autoConfirmWrite 时直接拒绝）
-      const gate = resolveConfirmGate(`Export query results to: ${outputPath}`, {
+      const confirmMessage =
+        `Export query results to: ${outputPath}\n` +
+        `SQL: ${sql.length > 200 ? `${sql.slice(0, 200)}...` : sql}`;
+      const gate = resolveConfirmGate(confirmMessage, {
         autoConfirmWrite: rt.config.autoConfirmWrite,
         hasUi: Boolean(ctx.ui),
       });
@@ -146,17 +162,17 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
       let exportSql: string;
       switch (format) {
         case "json":
-          exportSql = `COPY (${args.sql}) TO '${escapedPath}' (FORMAT JSON, ARRAY true)`;
+          exportSql = `COPY (${sql}) TO '${escapedPath}' (FORMAT JSON, ARRAY true)`;
           break;
         case "parquet":
-          exportSql = `COPY (${args.sql}) TO '${escapedPath}' (FORMAT PARQUET)`;
+          exportSql = `COPY (${sql}) TO '${escapedPath}' (FORMAT PARQUET)`;
           break;
         case "xlsx":
-          exportSql = args.sql;
+          exportSql = sql;
           break;
         case "csv":
         default:
-          exportSql = `COPY (${args.sql}) TO '${escapedPath}' (HEADER, DELIMITER ',')`;
+          exportSql = `COPY (${sql}) TO '${escapedPath}' (HEADER, DELIMITER ',')`;
           break;
       }
 
@@ -166,7 +182,7 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
 
           if (format === "xlsx") {
             // XLSX：DuckDB COPY TO 不支持该格式，查询结果集后组装 workbook 写出
-            const queryResult = await rt.engine!.query(args.sql);
+            const queryResult = await rt.engine!.query(sql);
             const workbook = XLSX.utils.book_new();
             const dataSheet = XLSX.utils.aoa_to_sheet([
               queryResult.columns.map((c) => c.name),
@@ -183,7 +199,7 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
             await rt.engine!.exec(exportSql);
 
             // 获取行数
-            const countSql = `SELECT COUNT(*) FROM (${args.sql}) AS _count_sub`;
+            const countSql = `SELECT COUNT(*) FROM (${sql}) AS _count_sub`;
             const countResult = await rt.engine!.query(countSql);
             rowCount = Number(countResult.rows[0]?.[0] ?? 0);
           }

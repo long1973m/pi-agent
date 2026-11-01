@@ -371,7 +371,12 @@ export class QueryMemoryManager {
   // ==========================================================================
 
   private save(): void {
-    this.persistence.saveQueryMemory(this.memory, "project");
+    // 查询记忆是附带遥测：写盘失败只告警，不能让已经成功的查询变成失败
+    try {
+      this.persistence.saveQueryMemory(this.memory, "project");
+    } catch (err) {
+      console.warn("[QueryMemory] Failed to persist memory:", err);
+    }
   }
 
   /** 获取当前记忆状态（调试用） */

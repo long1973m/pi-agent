@@ -13,13 +13,23 @@
 import { join } from "node:path";
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { isSelectOnlySql } from "../hooks/verified-queries.js";
+import type { SecurityChecker } from "../security.js";
 import type { ScheduledTask } from "./task-store.js";
 
 /** 执行核心依赖（engine 结构子集；headless 与工具运行时都满足） */
 export interface SchedulerRunDeps {
-  engine: { executeQueryWithLimit(sql: string): Promise<SchedulerQueryResult> };
+  engine: { executeQueryWithLimit(sql: string, timeoutMs?: number): Promise<SchedulerQueryResult> };
   reportsDir: string;
   runsDir: string;
+  /**
+   * 安全层（用于执行前 SQL 路径/SQL 分类检查）。
+   *
+   * 缺省时退化为只读校验（仅供单测等无安全配置场景）；生产入口（run-report、
+   * schedule_report run_now）必须传入，否则定时 SQL 可绕过文件路径白名单。
+   */
+  security?: SecurityChecker;
+  /** 单条查询超时（毫秒）；缺省不设超时（仅测试场景） */
+  queryTimeoutMs?: number;
   /** 可选 LLM 叙事（headless 由 env 配置；缺失时报告只含确定性汇总） */
   callLLM?: (prompt: string, systemPrompt?: string) => Promise<string>;
 }
@@ -50,7 +60,7 @@ export interface QueryRunResult {
 export interface TaskRunResult {
   taskId: string;
   ok: boolean;
-  skipped?: "quiet-period";
+  skipped?: "quiet-period" | "disabled";
   reportPath?: string;
   error?: string;
   queryResults: QueryRunResult[];
@@ -70,6 +80,11 @@ export async function runScheduledTask(
 ): Promise<TaskRunResult> {
   const ranAt = new Date().toISOString();
 
+  // 暂停任务不再自动执行（force 为手动覆盖，如 run_now）
+  if (!opts?.force && !task.enabled) {
+    return { taskId: task.id, ok: true, skipped: "disabled", queryResults: [], ranAt };
+  }
+
   // 静默期（SR-2）；run_now 等手动触发走 force 跳过
   if (!opts?.force && task.lastRunAt && task.minIntervalMinutes > 0) {
     const elapsedMs = Date.now() - new Date(task.lastRunAt).getTime();
@@ -78,10 +93,21 @@ export async function runScheduledTask(
     }
   }
 
-  // 安全红线 1：执行前逐条 SELECT-only 再校验（入库后文件可能被手改）
+  // 安全红线 1：执行前逐条校验（入库后文件可能被手改）
+  // - 有安全层：必须通过完整 checkSql（含 SQL 内嵌文件路径白名单），且只允许 allow
+  // - 无安全层（仅单测）：退化为 SELECT-only 校验
   for (const q of task.queries) {
-    if (!isSelectOnlySql(q.sql)) {
-      const error = `安全拦截：任务「${task.name}」查询「${q.title}」非只读 SQL，整任务中止执行`;
+    let violation: string | null = null;
+    if (deps.security) {
+      const check = deps.security.checkSql(q.sql);
+      if (check.action !== "allow") {
+        violation = check.reason ?? check.confirmMessage ?? "SQL 未通过安全校验";
+      }
+    } else if (!isSelectOnlySql(q.sql)) {
+      violation = "非 SELECT-only SQL";
+    }
+    if (violation) {
+      const error = `安全拦截：任务「${task.name}」查询「${q.title}」未通过校验（${violation}），整任务中止执行`;
       return await finishRun(task, deps, { taskId: task.id, ok: false, error, queryResults: [], ranAt }, null);
     }
   }
@@ -89,7 +115,7 @@ export async function runScheduledTask(
   const queryResults: QueryRunResult[] = [];
   for (const q of task.queries) {
     try {
-      const result = await deps.engine.executeQueryWithLimit(q.sql);
+      const result = await deps.engine.executeQueryWithLimit(q.sql, deps.queryTimeoutMs);
       queryResults.push({
         title: q.title,
         sql: q.sql,
@@ -130,7 +156,7 @@ export async function runScheduledTask(
     previous = null;
   }
 
-  const html = renderSchedulerReport(task, runResult, previous);
+  const html = renderSchedulerReport(task, runResult, previous, await buildNarrative(task, runResult, deps.callLLM));
   mkdirSync(deps.reportsDir, { recursive: true });
   const safeStamp = ranAt.replace(/[:.]/g, "-");
   const reportPath = join(deps.reportsDir, `sched-${task.id}-${safeStamp}.html`);
@@ -174,8 +200,40 @@ function finishRun(
   return result;
 }
 
+/**
+ * 可选 LLM 叙述：只基于确定性结果的行数/标题，禁止重算或编造数字。
+ * 未配置 callLLM 或调用失败时返回 undefined，报告仍只含确定性汇总。
+ */
+async function buildNarrative(
+  task: ScheduledTask,
+  run: TaskRunResult,
+  callLLM?: (prompt: string, systemPrompt?: string) => Promise<string>,
+): Promise<string | undefined> {
+  if (!callLLM) return undefined;
+  const summary = run.queryResults
+    .map((r) => `- ${r.title}: ${r.ok ? `行数 ${r.rowCount ?? "未知"}${r.truncated ? "（结果已截断）" : ""}` : "执行失败"}`)
+    .join("\n");
+  try {
+    const text = await callLLM(
+      `定时任务「${task.name}」本期查询结果摘要：\n${summary}\n\n` +
+      `请用 2-3 句中文概述本期结果。只能引用上面的标题与行数，不要重新计算、不要编造数字。`,
+      "你是数据报告叙述助手。只做文字叙述，不做数字计算，不编造未提供的数据。"
+    );
+    const cleaned = text.trim();
+    return cleaned ? cleaned.slice(0, 500) : undefined;
+  } catch (err) {
+    console.warn(`[scheduler] LLM 叙述失败（忽略）: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
+}
+
 /** 报告 HTML：四段式可信链路（口径来源 → SQL → 数字溯源 → 局限）+ 逐期对比（SR-3） */
-function renderSchedulerReport(task: ScheduledTask, run: TaskRunResult, previous: RunRecord | null): string {
+function renderSchedulerReport(
+  task: ScheduledTask,
+  run: TaskRunResult,
+  previous: RunRecord | null,
+  narrative?: string,
+): string {
   const esc = (s: unknown): string =>
     String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -229,6 +287,10 @@ function renderSchedulerReport(task: ScheduledTask, run: TaskRunResult, previous
   <strong>局限</strong>
   <div class="meta">数据为任务定义时点的 SQL 直查结果；表结构/口径变化后请更新任务 SQL。LLM 未参与数字计算，仅可能参与叙述。</div>
 </div>
+${narrative ? `<div class="trust">
+  <strong>自动叙述</strong>
+  <div class="meta">${esc(narrative)}</div>
+</div>` : ""}
 ${sections}
 </body>
 </html>`;

@@ -56,6 +56,8 @@ interface PoolEntry {
   engine: DuckDBEngine;
   lastUsedAt: number;
   timer: NodeJS.Timeout;
+  /** 在途请求数：>0 时不能关闭 engine（否则会掐断正在跑的查询） */
+  inUse: number;
 }
 
 /**
@@ -68,6 +70,10 @@ export class ProjectEnginePool {
   private current: PoolEntry | null = null;
   private opening: Promise<PoolEntry | null> | null = null;
   private openingId: string | null = null;
+  /** acquire 串行队列（见 acquire 注释） */
+  private acquireQueue: Promise<void> = Promise.resolve();
+  /** 已换下但仍有在途请求的 engine，最后一个 release 时关闭 */
+  private retired = new Set<PoolEntry>();
 
   constructor(
     private readonly activeProjectId: string,
@@ -78,10 +84,25 @@ export class ProjectEnginePool {
   /**
    * 获取某项目的 engine。
    *
+   * 所有 acquire 串行执行：并发请求不同项目时，若两个请求都走「换项目」分支，
+   * 后完成的会覆盖 this.current，先打开的 engine 变成孤儿（空闲回调也不会关闭它），
+   * DuckDB 文件锁一直留到进程退出。串行化保证同一时刻只有一个换项目事务。
+   *
    * - 活跃项目 → 直接返回运行时 engine（不归池管，不关闭）
    * - 非活跃项目 → 池内命中则复用，否则独占打开
    */
   async acquire(project: ProjectRecord): Promise<{
+    engine: DuckDBEngine | null;
+    degraded?: DegradedReason;
+    degradedMessage?: string;
+  }> {
+    const run = () => this.acquireInner(project);
+    const result = this.acquireQueue.then(run, run);
+    this.acquireQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  private async acquireInner(project: ProjectRecord): Promise<{
     engine: DuckDBEngine | null;
     degraded?: DegradedReason;
     degradedMessage?: string;
@@ -113,8 +134,17 @@ export class ProjectEnginePool {
     // 池内命中：同一项目直接复用并续期
     if (this.current && this.current.projectId === project.id) {
       this.current.lastUsedAt = Date.now();
+      this.current.inUse += 1;
       this.resetTimer(this.current);
       return { engine: this.current.engine };
+    }
+
+    // 已换下但还有在途请求的同一项目：复用旧 engine，避免同库开出第二个实例
+    const retiredEntry = [...this.retired].find((entry) => entry.projectId === project.id);
+    if (retiredEntry) {
+      retiredEntry.inUse += 1;
+      retiredEntry.lastUsedAt = Date.now();
+      return { engine: retiredEntry.engine };
     }
 
     // 同一项目的并发打开合并为一次
@@ -123,6 +153,7 @@ export class ProjectEnginePool {
       if (!entry) {
         return { engine: null, degraded: "init-failed", degradedMessage: "打开该项目数据库失败" };
       }
+      entry.inUse += 1;
       return { engine: entry.engine };
     }
 
@@ -142,11 +173,41 @@ export class ProjectEnginePool {
         };
       }
       this.current = entry;
+      entry.inUse += 1;
       return { engine: entry.engine };
     } finally {
       this.opening = null;
       this.openingId = null;
     }
+  }
+
+  /** 请求结束时释放一次在途引用（由中间件在 response finish/close 时调用） */
+  release(projectId: string): void {
+    const entry = this.findInUseEntry(projectId);
+    if (!entry) return;
+    entry.inUse = Math.max(0, entry.inUse - 1);
+    if (entry.inUse > 0) return;
+    if (this.current === entry) {
+      // 当前条目已无在途请求，交由空闲计时器正常关闭（不在这里强制关）
+      return;
+    }
+    if (this.retired.has(entry)) {
+      this.retired.delete(entry);
+      clearTimeout(entry.timer);
+      void entry.engine.close().catch((err) => {
+        logger.warn(`关闭退役项目 engine 失败: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+  }
+
+  private findInUseEntry(projectId: string): PoolEntry | null {
+    if (this.current && this.current.projectId === projectId && this.current.inUse > 0) {
+      return this.current;
+    }
+    for (const entry of this.retired) {
+      if (entry.projectId === projectId && entry.inUse > 0) return entry;
+    }
+    return null;
   }
 
   /** 关闭当前池内 engine（幂等） */
@@ -160,6 +221,11 @@ export class ProjectEnginePool {
     const entry = this.current;
     this.current = null;
     clearTimeout(entry.timer);
+    if (entry.inUse > 0) {
+      // 还有请求在跑：先退役，等最后一个 release 再真正 close
+      this.retired.add(entry);
+      return;
+    }
     try {
       await entry.engine.close();
     } catch (err) {
@@ -169,14 +235,17 @@ export class ProjectEnginePool {
 
   /** 关闭全部（Dashboard 停止时调用） */
   async dispose(): Promise<void> {
-    if (!this.current) return;
-    const entry = this.current;
+    const entries = [...this.retired];
+    if (this.current) entries.push(this.current);
     this.current = null;
-    clearTimeout(entry.timer);
-    try {
-      await entry.engine.close();
-    } catch {
-      // 停止时不阻断
+    this.retired.clear();
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      try {
+        await entry.engine.close();
+      } catch {
+        // 停止时不阻断
+      }
     }
   }
 
@@ -218,6 +287,7 @@ export class ProjectEnginePool {
       projectId: project.id,
       engine,
       lastUsedAt: Date.now(),
+      inUse: 0,
       timer: setTimeout(() => undefined, this.idleMs),
     };
     this.resetTimer(entry);
@@ -227,10 +297,14 @@ export class ProjectEnginePool {
   private resetTimer(entry: PoolEntry): void {
     clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
-      if (this.current === entry) {
-        logger.debug(`项目 ${entry.projectId} engine 空闲超时，关闭`);
-        this.closeCurrent();
+      if (this.current !== entry) return;
+      if (entry.inUse > 0) {
+        // 仍有在途请求：推迟关闭，等 release 后再由空闲计时器处理
+        this.resetTimer(entry);
+        return;
       }
+      logger.debug(`项目 ${entry.projectId} engine 空闲超时，关闭`);
+      this.closeCurrent();
     }, this.idleMs);
     // 不阻止进程退出
     entry.timer.unref?.();

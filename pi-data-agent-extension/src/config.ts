@@ -43,6 +43,8 @@ export interface AppConfig {
   dbAllowedHosts: string[];
   /** v0.12 M-1: 远程查询超时（毫秒），传给 mysql_query_timeout_max_ms；夹紧 5_000 ~ 600_000 */
   dbQueryTimeoutMs: number;
+  /** 本地 DuckDB 查询/写操作超时（毫秒），与远程超时解耦；夹紧 1_000 ~ 600_000 */
+  localQueryTimeoutMs: number;
   /** v0.14 RM-1: 单次远程表物化的行数硬熔断；非正整数回落默认值 */
   dbMaxMaterializeRows: number;
   /** v0.13 L2-1: query_data 语义附注开关（默认开）；噪音逃生阀，见 hooks/l2-injection.ts */
@@ -72,6 +74,7 @@ function createDefaults(cwd: string): AppConfig {
     debug: false,
     dbAllowedHosts: [],
     dbQueryTimeoutMs: 300000,
+    localQueryTimeoutMs: 300_000,
     dbMaxMaterializeRows: 500_000,
     l2InjectionEnabled: true,
     maxVerifiedQueries: 200,
@@ -92,6 +95,7 @@ const ENV_MAP: Record<string, keyof AppConfig> = {
   PI_DATA_AGENT_DEBUG: "debug",
   PI_DATA_AGENT_DB_ALLOWED_HOSTS: "dbAllowedHosts",
   PI_DATA_AGENT_DB_QUERY_TIMEOUT_MS: "dbQueryTimeoutMs",
+  PI_DATA_AGENT_QUERY_TIMEOUT_MS: "localQueryTimeoutMs",
   PI_DATA_AGENT_DB_MAX_MATERIALIZE_ROWS: "dbMaxMaterializeRows",
   PI_DATA_AGENT_L2_INJECTION: "l2InjectionEnabled",
   PI_DATA_AGENT_MAX_VERIFIED_QUERIES: "maxVerifiedQueries",
@@ -140,6 +144,9 @@ function readFromEnv(): Partial<AppConfig> {
       case "dbQueryTimeoutMs":
         result.dbQueryTimeoutMs = parseInt(value, 10);
         break;
+      case "localQueryTimeoutMs":
+        result.localQueryTimeoutMs = parseInt(value, 10);
+        break;
       case "dbMaxMaterializeRows":
         result.dbMaxMaterializeRows = parseInt(value, 10);
         break;
@@ -186,6 +193,35 @@ function readFromProjectConfig(cwd: string): Partial<AppConfig> {
   }
 }
 
+/** 宽松布尔解析：兼容 config.json 里的 "true"/"false" 字符串写法 */
+function coerceBoolean(value: unknown, fallback: boolean): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const s = value.trim().toLowerCase();
+    if (["true", "1", "yes", "on"].includes(s)) return true;
+    if (["false", "0", "no", "off"].includes(s)) return false;
+  }
+  return fallback;
+}
+
+/** 宽松字符串数组解析：兼容 config.json 里写成单个 `"host:3306"` 的情况 */
+function coerceStringArray(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  if (typeof value === "string") {
+    return value
+      .split(/[;,\n]/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
 /** 加载配置（优先级：调用方覆盖 > 环境变量 > 项目配置 > 默认值） */
 export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
   const envConfig = readFromEnv();
@@ -205,7 +241,7 @@ export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
   };
 
   // allowedPaths 下方的 map 已创建副本；主机白名单也不能与调用方共享引用。
-  merged.dbAllowedHosts = [...merged.dbAllowedHosts];
+  merged.dbAllowedHosts = coerceStringArray(merged.dbAllowedHosts);
 
   // 确保路径是绝对路径
   merged.cwd = resolve(merged.cwd);
@@ -216,9 +252,19 @@ export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
   merged.outputDir = resolve(merged.cwd, merged.outputDir);
   merged.uploadsDir = resolve(merged.cwd, merged.uploadsDir);
 
+  // config.json 里写成字符串 "false" 时 JSON.parse 得到真值字符串，会被误判为开启自动确认。
+  // 这里显式按字符串语义解析，避免静默放行写操作。
+  merged.autoConfirmWrite = coerceBoolean(merged.autoConfirmWrite, false);
+  merged.autoExplore = coerceBoolean(merged.autoExplore, true);
+  merged.l2InjectionEnabled = coerceBoolean(merged.l2InjectionEnabled, true);
+
   // v0.12 M-1: 远程查询超时夹紧（5 秒 ~ 10 分钟）
   if (!Number.isFinite(merged.dbQueryTimeoutMs)) merged.dbQueryTimeoutMs = 300000;
   merged.dbQueryTimeoutMs = Math.min(600_000, Math.max(5_000, Math.round(merged.dbQueryTimeoutMs)));
+
+  // 本地查询超时与远程解耦（默认 300 秒，1 秒 ~ 10 分钟）
+  if (!Number.isFinite(merged.localQueryTimeoutMs)) merged.localQueryTimeoutMs = 300_000;
+  merged.localQueryTimeoutMs = Math.min(600_000, Math.max(1_000, Math.round(merged.localQueryTimeoutMs)));
 
   // v0.14 RM-1: 物化行数熔断（非正整数/非有限数回落默认 500_000）
   if (!Number.isFinite(merged.dbMaxMaterializeRows) || merged.dbMaxMaterializeRows <= 0) {

@@ -16,7 +16,8 @@
  * - 删改 → 强制确认
  */
 
-import { resolve, normalize } from "node:path";
+import { resolve, normalize, dirname, basename, join } from "node:path";
+import { realpathSync } from "node:fs";
 import type { SecurityConfig, SecurityCheckResult, SecurityAction } from "./types.js";
 
 /** SQL 操作分类 */
@@ -63,6 +64,467 @@ export function resolveConfirmGate(
   };
 }
 
+/**
+ * 解析路径的真实位置（跟随符号链接）。
+ *
+ * - 目标存在 → realpath
+ * - 目标不存在（如导出文件尚未创建）→ 逐级向上找到最近存在的父目录，realpath 后再拼回剩余段
+ * - 连根目录都无法解析 → 返回 null（调用方按 fail-closed 处理）
+ */
+export function resolveRealPath(filePath: string): string | null {
+  let current = normalize(resolve(filePath));
+  const tail: string[] = [];
+  while (true) {
+    try {
+      return normalize(join(realpathSync(current), ...tail));
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return null;
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * SQL 词法扫描结果
+ *
+ * - code：与原 SQL 等长的「代码骨架」——注释与字符串/标识符内容全部替换为空格，
+ *   用于关键词、读写分类、ATTACH 与括号结构判断
+ * - literals：真实的字符串字面量（含位置），用于文件路径白名单检查
+ */
+interface SqlLiteral {
+  /** 字面量内容（已还原 '' 转义） */
+  value: string;
+  /** 在原 SQL 中的起始偏移（含引号） */
+  start: number;
+  /** 在原 SQL 中的结束偏移（不含尾部引号之后的位置） */
+  end: number;
+}
+
+/** 带引号的标识符（双引号 / 反引号），含还原后的内容与位置 */
+interface SqlIdentifierToken {
+  value: string;
+  start: number;
+  end: number;
+}
+
+interface SqlLexResult {
+  code: string;
+  literals: SqlLiteral[];
+  /** 带引号的标识符：`"read_csv"(...)` 这类函数名不能从被 mask 的 code 里消失 */
+  quotedIdentifiers: SqlIdentifierToken[];
+  /** 无法安全归一化的语法形式（E'...'、dollar-quoted 字符串），命中即 block */
+  forbidden: string[];
+}
+
+/**
+ * 单遍扫描 SQL，同时产出「代码骨架」与字符串字面量。
+ *
+ * 为什么必须单遍：旧实现先删 `--`/`/* *\/` 注释、再处理字符串，字符串里出现的
+ * `'--'` 会被误当作注释起点，把它后面的语句从安全扫描里整段隐藏掉
+ * （`SELECT '--'; ATTACH DATABASE ...` 可绕过 ATTACH 拦截）。
+ *
+ * 骨架保留字符串的起止引号、清空其内容——这样既不会让字面量内容参与关键词判断，
+ * 又能让「找函数第一个参数区间」时不会把整个字面量当成空白跳过。
+ *
+ * 支持的词法单元：
+ * - 单引号字符串（'' 转义）
+ * - 双引号 / 反引号标识符（内容不参与关键词判断，但作为一等 token 记录）
+ * - 行注释 `--` 到行尾、块注释 `/* ... *\/`
+ * - Dollar-quoted 字符串 `$tag$ ... $tag$`（记录并标记为 forbidden）
+ * - E'...' 前缀转义字符串（记录并标记为 forbidden）
+ */
+function lexSql(sql: string): SqlLexResult {
+  const codeChars = sql.split("");
+  const literals: SqlLiteral[] = [];
+  const quotedIdentifiers: SqlIdentifierToken[] = [];
+  const forbidden: string[] = [];
+  const n = sql.length;
+  const mask = (from: number, to: number): void => {
+    for (let k = Math.max(0, from); k < Math.min(n, to); k++) {
+      if (codeChars[k] !== "\n" && codeChars[k] !== "\r") codeChars[k] = " ";
+    }
+  };
+  let i = 0;
+  while (i < n) {
+    const ch = sql[i];
+
+    // 行注释（此时字符串已在本循环中先被识别，所以字符串内的 -- 不会走到这里）
+    if (ch === "-" && sql[i + 1] === "-") {
+      const start = i;
+      i += 2;
+      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i++;
+      mask(start, i);
+      continue;
+    }
+
+    // 块注释
+    if (ch === "/" && sql[i + 1] === "*") {
+      const start = i;
+      i += 2;
+      while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
+      i = Math.min(n, i + 2);
+      mask(start, i);
+      continue;
+    }
+
+    // 单引号字符串
+    if (ch === "'") {
+      const start = i;
+      i++;
+      let value = "";
+      let closed = false;
+      while (i < n) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            value += "'";
+            i += 2;
+            continue;
+          }
+          i++;
+          closed = true;
+          break;
+        }
+        value += sql[i];
+        i++;
+      }
+      literals.push({ value, start, end: i });
+      // 保留起止引号，只清空内容
+      mask(start + 1, closed ? i - 1 : n);
+      continue;
+    }
+
+    // 双引号 / 反引号标识符：内容同样置空，但保留 token 供函数名识别
+    if (ch === '"' || ch === "`") {
+      const quote = ch;
+      const start = i;
+      i++;
+      let value = "";
+      let closed = false;
+      while (i < n) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            value += quote;
+            i += 2;
+            continue;
+          }
+          i++;
+          closed = true;
+          break;
+        }
+        value += sql[i];
+        i++;
+      }
+      quotedIdentifiers.push({ value, start, end: i });
+      // 引号本身保留，内容置空；带引号的函数名由 quotedIdentifiers + 后续 `(` 判断
+      mask(start + 1, closed ? i - 1 : n);
+      continue;
+    }
+
+    // Dollar-quoted 字符串（$tag$ ... $tag$）
+    if (ch === "$") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      if (m) {
+        const delim = m[0];
+        const contentStart = i + delim.length;
+        const close = sql.indexOf(delim, contentStart);
+        if (close !== -1) {
+          const end = close + delim.length;
+          literals.push({ value: sql.slice(contentStart, close), start: i, end });
+          // 整个 dollar-quoted 单元置空（分隔符里的 tag 也不应参与关键词判断）
+          mask(i, end);
+          i = end;
+        } else {
+          // 未闭合同样拒绝（fail-closed）
+          mask(i, n);
+          i = n;
+        }
+        forbidden.push(
+          "SQL 中不允许使用 dollar-quoted 字符串（$$...$$ / $tag$...$tag$），" +
+            "该形式可作为文件表引用且无法可靠归一化路径。请改用标准单引号字符串。"
+        );
+        continue;
+      }
+    }
+
+    // E'...' 前缀转义字符串：DuckDB 支持，且可直接作为文件表引用；
+    // 其 \xNN 等转义无法在词法层还原为真实路径，一律拒绝。
+    // 必须确认 E 是独立 token（`LIKE'x'` 这类关键字尾部紧邻引号不应误伤）。
+    if (ch === "E" || ch === "e") {
+      const prevIsWord = i > 0 && /[A-Za-z0-9_]/.test(sql[i - 1]);
+      if (!prevIsWord && sql[i + 1] === "'") {
+        forbidden.push(
+          "SQL 中不允许使用 E'...' 转义字符串，该形式可作为文件表引用且转义内容无法可靠校验。" +
+            "请改用标准单引号字符串。"
+        );
+      }
+    }
+
+    i++;
+  }
+
+  return { code: codeChars.join(""), literals, quotedIdentifiers, forbidden };
+}
+
+/** 取函数调用的第一个顶层参数区间（不含逗号/右括号） */
+function firstArgumentSpan(code: string, openParenIndex: number): { start: number; end: number } {
+  let i = openParenIndex + 1;
+  while (i < code.length && /\s/.test(code[i])) i++;
+  const start = i;
+  let depth = 0;
+  for (; i < code.length; i++) {
+    const c = code[i];
+    if (c === "(" || c === "[") depth++;
+    else if (c === ")" || c === "]") {
+      if (depth === 0) return { start, end: i };
+      depth--;
+    } else if (c === "," && depth === 0) {
+      return { start, end: i };
+    }
+  }
+  return { start, end: code.length };
+}
+
+/** 去掉整体包裹的括号：`(('x'))` → `'x'`；`(a) || (b)` 不会被误剥 */
+function stripOuterParens(text: string): string {
+  let s = text.trim();
+  while (s.startsWith("(") && s.endsWith(")")) {
+    let depth = 0;
+    let wraps = true;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === "(") depth++;
+      else if (s[i] === ")") {
+        depth--;
+        if (depth === 0 && i < s.length - 1) {
+          wraps = false;
+          break;
+        }
+      }
+    }
+    if (!wraps) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+/** 结束 FROM 子句的关键词 */
+const FROM_END_KEYWORDS = new Set([
+  "WHERE", "GROUP", "ORDER", "HAVING", "QUALIFY", "LIMIT", "OFFSET",
+  "WINDOW", "SAMPLE", "UNION", "EXCEPT", "INTERSECT", "RETURNING",
+]);
+
+/** 表函数调用（由 FROM 位置扫描发现） */
+interface TableFunctionCall {
+  name: string;
+  openParen: number;
+}
+
+interface TableItemScan {
+  literals: SqlLiteral[];
+  functions: TableFunctionCall[];
+}
+
+/** 已知的文件读取函数（首参必须是纯字面量/字面量列表） */
+const FILE_FUNCTION_RE =
+  /^(?:READ_[A-Z0-9_]+|(?:[A-Z0-9_]+)_SCAN|GLOB|SNIFF_CSV|PARQUET_[A-Z0-9_]+|ST_READ[A-Z0-9_]*)$/;
+
+/**
+ * 非文件类表函数放行名单。
+ *
+ * 通用表函数检查会对「像路径的参数」做白名单校验，但 UNNEST / json_each 等
+ * 接收的是列表或 JSON 文本，`UNNEST(['/etc/hosts'])` 只是遍历字符串，不读文件。
+ *
+ * 注意：`QUERY_TABLE` 不能放行——DuckDB 对不存在的表名会触发 replacement scan，
+ * `query_table('/tmpx.csv')` 等同读文件，必须走通用路径检查。
+ */
+const NON_FILE_TABLE_FUNCTIONS = new Set([
+  "UNNEST", "JSON_EACH", "JSON_TREE", "RANGE", "GENERATE_SERIES",
+  "STRING_SPLIT", "FLATTEN",
+]);
+
+/**
+ * 会触发 DuckDB replacement scan 的表函数：参数既可能是表名，也可能是文件路径。
+ * 不能放行，必须按路径参数做白名单检查（见 QUERY_TABLE 的说明）。
+ */
+const REPLACEMENT_SCAN_FUNCTIONS = new Set(["QUERY_TABLE"]);
+
+/**
+ * 本地的文件格式 _SCAN 函数（首参是文件路径）。
+ * 其余未知的 `*_SCAN`（例如 mongodb_scan）按远程连接串处理（fail-closed）。
+ */
+const LOCAL_FILE_SCAN_FUNCTIONS = new Set([
+  "PARQUET_SCAN", "CSV_SCAN", "JSON_SCAN", "SQLITE_SCAN",
+  "DELTA_SCAN", "ICEBERG_SCAN", "DUCKLAKE_SCAN", "AVRO_SCAN",
+]);
+
+/**
+ * 远程数据库表函数：`_SCAN` / `_ATTACH` 的首参是连接串，`_QUERY` / `_EXECUTE`
+ * 是已 attach 数据库上的远程执行入口，全部只能出现在工具实现层。
+ */
+const REMOTE_TABLE_FUNCTION_RE =
+  /^(POSTGRES|MYSQL|MARIADB|MONGODB|MSSQL|SQLSERVER|ORACLE|CLICKHOUSE|SNOWFLAKE|BIGQUERY|REDIS|MONGO|DB2|TRINO)_(SCAN|ATTACH|QUERY|EXECUTE)[A-Z0-9_]*$/;
+
+/** 远程扫描函数未显式写 port 时的默认端口（仅用于白名单匹配） */
+const REMOTE_SCAN_DEFAULT_PORTS: Record<string, number> = {
+  POSTGRES: 5432,
+  MYSQL: 3306,
+  MARIADB: 3306,
+  MSSQL: 1433,
+  SQLSERVER: 1433,
+  ORACLE: 1521,
+  CLICKHOUSE: 8123,
+  SNOWFLAKE: 443,
+  BIGQUERY: 443,
+  REDIS: 6379,
+  MONGO: 27017,
+  MONGODB: 27017,
+  DB2: 50000,
+  TRINO: 8080,
+};
+
+/**
+ * 扫描 FROM / JOIN / 逗号表项位置：收集文件简写字面量，以及出现在表项位置的函数调用。
+ *
+ * DuckDB 允许 `FROM 'file.csv'`、`FROM t, 'file.csv'`、`x JOIN 'file.csv'` 这类
+ * 文件简写，只看「紧跟 FROM 的第一个字面量」会漏掉后两种。
+ *
+ * 用逐层括号栈维护每个深度的 FROM 上下文：遇到 FROM/JOIN 置 expectItem，
+ * 遇到表项（标识符/子查询/字面量）消费掉 expectItem，逗号重新置位，
+ * WHERE/GROUP BY 等子句关键词结束该层 FROM 上下文。
+ */
+function scanTableItems(code: string, literals: SqlLiteral[]): TableItemScan {
+  const result: TableItemScan = { literals: [], functions: [] };
+  const stack: Array<{ inFrom: boolean; expectItem: boolean }> = [
+    { inFrom: false, expectItem: false },
+  ];
+  const len = code.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = code[i];
+    const ctx = stack[stack.length - 1];
+
+    if (ch === "(") {
+      if (ctx.expectItem) ctx.expectItem = false; // 子查询/表函数已消费表项
+      stack.push({ inFrom: false, expectItem: false });
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (stack.length > 1) stack.pop();
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      if (ctx.expectItem) {
+        const literal = literals.find((item) => item.start === i);
+        if (literal) result.literals.push(literal);
+      }
+      ctx.expectItem = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      // 双引号标识符：内容已被置空，跳过引号本身即可
+      if (ctx.expectItem) ctx.expectItem = false;
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i;
+      while (j < len && /[A-Za-z0-9_]/.test(code[j])) j++;
+      const word = code.slice(i, j).toUpperCase();
+      if (word === "FROM" || word === "JOIN") {
+        ctx.inFrom = true;
+        ctx.expectItem = true;
+      } else if (FROM_END_KEYWORDS.has(word)) {
+        ctx.inFrom = false;
+        ctx.expectItem = false;
+      } else if (ctx.expectItem) {
+        ctx.expectItem = false; // 标识符表名已消费
+        // 是否紧跟 `(`（允许 schema 限定：main.read_csv(...)）
+        let k = j;
+        while (true) {
+          let t = k;
+          while (t < len && /\s/.test(code[t])) t++;
+          if (code[t] === ".") {
+            t++;
+            while (t < len && /\s/.test(code[t])) t++;
+            let u = t;
+            while (u < len && /[A-Za-z0-9_]/.test(code[u])) u++;
+            if (u > t) {
+              k = u;
+              continue;
+            }
+          }
+          k = t;
+          break;
+        }
+        if (code[k] === "(") {
+          const qualified = code.slice(i, k).trim();
+          result.functions.push({
+            name: qualified.split(".").pop()!.trim().toUpperCase(),
+            openParen: k,
+          });
+        }
+      }
+      i = j;
+      continue;
+    }
+    if (ch === ",") {
+      if (ctx.inFrom) ctx.expectItem = true;
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return result;
+}
+
+/** 是否像远程 URL（httpfs 等扩展会真的发起网络读取） */
+function isRemoteUrl(value: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value.trim());
+}
+
+/** 通用表函数的路径参数：只对绝对路径 / 含 .. / URL 做检查（避免误伤 json_each 等） */
+function looksLikePathArg(value: string): boolean {
+  const v = value.trim();
+  if (!v) return false;
+  return v.startsWith("/") || v.startsWith("~") || v.includes("..") || isRemoteUrl(v);
+}
+
+/**
+ * 校验一段 SQL 能否安全地作为子查询被包裹（`SELECT * FROM (${sql}) ...`）。
+ *
+ * 返回 null 表示安全；否则返回拒绝原因。
+ *
+ * 背景：export_result / 看板卡片会把用户 SQL 拼进 `COPY (...)` 或 `SELECT * FROM (...)`。
+ * 形如 `SELECT 1) TO '/tmp/x' (FORMAT CSV); --` 的输入能闭合外层括号并注入第二条语句，
+ * 且因为它以 SELECT 开头，只读分类检查会放行。这里在拼接前统一做结构校验：
+ * - 字符串字面量/注释之外不允许出现 `;`（多语句）
+ * - 括号必须配平且不出现提前闭合
+ */
+export function validateWrappableSql(sql: string): string | null {
+  const { code } = lexSql(sql);
+  const skeleton = code.trim().replace(/;\s*$/, "");
+
+  if (skeleton.includes(";")) {
+    return "SQL 中包含多条语句（;），不能作为子查询使用";
+  }
+
+  let depth = 0;
+  for (const ch of skeleton) {
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return "SQL 括号提前闭合，疑似注入";
+    }
+  }
+  if (depth !== 0) return "SQL 括号不匹配，疑似注入";
+  return null;
+}
+
 // ==========================================================================
 // 凭据脱敏（v0.12 M-6）
 // ==========================================================================
@@ -87,6 +549,8 @@ export function redactCredentials(text: string): string {
       /(password\s*[=:]\s*)('(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s,;)\]]+)/gi,
       "$1***"
     )
+    // PASSWORD 'xxx'（CREATE SECRET 等无 =/: 的写法）
+    .replace(/\b(PASSWORD\s*)('(?:[^']|'')*'|"(?:[^"]|"")*")/gi, "$1***")
     // PWD xxx（env 风格）
     .replace(/\b(PWD\s+)([^\s,;)\]]+)/gi, "$1***")
     // IDENTIFIED BY xxx
@@ -128,31 +592,45 @@ export class SecurityChecker {
    *
    * 逻辑：
    * 1. 解析为绝对路径并规范化（消除 .. 和 .）
-   * 2. 检查是否在任一 allowedPaths 前缀下
-   * 3. blockOutOfBoundsPath=true 时直接拦截，否则要求确认
+   * 2. 跟随符号链接取真实路径（白名单内的软链不能指向白名单外）
+   * 3. 真实路径与白名单（含白名单目录自身的真实路径）比较
+   * 4. blockOutOfBoundsPath=true 时直接拦截，否则要求确认
+   *
+   * 无法解析真实路径时按 fail-closed 处理（block），避免绕过。
    */
   checkPath(filePath: string): SecurityCheckResult {
+    // 相对路径必须与 DuckDB / Node fs 的实际语义一致：按进程 cwd 解析。
+    // 不能用 dbPath 所在目录（home_directory 只影响 ~ 与扩展目录，不影响相对文件路径），
+    // 否则 `../x` 会出现「校验在内、实际在外」的错位。
     const absPath = normalize(resolve(filePath));
-    const normalizedAllowed = this.config.allowedPaths.map((p: string) => normalize(resolve(p)));
+    const realPath = resolveRealPath(absPath);
 
-    const isAllowed = normalizedAllowed.some((allowed: string) =>
-      absPath === allowed || absPath.startsWith(allowed + "/")
-    );
+    const allowedVariants = new Set<string>();
+    for (const p of this.config.allowedPaths) {
+      allowedVariants.add(normalize(resolve(p)));
+      const real = resolveRealPath(p);
+      if (real) allowedVariants.add(real);
+    }
+    const matches = (target: string) =>
+      [...allowedVariants].some((allowed) => target === allowed || target.startsWith(allowed + "/"));
+
+    const isAllowed = matches(absPath) && (realPath !== null && matches(realPath));
 
     if (isAllowed) {
       return { action: "allow" };
     }
 
+    const shownPath = realPath ?? absPath;
     if (this.config.blockOutOfBoundsPath) {
       return {
         action: "block",
-        reason: `Path "${absPath}" is outside allowed directories: ${normalizedAllowed.join(", ")}`,
+        reason: `Path "${shownPath}" is outside allowed directories: ${[...allowedVariants].join(", ")}`,
       };
     }
 
     return {
       action: "confirm",
-      confirmMessage: `File "${absPath}" is outside the project directory. Allow access?`,
+      confirmMessage: `File "${shownPath}" is outside the project directory. Allow access?`,
     };
   }
 
@@ -313,32 +791,200 @@ export class SecurityChecker {
    * 返回第一条违规的原因描述；全部合规返回 null。
    */
   private findSqlPathViolation(sql: string): string | null {
-    // 仅清理注释，路径本身就在字符串字面量里，必须保留
-    const cleaned = sql
-      .replace(/--.*$/gm, "")
-      .replace(/\/\*[\s\S]*?\*\//g, "");
+    const { code, literals, quotedIdentifiers, forbidden } = lexSql(sql);
 
-    const patterns: RegExp[] = [
-      // table function 首参为字符串字面量
-      /\b(?:read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_ndjson|read_ndjson_auto|read_text|read_blob|sniff_csv|parquet_scan|csv_scan|iceberg_scan|delta_scan)\s*\(\s*'((?:[^']|'')+)'/gi,
-      /\bCOPY\s+[\s\S]{0,2000}?\bTO\s*'((?:[^']|'')+)'/gi,
-      /\bFROM\s+'((?:[^']|'')+)'/gi,
-    ];
+    // 0) 无法可靠归一化的语法形式（E'...'、dollar-quoted）直接拒绝（fail-closed）
+    if (forbidden.length > 0) return forbidden[0];
 
-    for (const pattern of patterns) {
-      pattern.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = pattern.exec(cleaned)) !== null) {
-        // 还原 SQL 字符串中的 '' 转义
-        const rawPath = m[1].replace(/''/g, "'");
-        if (rawPath.trim().length === 0) continue;
-        const check = this.checkPath(rawPath);
-        if (check.action === "block") {
-          return `SQL 中的文件路径越界：${rawPath}。${check.reason ?? ""}`;
+    const check = (value: string): string | null => {
+      const trimmed = value.trim();
+      if (trimmed.length === 0) return null;
+      if (isRemoteUrl(trimmed)) {
+        return `SQL 中不允许使用远程 URL 读取文件：${trimmed}`;
+      }
+      // DuckDB 按 home_directory 展开 ~，与 checkPath 的进程 cwd 基准不一致，直接拒绝
+      if (trimmed.startsWith("~")) {
+        return `SQL 中不允许使用 ~ 路径（DuckDB 会按 home_directory 展开，与白名单基准不一致）：${trimmed}`;
+      }
+      const result = this.checkPath(trimmed);
+      return result.action === "block"
+        ? `SQL 中的文件路径越界：${trimmed}。${result.reason ?? ""}`
+        : null;
+    };
+
+    const checkFunctionArgs = (name: string, openParen: number, strict: boolean): string | null => {
+      const span = firstArgumentSpan(code, openParen);
+      const inArg = literals.filter((lit) => lit.start >= span.start && lit.start < span.end);
+
+      if (strict) {
+        const normalized = stripOuterParens(code.slice(span.start, span.end).trim());
+        const isSingleLiteral = /^'\s*'$/.test(normalized);
+        const isLiteralList = /^\[\s*(?:'\s*'(?:\s*,\s*'\s*')*\s*)?\]$/.test(normalized);
+        if (!isSingleLiteral && !isLiteralList) {
+          return (
+            `文件函数 ${name} 的参数必须是单个字符串字面量或字符串字面量列表（检测到表达式）：` +
+            `${normalized.slice(0, 100) || "（空参数）"}`
+          );
         }
-        // confirm 视为放行（checkOperation 层已有独立的 confirm 流程），仅 block 生效
+        for (const lit of inArg) {
+          const violation = check(lit.value);
+          if (violation) return violation;
+        }
+        return null;
+      }
+
+      // 通用表函数：只检查像路径的参数，避免误伤 json_each/generate_series 等
+      for (const lit of inArg) {
+        if (!looksLikePathArg(lit.value)) continue;
+        const violation = check(lit.value);
+        if (violation) return violation;
+      }
+      return null;
+    };
+
+    /** 是否是按其特殊性需要单独处理的函数名（远程 / 文件 / attach） */
+    const isSensitiveFunction = (name: string): boolean =>
+      FILE_FUNCTION_RE.test(name) ||
+      REMOTE_TABLE_FUNCTION_RE.test(name) ||
+      REPLACEMENT_SCAN_FUNCTIONS.has(name) ||
+      name.endsWith("_ATTACH") ||
+      name.endsWith("_SCAN");
+
+    /**
+     * 远程 `_SCAN` / `_ATTACH`：首参连接串必须通过 dbAllowedHosts（fail-closed）。
+     * `_QUERY` / `_EXECUTE` 是已 attach 数据库上的远程执行入口，模型侧直接拒绝。
+     */
+    const checkRemoteFunction = (name: string, openParen: number): string | null => {
+      const kindMatch = /^(?:.*?)_(SCAN|ATTACH|QUERY|EXECUTE)([A-Z0-9_]*)$/.exec(name);
+      if (!kindMatch) return null;
+      const kind = kindMatch[1];
+
+      if (kind === "QUERY" || kind === "EXECUTE") {
+        return (
+          `远程执行函数 ${name} 不允许出现在模型侧 SQL 中。` +
+          "远程查询/写入必须通过 connect_database 与 server-side SQL，而不是表函数。"
+        );
+      }
+
+      const span = firstArgumentSpan(code, openParen);
+      const first = literals.find((lit) => lit.start >= span.start && lit.start < span.end);
+      if (!first) {
+        return `远程表函数 ${name} 必须在首参提供连接串（host/port），无法确定目标时已拒绝。`;
+      }
+
+      const value = first.value;
+      // 目标相关参数无法可靠归一化：直接拒绝
+      if (/(?:^|[;\s])(?:hostaddr|service|servicefile)\s*=/i.test(value)) {
+        return (
+          `远程表函数 ${name} 的连接串包含 hostaddr/service 等无法校验目标参数，已拒绝：${value}`
+        );
+      }
+
+      const hosts = [...value.matchAll(/(?:^|[;\s])(?:host|hostname|server)\s*=\s*['"]?([^'";\s]+)/gi)]
+        .map((m) => m[1]);
+      if (hosts.length === 0) {
+        return `远程表函数 ${name} 的首参不是带 host 的连接串，无法验证目标，已拒绝：${value}`;
+      }
+      const uniqueHosts = new Set(hosts.map((h) => h.toLowerCase()));
+      if (uniqueHosts.size > 1) {
+        return `远程表函数 ${name} 的连接串包含多个不同的 host，无法验证目标，已拒绝：${value}`;
+      }
+
+      const ports = [...value.matchAll(/(?:^|[;\s])port\s*=\s*['"]?(\d+)/gi)].map((m) => Number(m[1]));
+      if (ports.length > 1 && new Set(ports).size > 1) {
+        return `远程表函数 ${name} 的连接串包含多个不同的 port，无法验证目标，已拒绝：${value}`;
+      }
+      const prefix = name.split("_")[0] ?? "";
+      const port = ports[0] ?? (REMOTE_SCAN_DEFAULT_PORTS[prefix] ?? 0);
+
+      const host = hosts[0];
+      const result = this.checkRemoteTarget(host, port);
+      return result.action === "block"
+        ? `远程表函数 ${name} 的连接目标未授权：${host}:${port}。${result.reason ?? ""}`
+        : null;
+    };
+
+    /** 对一组函数调用按名称分流：远程连接串 / 本地文件函数严格参数 / 其他通用路径检查 */
+    const checkFunction = (name: string, openParen: number): string | null => {
+      const isRemote =
+        REMOTE_TABLE_FUNCTION_RE.test(name) ||
+        (name.endsWith("_SCAN") && !LOCAL_FILE_SCAN_FUNCTIONS.has(name));
+      if (isRemote) return checkRemoteFunction(name, openParen);
+      // 任何 *_ATTACH 表函数都是连接层能力（含 sqlite_attach 等），模型侧一律拒绝
+      if (name.endsWith("_ATTACH")) {
+        return `ATTACH 类表函数 ${name} 不允许出现在模型侧 SQL 中，请使用 connect_database 工具。`;
+      }
+      // replacement scan 函数：参数既可能是表名也可能是文件路径，只检查像路径/文件扩展名的参数
+      if (REPLACEMENT_SCAN_FUNCTIONS.has(name)) return checkFunctionArgs(name, openParen, false);
+      if (FILE_FUNCTION_RE.test(name)) return checkFunctionArgs(name, openParen, true);
+      if (NON_FILE_TABLE_FUNCTIONS.has(name)) return null;
+      return checkFunctionArgs(name, openParen, false);
+    };
+
+    // 1) 敏感函数：按名字扫描整条语句（覆盖 FROM (read_text(...)) 这类括号包裹形态）
+    const funcPattern = /\b([A-Za-z_][A-Za-z0-9_.]*)\s*\(/gi;
+    let fm: RegExpExecArray | null;
+    while ((fm = funcPattern.exec(code)) !== null) {
+      const name = fm[1].split(".").pop()!.toUpperCase();
+      if (!isSensitiveFunction(name)) continue;
+      const openParen = fm.index + fm[0].lastIndexOf("(");
+      const violation = checkFunction(name, openParen);
+      if (violation) return violation;
+    }
+
+    // 1.5) 带引号函数名：`"read_csv"('../x')` 的内容被 mask，正则看不到，
+    //      从 quotedIdentifiers token 流里识别「后面紧跟 (」的标识符并同样检查
+    for (const ident of quotedIdentifiers) {
+      let p = ident.end;
+      while (p < code.length && /\s/.test(code[p])) p++;
+      if (code[p] !== "(") continue;
+      const name = (ident.value.split(".").pop() ?? "").trim().toUpperCase();
+      if (!name) continue;
+      const violation = checkFunction(name, p);
+      if (violation) return violation;
+    }
+
+    // 2) FROM / JOIN / 逗号表项位置：文件简写字面量 + 任意未列出文件函数的路径参数
+    const scan = scanTableItems(code, literals);
+    for (const fn of scan.functions) {
+      if (isSensitiveFunction(fn.name)) continue; // 已在第 1 步检查
+      if (NON_FILE_TABLE_FUNCTIONS.has(fn.name)) continue;
+      const violation = checkFunctionArgs(fn.name, fn.openParen, false);
+      if (violation) return violation;
+    }
+    for (const lit of scan.literals) {
+      const violation = check(lit.value);
+      if (violation) return violation;
+    }
+
+    // 3) COPY ... TO 'path'（不设长度上限，避免长查询绕过）
+    const copyPattern = /\bCOPY\b/gi;
+    let cm: RegExpExecArray | null;
+    while ((cm = copyPattern.exec(code)) !== null) {
+      const toPattern = /\bTO\b/gi;
+      toPattern.lastIndex = cm.index + cm[0].length;
+      const tm = toPattern.exec(code);
+      if (!tm) continue;
+      const afterTo = tm.index + tm[0].length;
+      const lit = literals.find((item) => item.start >= afterTo);
+      if (lit) {
+        const violation = check(lit.value);
+        if (violation) return violation;
       }
     }
+
+    // 4) EXPORT / IMPORT DATABASE 'path'（不是 COPY，必须单独检查目录路径）
+    const exportImportPattern = /\b(?:EXPORT|IMPORT)\s+DATABASE\b/gi;
+    let em: RegExpExecArray | null;
+    while ((em = exportImportPattern.exec(code)) !== null) {
+      const after = em.index + em[0].length;
+      const lit = literals.find((item) => item.start >= after);
+      if (lit) {
+        const violation = check(lit.value);
+        if (violation) return violation;
+      }
+    }
+
     return null;
   }
 
@@ -350,33 +996,33 @@ export class SecurityChecker {
    * 然后在剩余骨架上匹配 ATTACH/DETACH 关键词——多行语句同样命中。
    */
   private findAttachViolation(sql: string): string | null {
-    const skeleton = sql
-      .replace(/--.*$/gm, "")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/'(?:[^']|'')*'/g, "''")
-      .replace(/"(?:[^"]|"")*"/g, '""');
-    if (/\bATTACH\b/i.test(skeleton) || /\bDETACH\b/i.test(skeleton)) {
+    // code 已由单遍扫描产出：注释被替换为空格，字符串/标识符内容置空，
+    // 因此字符串里的 '--' 不会把后面的 ATTACH 隐藏掉，注释里的 ATTACH 也不会误报。
+    const { code } = lexSql(sql);
+    if (/\bATTACH\b/i.test(code) || /\bDETACH\b/i.test(code)) {
       return (
         "ATTACH/DETACH is not allowed in model-issued SQL. " +
         "Remote/local database connections must go through the connect_database tool " +
         "(ATTACH at the tool implementation layer only, enforced READ_ONLY there)."
       );
     }
+    // INSTALL/LOAD 会从网络拉取/加载扩展，属于工具实现层能力，模型侧一律 block。
+    // 只看语句开头，避免把名为 load 的列/表误伤。
+    if (code.split(";").some((statement) => /^\s*(?:INSTALL|LOAD)\b/i.test(statement))) {
+      return "INSTALL/LOAD is not allowed in model-issued SQL.";
+    }
+    // CREATE SECRET 会写入远程凭据（S3/HTTP/数据库），属于工具实现层能力；
+    // 模型侧创建后可被其它远程函数复用，一律 block。
+    if (/\bCREATE\s+SECRET\b/i.test(code)) {
+      return "CREATE SECRET is not allowed in model-issued SQL.";
+    }
     return null;
   }
 
   /** 分类 SQL 操作类型，支持多行和带注释的SQL */
   private classifySql(sql: string): SqlCategory {
-    // 先清理SQL中的注释，避免注释中隐藏危险操作
-    const cleanedSql = sql
-      .replace(/--.*$/gm, "") // 移除单行注释
-      .replace(/\/\*[\s\S]*?\*\//g, ""); // 移除多行注释
-    // 剥离字符串字面量与双引号标识符内容（v0.11 S-2）：
-    // 字面量里的关键词（如 WHERE note='please drop this row'）不应参与读写分类
-    const strippedSql = cleanedSql
-      .replace(/'(?:[^']|'')*'/g, "''")
-      .replace(/"(?:[^"]|"")*"/g, '""');
-    const upper = strippedSql.toUpperCase().trim();
+    // code：注释与字符串/标识符内容已置空，关键词不会藏在字符串或注释里
+    const upper = lexSql(sql).code.toUpperCase().trim();
 
     // 危险操作（无条件删改，优先检测）
     const dangerousPatterns = [
@@ -403,6 +1049,8 @@ export class SecurityChecker {
       /\bALTER\s+(TABLE|DATABASE|SCHEMA)\s+/i,
       /\bCREATE\s+(TABLE|VIEW|INDEX|SCHEMA|DATABASE|TABLE\s+IF\s+NOT\s+EXISTS)\s+/i,
       /\bCOPY\s+/i,
+      /\bEXPORT\s+DATABASE\b/i,
+      /\bIMPORT\s+DATABASE\b/i,
     ];
     for (const pattern of writePatterns) {
       if (pattern.test(upper)) {

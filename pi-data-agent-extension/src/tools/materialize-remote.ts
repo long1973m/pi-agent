@@ -21,6 +21,7 @@ import type { ToolDefinition, AgentToolResult, ExtensionContext } from "@earendi
 import { Type } from "@sinclair/typebox";
 import { statSync } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import type { ToolRegisterParams } from "./tool-context.js";
 import { resolveConfirmGate, redactCredentials } from "../security.js";
 import { getActiveRemoteConnections } from "../engine/remote-dialect.js";
@@ -45,8 +46,20 @@ const MaterializeRemoteParams = Type.Object({
 /** 严格标识符校验（alias / target；防注入，同时保证默认名可用） */
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-/** 本地 tmp 表名（固定） */
-const TMP_TABLE = "_materialize_tmp";
+/**
+ * 本次调用的临时表名（每次唯一）。
+ *
+ * 历史实现用固定名 `_materialize_tmp`：用户若已有同名表，CREATE 会失败并随后被
+ * `DROP TABLE IF EXISTS` 无条件清掉；并发物化也会互删临时表。因此改为每次生成唯一名，
+ * 且只清理本次创建的那张。
+ */
+function makeTempTableName(): string {
+  const token = createHash("sha256")
+    .update(`${process.pid}:${Date.now()}:${Math.random()}`)
+    .digest("hex")
+    .slice(0, 10);
+  return `_materialize_tmp_${token}`;
+}
 
 /** 归一化默认目标表名：{alias}_{table}，非标识符字符 → _，数字开头前缀 _ */
 export function defaultTargetName(alias: string, table: string): string {
@@ -239,7 +252,8 @@ export function createMaterializeRemoteTableTool(params: ToolRegisterParams): To
       let sourceCount: number;
       try {
         const r = await engine.query(
-          `SELECT COUNT(*) FROM ${engine.quoteIdentifier(alias)}.${engine.quoteIdentifier(table)}`
+          `SELECT COUNT(*) FROM ${engine.quoteIdentifier(alias)}.${engine.quoteIdentifier(table)}`,
+          rt.security.dbQueryTimeoutMs
         );
         sourceCount = Number(r.rows[0]?.[0] ?? 0);
       } catch (err) {
@@ -320,7 +334,8 @@ export function createMaterializeRemoteTableTool(params: ToolRegisterParams): To
       }
 
       // ---- 6. tmp → rename 原子替换（RM-3：失败 ROLLBACK + DROP tmp）----
-      const qTmp = engine.quoteIdentifier(TMP_TABLE);
+      const tmpTable = makeTempTableName();
+      const qTmp = engine.quoteIdentifier(tmpTable);
       const qTarget = engine.quoteIdentifier(target);
       const dbSizeBefore = statSize(rt.config.dbPath);
 
@@ -328,7 +343,8 @@ export function createMaterializeRemoteTableTool(params: ToolRegisterParams): To
       try {
         await engine.exec(
           `CREATE TABLE main.${qTmp} AS SELECT * FROM ` +
-          `${engine.quoteIdentifier(alias)}.${engine.quoteIdentifier(table)}${limitSql};`
+          `${engine.quoteIdentifier(alias)}.${engine.quoteIdentifier(table)}${limitSql};`,
+          rt.config.localQueryTimeoutMs
         );
       } catch (err) {
         // CREATE 失败：清 tmp（可能半成品），target 从未被触碰
@@ -345,7 +361,8 @@ export function createMaterializeRemoteTableTool(params: ToolRegisterParams): To
           `BEGIN; ` +
           `DROP TABLE IF EXISTS main.${qTarget}; ` +
           `ALTER TABLE main.${qTmp} RENAME TO ${qTarget}; ` +
-          `COMMIT;`
+          `COMMIT;`,
+          rt.config.localQueryTimeoutMs
         );
       } catch (swapErr) {
         // swap 失败：显式 ROLLBACK 恢复 target，再清 tmp（§0.3 已核验）
@@ -361,7 +378,7 @@ export function createMaterializeRemoteTableTool(params: ToolRegisterParams): To
       // ---- 7. 摘要：行数/列数/耗时/endpoint/体积/精度/字典 ----
       let actualRows: number;
       try {
-        const r = await engine.query(`SELECT COUNT(*) FROM main.${qTarget}`);
+        const r = await engine.query(`SELECT COUNT(*) FROM main.${qTarget}`, rt.config.localQueryTimeoutMs);
         actualRows = Number(r.rows[0]?.[0] ?? 0);
       } catch {
         actualRows = effectiveRows;

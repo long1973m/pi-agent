@@ -23,7 +23,11 @@ import {
 } from "../metrics/default-calibers.js";
 
 const QueryDataParams = Type.Object({
-  sql: Type.String({ description: "要执行的 SQL 查询语句（SELECT/DESCRIBE/SHOW）" }),
+  sql: Type.String({
+    description:
+      "要执行的 SQL 查询语句（SELECT/DESCRIBE/SHOW）。字符串只允许标准单引号写法；" +
+      "E'...' 转义字符串与 $$...$$ 会被安全层拒绝。",
+  }),
   user_intent: Type.String({
     description: "用户原始自然语言问题，必须传入，不得为空。用于判断用户意图是否明确。如果用户是开放式分析请求（如'分析一下'、'看看数据'），应优先调用 ask_clarification，而不是直接 query_data。",
   }),
@@ -171,7 +175,7 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
       // 3. 执行查询（带错误恢复）
       const recovery = await executeWithRecovery(
         async () => {
-          const result = await rt.engine!.executeQueryWithLimit(executedSql);
+          const result = await rt.engine!.executeQueryWithLimit(executedSql, rt.config.localQueryTimeoutMs);
           const text = formatQueryResult(result);
 
           // 4. 字典口径提示 + 不确定性警告

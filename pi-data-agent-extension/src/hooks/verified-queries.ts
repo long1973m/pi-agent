@@ -117,6 +117,16 @@ export class VerifiedQueriesManager {
     this.persistence.saveVerifiedQueries(entries);
   }
 
+  /** 落盘失败时返回错误文本，成功返回 null */
+  private persistOrError(entries: VerifiedQueryEntry[]): string | null {
+    try {
+      this.save(entries);
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+
   // ==========================================================================
   // 入库 / 更新 / 撤销
   // ==========================================================================
@@ -161,7 +171,8 @@ export class VerifiedQueriesManager {
       if (params.verifiedBy) existing.verifiedBy = params.verifiedBy;
       existing.verifiedAt = new Date().toISOString();
       existing.enabled = true;
-      this.save(entries);
+      const saveError = this.persistOrError(entries);
+      if (saveError) return { ok: false, error: `知识层写入失败：${saveError}` };
       return { ok: true, id: existing.id, updated: true };
     }
 
@@ -187,7 +198,8 @@ export class VerifiedQueriesManager {
       note: params.note,
     };
     entries.push(entry);
-    this.save(entries);
+    const saveError = this.persistOrError(entries);
+    if (saveError) return { ok: false, error: `知识层写入失败：${saveError}` };
     return { ok: true, id: entry.id, updated: false };
   }
 
@@ -227,7 +239,8 @@ export class VerifiedQueriesManager {
     if (patch.enabled !== undefined) entry.enabled = patch.enabled;
     if (patch.verifiedBy !== undefined) entry.verifiedBy = patch.verifiedBy;
     entry.verifiedAt = new Date().toISOString();
-    this.save(entries);
+    const saveError = this.persistOrError(entries);
+    if (saveError) return { ok: false, error: `知识层写入失败：${saveError}` };
     return { ok: true, id: entry.id, updated: true };
   }
 
@@ -237,7 +250,11 @@ export class VerifiedQueriesManager {
     const idx = entries.findIndex((e) => e.id === id);
     if (idx < 0) return false;
     entries.splice(idx, 1);
-    this.save(entries);
+    const saveError = this.persistOrError(entries);
+    if (saveError) {
+      console.warn(`[VerifiedQueries] 撤销落盘失败: ${saveError}`);
+      return false;
+    }
     return true;
   }
 
@@ -368,10 +385,13 @@ export async function computeVerifiedFingerprint(
   getSchema: (tableName: string) => Promise<ColumnInfo[]>,
   datasets: string[]
 ): Promise<string | null> {
-  if (datasets.length === 0) return null;
+  // 指纹必须在统一的表名归一化下计算：入库时 datasets 会转小写，
+  // 若这里保留原始大小写，同一张表在复现时会算出不同指纹，导致「疑似过期」误报。
+  const normalizedDatasets = [...new Set(datasets.map((d) => d.trim().toLowerCase()).filter(Boolean))];
+  if (normalizedDatasets.length === 0) return null;
   try {
     const parts = await Promise.all(
-      datasets.map(async (t) => `${t}:${computeTableSchemaFingerprint(t, await getSchema(t))}`)
+      normalizedDatasets.map(async (t) => `${t}:${computeTableSchemaFingerprint(t, await getSchema(t))}`)
     );
     return [...parts].sort().join("|");
   } catch {

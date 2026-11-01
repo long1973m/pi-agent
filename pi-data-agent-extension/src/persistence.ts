@@ -9,7 +9,7 @@
  * 能力：读写 YAML/JSON 配置文件、session 数据恢复
  */
 
-import { mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { DataDictionaryEntry, QueryMemory, PersistableData, PersistenceLevel, CaliberEntry, VerifiedQueryEntry } from "./types.js";
 
@@ -58,12 +58,21 @@ export class PersistenceManager {
     }
   }
 
-  /** 写入 JSON 文件 */
+  /**
+   * 写入 JSON 文件（临时文件 + rename，避免进程崩溃留下半截文件）。
+   *
+   * 失败时向上抛错：调用方必须能区分「已成功」与「没写进去」，
+   * 不能只打一条 warn 就继续返回成功。
+   */
   private writeJson(path: string, data: unknown): void {
+    const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
     try {
-      writeFileSync(path, JSON.stringify(data, null, 2), "utf-8");
+      writeFileSync(tmp, JSON.stringify(data, null, 2), "utf-8");
+      renameSync(tmp, path);
     } catch (err) {
+      try { unlinkSync(tmp); } catch { /* 清理失败忽略 */ }
       console.warn(`[Persistence] Failed to write ${path}:`, err);
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 

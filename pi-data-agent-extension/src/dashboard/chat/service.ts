@@ -21,6 +21,7 @@ import type {
 } from "../../bin/web-ui-context.js";
 import type {
   ChatAttachment,
+  ChatAttachmentRef,
   ChatEventEnvelope,
   ChatEventType,
   ChatItem,
@@ -54,6 +55,19 @@ const HEARTBEAT_MS = 25_000;
 /** 对话框默认超时（毫秒） */
 const DEFAULT_DIALOG_TIMEOUT_MS = 120_000;
 
+/** 附件 base64 缓存上限（字符数，约 48MB）；超出后淘汰最旧的附件 */
+const ATTACHMENT_STORE_LIMIT = 48_000_000;
+
+/** 只允许真实图片进入附件缓存（防止历史消息里的 svg/html 变成同源存储型 XSS） */
+const ALLOWED_ATTACHMENT_MIME = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+interface StoredAttachment {
+  mimeType: string;
+  /** 纯 base64（不含 data URL 前缀） */
+  data: string;
+  bytes: number;
+}
+
 interface PendingEntry {
   request: PendingDialog;
   resolve: (value: UIDialogResponse) => void;
@@ -73,6 +87,9 @@ export class ChatService implements WebUIBridge {
   private nextItemId = 1;
   private seq = 1;
   private events: ChatEventEnvelope[] = [];
+  /** 附件 base64 的有界缓存（时间线只保存引用，snapshot 不携带大图） */
+  private attachmentStore = new Map<string, StoredAttachment>();
+  private attachmentBytes = 0;
 
   private clients = new Set<SSEClient>();
   private pending = new Map<string, PendingEntry>();
@@ -117,6 +134,46 @@ export class ChatService implements WebUIBridge {
       entry.resolve(defaultDialogValue(entry.request.method));
       this.pending.delete(id);
     }
+
+    this.attachmentStore.clear();
+    this.attachmentBytes = 0;
+  }
+
+  // ==========================================================================
+  // 附件缓存
+  // ==========================================================================
+
+  /** 把附件 base64 放进有界缓存，时间线只保留引用 */
+  private storeAttachment(attachment: ChatAttachment): ChatAttachmentRef {
+    const match = attachment.dataUrl.match(/^data:([^;,]+);base64,(.*)$/);
+    if (!match) throw new ClientError("附件格式不是 base64 data URL");
+    const mimeType = match[1].toLowerCase();
+    if (!ALLOWED_ATTACHMENT_MIME.has(mimeType)) {
+      throw new ClientError(`不支持的图片类型: ${mimeType}`);
+    }
+    const id = `att-${this.nextItemIdValue()}`;
+    const stored: StoredAttachment = { mimeType, data: match[2], bytes: match[2].length };
+    this.attachmentStore.set(id, stored);
+    this.attachmentBytes += stored.bytes;
+    this.evictAttachments();
+    return { id, name: attachment.name, mimeType: stored.mimeType };
+  }
+
+  /** 超出上限时淘汰最旧的附件（至少保留最新一张） */
+  private evictAttachments(): void {
+    while (this.attachmentBytes > ATTACHMENT_STORE_LIMIT && this.attachmentStore.size > 1) {
+      const oldest = this.attachmentStore.keys().next();
+      if (oldest.done) break;
+      const stored = this.attachmentStore.get(oldest.value);
+      this.attachmentStore.delete(oldest.value);
+      if (stored) this.attachmentBytes -= stored.bytes;
+    }
+  }
+
+  /** 前端按引用取图（找不到说明已过期/被淘汰） */
+  getAttachment(id: string): { mimeType: string; data: string } | null {
+    const stored = this.attachmentStore.get(id);
+    return stored ? { mimeType: stored.mimeType, data: stored.data } : null;
   }
 
   // ==========================================================================
@@ -181,15 +238,10 @@ export class ChatService implements WebUIBridge {
       this.claimLease(clientId);
     }
 
-    const lastEventId = resolveLastEventId(req);
-    const earliest = this.events.length > 0 ? this.events[0].seq : this.seq;
-    if (lastEventId > 0 && lastEventId >= earliest - 1) {
-      for (const event of this.events) {
-        if (event.seq > lastEventId) writeEvent(res, event);
-      }
-    } else {
-      writeEvent(res, { seq: this.seq - 1, type: "snapshot", payload: this.snapshot() });
-    }
+    // 每次新连接都先发权威快照。
+    // 只靠 Last-Event-ID 续传在「进程重启后 id 落在新序列内」时仍会漏事件，
+    // 而快照现在只含附件引用，体积可控，直接发快照是最稳的语义。
+    writeEvent(res, { seq: this.seq - 1, type: "snapshot", payload: this.snapshot() });
 
     const client: SSEClient = {
       clientId,
@@ -250,14 +302,17 @@ export class ChatService implements WebUIBridge {
       ? `/skill:${skillName}${text ? ` ${text}` : ""}`
       : text;
 
-    // 乐观回显：队列中的消息也能立刻看到
+    // 乐观回显：队列中的消息也能立刻看到（附件只回显引用，原图进有界缓存）
+    const attachmentRefs = attachments.length > 0
+      ? attachments.map((attachment) => this.storeAttachment(attachment))
+      : undefined;
     this.addItem({
       id: this.nextItemIdValue(),
       role: "user",
       at: Date.now(),
       text,
       skill: skillName,
-      attachments: attachments.length > 0 ? attachments : undefined,
+      attachments: attachmentRefs,
     });
     this.pendingUserEcho += 1;
 
@@ -426,13 +481,22 @@ export class ChatService implements WebUIBridge {
         return;
       }
       const { text, skill, attachments } = parseUserMessage(message);
+      let attachmentRefs: ChatAttachmentRef[] | undefined;
+      if (attachments.length > 0) {
+        try {
+          attachmentRefs = attachments.map((attachment) => this.storeAttachment(attachment));
+        } catch {
+          // 历史消息里的异常图片格式不影响时间线重建
+          attachmentRefs = undefined;
+        }
+      }
       this.addItem({
         id: this.nextItemIdValue(),
         role: "user",
         at: message.timestamp ?? Date.now(),
         text,
         skill,
-        attachments: attachments.length > 0 ? attachments : undefined,
+        attachments: attachmentRefs,
       });
       return;
     }
@@ -715,14 +779,6 @@ function normalizeDialogValue(entry: PendingDialog, value: UIDialogResponse): UI
     return entry.options?.includes(value) ? value : undefined;
   }
   return value;
-}
-
-function resolveLastEventId(req: Request): number {
-  const header = req.headers["last-event-id"];
-  const headerValue = Array.isArray(header) ? header[0] : header;
-  const raw = headerValue ?? req.query.lastEventId;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 function writeEvent(res: Response, envelope: ChatEventEnvelope): void {

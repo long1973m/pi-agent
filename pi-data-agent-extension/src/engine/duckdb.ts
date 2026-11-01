@@ -147,27 +147,58 @@ export class DuckDBEngine {
   // ==========================================================================
 
   /**
+   * 在超时后中断当前查询。
+   *
+   * DuckDB 是单连接串行队列：一条失控查询会同时卡住看板、探索和对话，
+   * 因此所有对外执行入口（query / executeQueryWithLimit / exec）都支持超时。
+   */
+  private async runWithTimeout<T>(timeoutMs: number | undefined, fn: () => Promise<T>): Promise<T> {
+    if (!timeoutMs || timeoutMs <= 0) return fn();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        this.connection?.interrupt();
+      } catch {
+        // 连接已关闭/中断失败兜底
+      }
+    }, timeoutMs);
+    try {
+      return await fn();
+    } catch (err) {
+      if (timedOut) throw new Error(`Query timed out after ${timeoutMs}ms`);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
    * 执行只读查询，返回完整结果（小结果集）
    *
    * 适用：已知结果行数较少的查询（如 COUNT、DESCRIBE）
+   *
+   * @param timeoutMs 可选超时（毫秒）。超时后调用 DuckDB 的 interrupt 中断当前查询，
+   *   避免一张慢卡占住单连接队列（看板、探索、对话共用同一连接）。
    */
-  async query(sql: string): Promise<QueryResult> {
+  async query(sql: string, timeoutMs?: number): Promise<QueryResult> {
     this.ensureInitialized();
     return this.runExclusive(async () => {
       const start = Date.now();
+      return this.runWithTimeout(timeoutMs, async () => {
+        const reader = await this.connection!.runAndReadAll(sql);
+        const columns = this.extractColumns(reader);
+        const rows = reader.getRowsJson();
 
-      const reader = await this.connection!.runAndReadAll(sql);
-      const columns = this.extractColumns(reader);
-      const rows = reader.getRowsJson();
-
-      return {
-        columns,
-        rows,
-        totalRowCount: rows.length,
-        returnedRowCount: rows.length,
-        truncated: false,
-        executionTimeMs: Date.now() - start,
-      };
+        return {
+          columns,
+          rows,
+          totalRowCount: rows.length,
+          returnedRowCount: rows.length,
+          truncated: false,
+          executionTimeMs: Date.now() - start,
+        };
+      });
     });
   }
 
@@ -176,19 +207,33 @@ export class DuckDBEngine {
    *
    * 返回影响行数（如适用）
    */
-  async exec(sql: string): Promise<{ rowCount: number }> {
+  async exec(sql: string, timeoutMs?: number): Promise<{ rowCount: number }> {
     this.ensureInitialized();
     return this.runExclusive(async () => {
-      await this.connection!.run(sql);
-
-      // DuckDB 不直接返回 affected rows，尝试用 changes() 获取
       try {
-        const changes = await this.connection!.runAndReadAll("SELECT changes() AS cnt");
-        const rows = changes.getRowsJson();
-        const cnt = rows.length > 0 ? Number(rows[0][0]) : 0;
-        return { rowCount: cnt };
-      } catch {
-        return { rowCount: 0 };
+        return await this.runWithTimeout(timeoutMs, async () => {
+          await this.connection!.run(sql);
+
+          // DuckDB 不直接返回 affected rows，尝试用 changes() 获取
+          try {
+            const changes = await this.connection!.runAndReadAll("SELECT changes() AS cnt");
+            const rows = changes.getRowsJson();
+            const cnt = rows.length > 0 ? Number(rows[0][0]) : 0;
+            return { rowCount: cnt };
+          } catch {
+            return { rowCount: 0 };
+          }
+        });
+      } catch (err) {
+        // 超时可能中断在 BEGIN/COMMIT 之间：尽力回滚，避免事务悬挂
+        if (err instanceof Error && err.message.startsWith("Query timed out")) {
+          try {
+            await this.connection!.run("ROLLBACK;");
+          } catch {
+            // 没有活动事务时 ROLLBACK 会失败，忽略
+          }
+        }
+        throw err;
       }
     });
   }
@@ -207,56 +252,57 @@ export class DuckDBEngine {
    *
    * 返回：预览行 + 总行数 + 落盘路径（如有）
    */
-  async executeQueryWithLimit(sql: string): Promise<QueryResult> {
+  async executeQueryWithLimit(sql: string, timeoutMs?: number): Promise<QueryResult> {
     this.ensureInitialized();
     return this.runExclusive(async () => {
       const start = Date.now();
+      return this.runWithTimeout(timeoutMs, async () => {
+        // 1. 提取基础 SQL（去掉 LIMIT/OFFSET/ORDER BY 用于 COUNT）
+        const countSql = this.buildCountSql(sql);
 
-      // 1. 提取基础 SQL（去掉 LIMIT/OFFSET/ORDER BY 用于 COUNT）
-      const countSql = this.buildCountSql(sql);
+        const countResult = await this.connection!.runAndReadAll(countSql);
+        const countRows = countResult.getRowsJson();
+        const totalRowCount = countRows.length > 0 ? Number(countRows[0][0]) : 0;
 
-      const countResult = await this.connection!.runAndReadAll(countSql);
-      const countRows = countResult.getRowsJson();
-      const totalRowCount = countRows.length > 0 ? Number(countRows[0][0]) : 0;
+        // 2. 小结果集：直接返回
+        if (totalRowCount <= this.config.previewLimit) {
+          const reader = await this.connection!.runAndReadAll(sql);
+          const columns = this.extractColumns(reader);
+          const rows = reader.getRowsJson();
 
-      // 2. 小结果集：直接返回
-      if (totalRowCount <= this.config.previewLimit) {
-        const reader = await this.connection!.runAndReadAll(sql);
-        const columns = this.extractColumns(reader);
-        const rows = reader.getRowsJson();
+          return {
+            columns,
+            rows,
+            totalRowCount,
+            returnedRowCount: rows.length,
+            truncated: false,
+            executionTimeMs: Date.now() - start,
+          };
+        }
+
+        // 3. 大结果集：预览 + 落盘
+        const previewSql = this.buildPreviewSql(sql, this.config.previewLimit);
+        const previewReader = await this.connection!.runAndReadAll(previewSql);
+        const columns = this.extractColumns(previewReader);
+        const previewRows = previewReader.getRowsJson();
+
+        // 落盘 CSV
+        const csvPath = join(
+          this.config.outputDir,
+          `query_${Date.now()}.csv`
+        );
+        await this.exportToCsv(sql, csvPath);
 
         return {
           columns,
-          rows,
+          rows: previewRows,
           totalRowCount,
-          returnedRowCount: rows.length,
-          truncated: false,
+          returnedRowCount: previewRows.length,
+          truncated: true,
+          csvPath,
           executionTimeMs: Date.now() - start,
         };
-      }
-
-      // 3. 大结果集：预览 + 落盘
-      const previewSql = this.buildPreviewSql(sql, this.config.previewLimit);
-      const previewReader = await this.connection!.runAndReadAll(previewSql);
-      const columns = this.extractColumns(previewReader);
-      const previewRows = previewReader.getRowsJson();
-
-      // 落盘 CSV
-      const csvPath = join(
-        this.config.outputDir,
-        `query_${Date.now()}.csv`
-      );
-      await this.exportToCsv(sql, csvPath);
-
-      return {
-        columns,
-        rows: previewRows,
-        totalRowCount,
-        returnedRowCount: previewRows.length,
-        truncated: true,
-        csvPath,
-        executionTimeMs: Date.now() - start,
-      };
+      });
     });
   }
 

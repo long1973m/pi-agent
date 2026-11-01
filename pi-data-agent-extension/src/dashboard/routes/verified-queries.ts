@@ -72,9 +72,15 @@ export function createVerifiedQueriesRouter(deps: DashboardDependencies): Router
   router.delete("/api/verified-queries/:id", (req: Request, res: Response) => {
     const id = req.params.id as string;
     try {
-      const ok = new VerifiedQueryStore(scopeFor(res).projectDir).revoke(id);
-      if (!ok) {
+      const store = new VerifiedQueryStore(scopeFor(res).projectDir);
+      // 先区分「条目不存在」与「存在但落盘失败」
+      if (!store.list().some((entry) => entry.id === id)) {
         res.status(404).json({ error: { code: "VERIFIED_QUERY_NOT_FOUND", message: `已验证条目不存在: ${id}` }, meta: { requestId: randomUUID() } });
+        return;
+      }
+      const ok = store.revoke(id);
+      if (!ok) {
+        res.status(500).json({ error: { code: "VERIFIED_QUERY_REVOKE_FAILED", message: "撤销已执行，但落盘失败，请检查磁盘权限后重试" }, meta: { requestId: randomUUID() } });
         return;
       }
       res.json({ data: { id, revoked: true }, meta: { requestId: randomUUID() } });

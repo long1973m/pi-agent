@@ -27,7 +27,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 /** visualize 参数 */
 const VisualizeParams = Type.Object({
   sql: Type.String({
-    description: "要可视化的 SQL 查询语句（仅允许 SELECT）",
+    description:
+      "要可视化的 SQL 查询语句（仅允许 SELECT）。字符串只允许标准单引号写法；" +
+      "E'...' 与 $$...$$ 会被安全层拒绝。",
   }),
   chart_type: Type.String({
     description: "图表类型：bar, line, scatter, histogram, pie, box, heatmap",

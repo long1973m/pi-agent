@@ -6,7 +6,7 @@
  */
 
 import { join } from "node:path";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from "node:fs";
 
 /** 单条跑数查询（SQL 一律 SELECT-only，入库与执行双重校验） */
 export interface ScheduledQuery {
@@ -84,12 +84,26 @@ export class SchedulerTaskStore {
       const parsed = JSON.parse(readFileSync(this.path, "utf-8")) as unknown;
       return Array.isArray(parsed) ? (parsed as ScheduledTask[]) : [];
     } catch {
+      // 解析失败：先备份损坏文件，避免下一次写入把用户原任务列表直接覆盖掉
+      try {
+        renameSync(this.path, `${this.path}.corrupt-${Date.now()}`);
+      } catch {
+        // 备份失败也无法继续，保持空列表
+      }
       return [];
     }
   }
 
   private write(tasks: ScheduledTask[]): void {
     mkdirSync(join(this.path, ".."), { recursive: true });
-    writeFileSync(this.path, JSON.stringify(tasks, null, 2), "utf-8");
+    // 临时文件 + rename：避免写一半崩溃导致整个任务列表丢失
+    const tmp = `${this.path}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      writeFileSync(tmp, JSON.stringify(tasks, null, 2), "utf-8");
+      renameSync(tmp, this.path);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* 清理失败忽略 */ }
+      throw err;
+    }
   }
 }

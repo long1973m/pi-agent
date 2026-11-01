@@ -13,11 +13,13 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { writeTokenGuard } from "../middleware/write-token.js";
 import { ProjectRegistry, makeProjectId, type ProjectKind, type ProjectSource } from "../services/project-registry.js";
 import { ConnectionConfigStore, passwordStorageEnabled } from "../services/connection-config-store.js";
 import type { ProjectEnginePool } from "../services/project-scope.js";
+import { sanitizeMessage } from "../middleware/error-handler.js";
+import { resolveRealPath } from "../../security.js";
 import type { DuckDBEngine } from "../../engine/duckdb.js";
 
 export interface ProjectRouterDeps {
@@ -174,13 +176,14 @@ export function createProjectsRouter(deps: ProjectRouterDeps): Router {
       return;
     }
 
-    // 白名单校验：只允许注册 allowedPaths 内的目录
-    const projectDir = join(cwd, ".pi-data-agent");
-    if (!isPathAllowed(cwd, allowedPaths)) {
+    // 白名单校验：先 resolve（消除 .. / 相对路径）再比较，只允许注册 allowedPaths 内的目录
+    const resolvedCwd = resolve(cwd);
+    const projectDir = join(resolvedCwd, ".pi-data-agent");
+    if (!isPathAllowed(resolvedCwd, allowedPaths)) {
       res.status(403).json({
         error: {
           code: "PATH_NOT_ALLOWED",
-          message: `目录不在白名单内：${cwd}。请先在配置的 allowedPaths 中加入该路径。`,
+          message: `目录不在白名单内：${resolvedCwd}。请先在配置的 allowedPaths 中加入该路径。`,
         },
         meta: { requestId: randomUUID() },
       });
@@ -190,7 +193,7 @@ export function createProjectsRouter(deps: ProjectRouterDeps): Router {
     try {
       const record = registry.upsert({
         projectDir,
-        cwd,
+        cwd: resolvedCwd,
         name,
         kind: kind ?? "local",
         source,
@@ -349,16 +352,19 @@ async function buildStructure(engine: DuckDBEngine, isActive: boolean): Promise<
   return result;
 }
 
-/** 路径白名单判定（相等或在其下） */
+/** 路径白名单判定（resolve + realpath 后比较，相等或在其下） */
 function isPathAllowed(target: string, allowed: string[]): boolean {
   const norm = (p: string) => p.replace(/\/+$/, "");
-  const t = norm(target);
+  const realTarget = resolveRealPath(target);
+  if (!realTarget) return false; // 无法解析真实路径 → fail-closed
+  const t = norm(realTarget);
   return allowed.some((a) => {
-    const n = norm(a);
+    const realAllowed = resolveRealPath(a) ?? resolve(a);
+    const n = norm(realAllowed);
     return t === n || t.startsWith(`${n}/`);
   });
 }
 
 function errMsg(err: unknown, fallback: string): string {
-  return err instanceof Error ? err.message : fallback;
+  return sanitizeMessage(err instanceof Error ? err.message : fallback);
 }

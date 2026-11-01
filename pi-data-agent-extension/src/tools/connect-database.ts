@@ -242,14 +242,28 @@ async function connectSqlite(
     const ext = await ensureExtensionLoaded(rt.engine!, "sqlite");
     const sqliteGuidance = ext.ok ? null : ext.guidance;
 
-    // alias 已存在则先 DETACH（sqlite 分支保持 v0.11 行为）
+    // alias 已存在则先 DETACH；但若同名 alias 被其它类型数据库占用（如 MySQL），
+    // 静默 DETACH 会把那条连接踢掉——此时报错让用户显式处理。
     try {
-      await rt.engine!.exec(`DETACH DATABASE IF EXISTS ${rt.engine!.quoteIdentifier(alias)}`);
+      const existing = await rt.engine!.query(
+        `SELECT type FROM duckdb_databases() WHERE database_name = '${alias.replace(/'/g, "''")}'`
+      );
+      if (existing.rows.length > 0) {
+        const existingType = String(existing.rows[0]?.[0] ?? "").toUpperCase();
+        if (existingType && existingType !== "SQLITE") {
+          return {
+            content: [{ type: "text", text: `Error: alias "${alias}" 已被 ${existingType} 连接占用，请先 DETACH 或换一个 alias。` }],
+            details: { toolName: "connect_database", error: "alias_conflict", alias, existingType },
+          };
+        }
+        await rt.engine!.exec(`DETACH DATABASE ${rt.engine!.quoteIdentifier(alias)}`);
+      }
     } catch {
-      // DETACH 失败通常是因为 alias 不存在，忽略
+      // 查询/清理失败不阻断后续 ATTACH（旧行为：DETACH 失败通常因 alias 不存在）
     }
 
-    const attachSql = `ATTACH DATABASE '${filePath.replace(/'/g, "''")}' AS ${rt.engine!.quoteIdentifier(alias)} (TYPE SQLITE)`;
+    // 只读挂载：与模块头部承诺一致，避免模型/工具写入原始 SQLite 文件
+    const attachSql = `ATTACH DATABASE '${filePath.replace(/'/g, "''")}' AS ${rt.engine!.quoteIdentifier(alias)} (TYPE SQLITE, READ_ONLY)`;
     try {
       await rt.engine!.exec(attachSql);
     } catch (attachErr) {

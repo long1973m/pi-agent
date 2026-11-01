@@ -44,10 +44,51 @@ export function errorHandler(
   });
 }
 
-/** 移除错误消息中的绝对路径和堆栈信息 */
-function sanitizeMessage(msg: string): string {
+/** 移除错误消息中的绝对路径和堆栈信息（路由自行返回 500 时也应复用） */
+export function sanitizeMessage(msg: string): string {
   return msg
     .replace(/\/(?:Users|home|tmp|var)\//g, ".../")
     .replace(/\n/g, " ")
     .slice(0, 200);
+}
+
+/**
+ * 统一收口 500 响应里的 err.message。
+ *
+ * 很多路由是 `res.status(500).json({ error: { message: err.message } })`，
+ * 绕过 errorHandler 的脱敏。这里包一层 res.json：仅对 >=500 的 error.message
+ * 做路径脱敏，4xx 的明确业务提示（如白名单路径）保持原样。
+ */
+export function sanitizeErrorResponses(
+  _req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const originalJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    if (res.statusCode >= 500 && body && typeof body === "object") {
+      const error = (body as { error?: { message?: unknown; details?: unknown } }).error;
+      if (error) {
+        if (typeof error.message === "string") error.message = sanitizeMessage(error.message);
+        if (error.details !== undefined) error.details = sanitizeDeep(error.details);
+      }
+    }
+    return originalJson(body);
+  }) as Response["json"];
+  next();
+}
+
+/** 递归脱敏 details 里的字符串（限制深度，避免异常结构导致遍历爆炸） */
+function sanitizeDeep(value: unknown, depth = 0): unknown {
+  if (depth > 3) return value;
+  if (typeof value === "string") return sanitizeMessage(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeDeep(item, depth + 1));
+  if (value && typeof value === "object") {
+    const result: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      result[key] = sanitizeDeep(item, depth + 1);
+    }
+    return result;
+  }
+  return value;
 }

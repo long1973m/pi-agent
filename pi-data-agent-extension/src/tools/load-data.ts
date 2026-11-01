@@ -330,6 +330,8 @@ export interface LoadFileOptions {
   sheetName?: string;
   /** read_csv_auto 逃生参数（仅 csv/tsv/Excel 临时 CSV 生效） */
   readOptions?: ReadCsvOptions;
+  /** 建表执行的超时（毫秒）；省略时不设超时 */
+  timeoutMs?: number;
 }
 
 /** loadFileIntoTable 钩子（静默字典生成、表卡片起草等） */
@@ -424,7 +426,7 @@ export async function loadFileIntoTable(
     }
 
     // 3. 建表 + 快速概览
-    await engine.exec(loadSql);
+    await engine.exec(loadSql, options.timeoutMs);
     const overview = await engine.loadTableFast(tableName);
 
     // 4. 静默字典生成（best-effort）
@@ -601,6 +603,7 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
               format: args.format,
               sheetName: args.sheet_name,
               readOptions: args.read_options,
+              timeoutMs: rt.config.localQueryTimeoutMs,
             },
             {
               dataDictionary: rt.dataDictionary,

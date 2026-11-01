@@ -23,7 +23,7 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
-import { writeFileSync, readdirSync, unlinkSync, statSync, existsSync } from "node:fs";
+import { writeFileSync, readdirSync, unlinkSync, statSync, existsSync, mkdirSync } from "node:fs";
 import { join, extname } from "node:path";
 import { loadFileIntoTable, deriveTableName } from "../../tools/load-data.js";
 import type { DuckDBEngine } from "../../engine/duckdb.js";
@@ -228,6 +228,8 @@ export function createUploadRouter(deps: UploadDeps): Router {
 
       // 生成安全文件名并保存
       const safeFilename = generateSafeFilename(filename);
+      // 非活跃项目的上传目录可能还没创建（只有活跃项目目录由启动流程创建）
+      mkdirSync(uploadsDir, { recursive: true });
       const filePath = join(uploadsDir, safeFilename);
       writeFileSync(filePath, buffer);
 
@@ -261,7 +263,13 @@ export function createUploadRouter(deps: UploadDeps): Router {
         meta: { requestId: randomUUID() },
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "上传失败";
+      const code = (err as { code?: string })?.code;
+      const msg = code === "ENOENT"
+        ? "上传目录不存在或不可写"
+        : code === "EACCES"
+          ? "没有写入上传目录的权限"
+          : "上传失败";
+      logger.warn(`上传失败: ${err instanceof Error ? err.message : String(err)}`);
       res.status(500).json({
         error: { code: "UPLOAD_ERROR", message: msg },
         meta: { requestId: randomUUID() },

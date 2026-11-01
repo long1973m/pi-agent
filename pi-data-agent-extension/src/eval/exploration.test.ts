@@ -368,6 +368,57 @@ describe("ExploreService（端到端）", () => {
     expect(llmCalls).toBe(1);
   });
 
+  it("生成中再次触发只记 pending，当前轮结束后补跑一次", async () => {
+    const service = new ExploreService({ projectDir, cwd: tmp, callLLM: llm, autoExplore: true });
+    const first = service.generate(engine);
+    const second = service.generate(engine); // running → 只记 pending
+    await Promise.all([first, second]);
+    expect(llmCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("KPI 超过 4 张时只保留 4 张，其余进入 rejected", async () => {
+    const kpiLLM = async () => JSON.stringify({
+      cards: Array.from({ length: 6 }, (_, i) => ({
+        title: `KPI ${i}`,
+        rationale: "规模",
+        type: "kpi",
+        sql: "SELECT COUNT(*) AS orders FROM orders",
+      })),
+    });
+    const service = new ExploreService({ projectDir, cwd: tmp, callLLM: kpiLLM, autoExplore: true });
+    await service.generate(engine);
+    const dashboard = new DashboardStore(projectDir).read();
+    expect(dashboard?.payload.cards).toHaveLength(4);
+    expect(dashboard?.payload.rejected.some((item) => item.reason.includes("KPI"))).toBe(true);
+  });
+
+  it("卡片总数超过 8 张时截断到 8 张", async () => {
+    const manyLLM = async () => JSON.stringify({
+      cards: Array.from({ length: 10 }, (_, i) => ({
+        title: `明细 ${i}`,
+        rationale: "明细",
+        type: "table",
+        sql: "SELECT * FROM orders LIMIT 5",
+      })),
+    });
+    const service = new ExploreService({ projectDir, cwd: tmp, callLLM: manyLLM, autoExplore: true });
+    await service.generate(engine);
+    const dashboard = new DashboardStore(projectDir).read();
+    expect(dashboard?.payload.cards).toHaveLength(8);
+  });
+
+  it("关系反馈后 Mermaid 同步更新（确认后不再标「推断」）", async () => {
+    const service = new ExploreService({ projectDir, cwd: tmp, callLLM: llm, autoExplore: true });
+    await service.generate(engine);
+
+    const before = service.getRelations()!;
+    expect(before.mermaid).toContain("user_id 推断");
+
+    const relation = before.relations.find((item) => item.id === "orders.user_id->users.id")!;
+    const after = service.feedbackRelation(relation.id, "confirm", before.revision);
+    expect(after.mermaid).not.toContain("user_id 推断");
+  });
+
   it("卡片数据按需执行；编辑与删除走 revision", async () => {
     const service = new ExploreService({ projectDir, cwd: tmp, callLLM: llm, autoExplore: true });
     await service.generate(engine);

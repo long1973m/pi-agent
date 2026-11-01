@@ -14,6 +14,18 @@ export interface ChatAttachment {
   dataUrl: string;
 }
 
+/**
+ * 时间线里的附件引用（不含 base64）。
+ *
+ * base64 只保存在 ChatService 的有界缓存里，前端通过 /api/chat/attachment/:id 取图，
+ * 这样 snapshot / SSE 不会反复传输完整图片，长时间会话也不会无限增长。
+ */
+export interface ChatAttachmentRef {
+  id: string;
+  name?: string;
+  mimeType: string;
+}
+
 /** 工具调用状态 */
 export interface ChatToolState {
   callId: string;
@@ -36,8 +48,8 @@ export interface ChatItem {
   thinking?: string;
   /** 本轮选中的技能名 */
   skill?: string;
-  /** 用户附件 */
-  attachments?: ChatAttachment[];
+  /** 用户附件（仅引用，不含 base64） */
+  attachments?: ChatAttachmentRef[];
   /** 工具调用详情 */
   tool?: ChatToolState;
   /** notice 级别 */

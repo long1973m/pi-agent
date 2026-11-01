@@ -12,6 +12,7 @@ import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { loadConfig } from "../../config.js";
 import { getActiveRemoteConnections } from "../../engine/remote-dialect.js";
+import { sanitizeMessage } from "../middleware/error-handler.js";
 
 export function createConnectionsRouter(cwd: string): Router {
   const router = Router();
@@ -29,7 +30,7 @@ export function createConnectionsRouter(cwd: string): Router {
       });
     } catch (err) {
       res.status(500).json({
-        error: { code: "CONNECTIONS_READ_FAIL", message: err instanceof Error ? err.message : String(err) },
+        error: { code: "CONNECTIONS_READ_FAIL", message: sanitizeMessage(err instanceof Error ? err.message : String(err)) },
         meta: { requestId: randomUUID() },
       });
     }

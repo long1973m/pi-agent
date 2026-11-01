@@ -990,6 +990,17 @@
       window._metricsCache = null;
       ChartsModule.page = 1;
       ChartsModule.dataset = "";
+      // 看板/关系图也有自己的 loaded/data 缓存，不清会直接早退并继续展示旧项目内容
+      if (BoardsModule.pollTimer) {
+        clearInterval(BoardsModule.pollTimer);
+        BoardsModule.pollTimer = null;
+      }
+      BoardsModule.loaded = false;
+      BoardsModule.data = null;
+      BoardsModule.status = null;
+      BoardsModule.cardData = new Map();
+      RelationsModule.loaded = false;
+      RelationsModule.data = null;
       TabCardsReset();
 
       this.render();
@@ -3873,8 +3884,14 @@
 
       if (item.role === "user") {
         const skill = item.skill ? `<span class="chat-skill-chip">技能 · ${escapeHtml(item.skill)}</span>` : "";
-        const thumbs = (item.attachments || []).map((attachment, index) =>
-          `<img class="chat-thumb" src="${escapeHtml(attachment.dataUrl)}" alt="附件 ${index + 1}" title="${escapeHtml(attachment.name || "")}">`).join("");
+        const thumbs = (item.attachments || []).map((attachment, index) => {
+          const src = attachment.id
+            ? `${API_BASE}/chat/attachment/${encodeURIComponent(attachment.id)}`
+            : (attachment.dataUrl || "");
+          return src
+            ? `<img class="chat-thumb" src="${escapeHtml(src)}" alt="附件 ${index + 1}" title="${escapeHtml(attachment.name || "")}">`
+            : "";
+        }).join("");
         return `<div class="chat-msg chat-msg-user" data-id="${id}">
           <div class="chat-msg-body">
             ${skill}
@@ -4094,7 +4111,7 @@
 
     async stop() {
       try {
-        await api.fetch("/chat/stop", { method: "POST" });
+        await api.fetch("/chat/stop", { method: "POST", body: JSON.stringify({ clientId: this.clientId }) });
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -4200,7 +4217,7 @@
 
     async respondDialog(id, value) {
       try {
-        await api.fetch("/chat/dialog", { method: "POST", body: JSON.stringify({ id, value }) });
+        await api.fetch("/chat/dialog", { method: "POST", body: JSON.stringify({ id, value, clientId: this.clientId }) });
       } catch (err) {
         showToast(err.message, "warning");
       } finally {
@@ -4321,6 +4338,7 @@
               <button class="btn btn-sm" type="button" onclick="RelationsModule.regenerate()">重新推断</button>
             </span>
           </div>
+          ${data.needsRegenerate ? `<p class="empty-state">该关系图来自旧版产物（缺少结构快照），确认/删除关系后 Mermaid 可能不同步，请点「重新推断」。</p>` : ""}
           <div class="mermaid-canvas" id="mermaid-canvas"><div class="skeleton"><div class="skeleton-block"></div></div></div>
           <div class="relations-list">${rows || '<p class="empty-state">没有推断出表间关系。若表里没有 xxx_id 一类的列，关系图可能只有实体。</p>'}</div>
         </section>`;

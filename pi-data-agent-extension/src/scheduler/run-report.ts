@@ -11,8 +11,9 @@
  * PI_DATA_AGENT_LLM_MODEL（/ PI_DATA_AGENT_LLM_API）后启用；缺配置则报告只含确定性汇总。
  */
 
-import { loadConfig } from "../config.js";
+import { loadConfig, toSecurityConfig } from "../config.js";
 import { DuckDBEngine } from "../engine/duckdb.js";
+import { SecurityChecker } from "../security.js";
 import { SchedulerTaskStore } from "./task-store.js";
 import { runScheduledTask } from "./runner.js";
 import { callLLM } from "../llm/call-llm.js";
@@ -60,6 +61,7 @@ async function main(): Promise<number> {
   });
   await engine.init();
 
+  const security = new SecurityChecker(toSecurityConfig(config));
   const llmOptions = resolveEnvLLM();
   const reportsDir = `${config.projectConfigDir}/reports`;
   const runsDir = `${config.projectConfigDir}/scheduler/runs`;
@@ -71,6 +73,8 @@ async function main(): Promise<number> {
         engine,
         reportsDir,
         runsDir,
+        security,
+        queryTimeoutMs: config.localQueryTimeoutMs,
         callLLM: llmOptions ? (prompt, system) => callLLM(prompt, llmOptions, system).then((r) => r.content) : undefined,
       });
       // 状态回写（失败计数/自暂停/最近一次产物）

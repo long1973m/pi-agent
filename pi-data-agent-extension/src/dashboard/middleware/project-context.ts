@@ -137,6 +137,17 @@ export function createProjectContext(opts: ProjectContextOptions) {
 
       const acquired = await pool.acquire(project);
       const isActive = project.id === activeProjectId;
+      if (!isActive) {
+        // 请求期间持有该 engine 的在途引用；切项目时池不会直接关闭在用的 engine
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          pool.release(project.id);
+        };
+        res.once("finish", release);
+        res.once("close", release);
+      }
       const scope: ProjectScope = {
         project,
         projectDir: project.projectDir,

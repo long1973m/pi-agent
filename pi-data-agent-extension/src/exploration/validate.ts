@@ -11,6 +11,7 @@
 
 import type { QueryResult } from "../types.js";
 import type { SecurityChecker } from "../security.js";
+import { validateWrappableSql } from "../security.js";
 import { isNumericType } from "./roles.js";
 import type { CardType, ExplorationTable, ProposedCard } from "./types.js";
 
@@ -121,6 +122,10 @@ export async function validateCard(
   if (sql.includes(";")) {
     return { ok: false, reason: "只允许单条 SQL 语句" };
   }
+  const structureError = validateWrappableSql(sql);
+  if (structureError) {
+    return { ok: false, reason: structureError };
+  }
 
   const security = ctx.security.checkSql(sql);
   if (security.action !== "allow") {
@@ -212,8 +217,20 @@ export async function validateCard(
 export async function runCardSql(
   card: { sql: string; limit: number },
   runSql: (sql: string) => Promise<QueryResult>,
+  security?: SecurityChecker,
 ): Promise<{ result?: QueryResult; error?: string }> {
   const limit = Math.max(1, Math.min(MAX_CARD_LIMIT, Number(card.limit) || DEFAULT_CARD_LIMIT));
+  // 落盘文件可能被手改：执行前再做一次结构校验与只读/路径检查
+  const structureError = validateWrappableSql(card.sql);
+  if (structureError) {
+    return { error: structureError };
+  }
+  if (security) {
+    const check = security.checkSql(card.sql);
+    if (check.action !== "allow") {
+      return { error: check.reason ?? check.confirmMessage ?? "SQL 未通过安全校验" };
+    }
+  }
   try {
     const result = await runSql(`SELECT * FROM (${normalizeSql(card.sql)}) AS __explore_card LIMIT ${limit}`);
     return { result };

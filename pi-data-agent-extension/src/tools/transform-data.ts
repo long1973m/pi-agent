@@ -8,10 +8,13 @@ import type { ToolDefinition, AgentToolResult, ExtensionContext } from "@earendi
 import { Type } from "@sinclair/typebox";
 import type { ToolContext, ToolRegisterParams } from "./tool-context.js";
 import { executeWithRecovery, recoveryResultToToolResult } from "../error-recovery.js";
+import { resolveConfirmGate } from "../security.js";
 
 const TransformDataParams = Type.Object({
   sql: Type.String({
-    description: "写操作 SQL（CREATE TABLE AS SELECT / INSERT / UPDATE / DELETE / DROP）",
+    description:
+      "写操作 SQL（CREATE TABLE AS SELECT / INSERT / UPDATE / DELETE / DROP）。" +
+      "字符串只允许标准单引号写法；E'...' 与 $$...$$ 会被安全层拒绝。",
   }),
   output_table: Type.Optional(Type.String({
     description: "输出表名（CTAS 时），用于返回新表概览",
@@ -50,11 +53,21 @@ export function createTransformDataTool(params: ToolRegisterParams): ToolDefinit
         };
       }
 
-      // 2. 强制确认（写操作），autoConfirmWrite=true 时跳过
-      if (!rt.config.autoConfirmWrite && ctx.ui) {
-        const msg = sqlCheck.confirmMessage
-          ?? `Write operation: "${args.sql.slice(0, 80)}${args.sql.length > 80 ? "..." : ""}". Proceed?`;
-        const confirmed = await ctx.ui.confirm("Transform Data", msg, { timeout: 30000 });
+      // 2. 强制确认（写操作）；无 UI 且未显式 autoConfirmWrite 时 fail-closed 拒绝（v0.11 S-1）
+      const msg = sqlCheck.confirmMessage
+        ?? `Write operation: "${args.sql.slice(0, 80)}${args.sql.length > 80 ? "..." : ""}". Proceed?`;
+      const gate = resolveConfirmGate(msg, {
+        autoConfirmWrite: rt.config.autoConfirmWrite,
+        hasUi: Boolean(ctx.ui),
+      });
+      if (gate.action === "block") {
+        return {
+          content: [{ type: "text", text: `Security blocked: ${gate.reason}` }],
+          details: { toolName: "transform_data", blocked: true, reason: gate.reason },
+        };
+      }
+      if (gate.action === "confirm") {
+        const confirmed = await ctx.ui.confirm("Transform Data", gate.confirmMessage, { timeout: 30000 });
         if (!confirmed) {
           return {
             content: [{ type: "text", text: "Operation cancelled by user." }],
@@ -66,7 +79,7 @@ export function createTransformDataTool(params: ToolRegisterParams): ToolDefinit
       // 3. 执行（带错误恢复）
       const recovery = await executeWithRecovery(
         async () => {
-          const { rowCount } = await rt.engine!.exec(args.sql);
+          const { rowCount } = await rt.engine!.exec(args.sql, rt.config.localQueryTimeoutMs);
 
           // 返回新表概览（如果有 output_table）
           let tableInfo: string | undefined;

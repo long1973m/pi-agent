@@ -12,7 +12,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 /** 项目数据源类型 */
@@ -63,8 +63,10 @@ export function makeProjectId(projectDir: string): string {
  */
 export class ProjectRegistry {
   private filePath: string;
-  /** 内存缓存（避免每个请求都读盘；写入后失效） */
+  /** 内存缓存（避免每个请求都读盘；写入或文件 mtime 变化后失效） */
   private cache: RegistryFile | null = null;
+  /** 缓存对应的文件 mtime（跨进程写入后据此重新加载） */
+  private cacheMtimeMs = -1;
 
   constructor(globalConfigDir: string) {
     this.filePath = join(globalConfigDir, "projects.json");
@@ -158,9 +160,17 @@ export class ProjectRegistry {
   }
 
   private read(): RegistryFile {
-    if (this.cache) return this.cache;
+    if (this.cache) {
+      try {
+        const mtime = statSync(this.filePath).mtimeMs;
+        if (mtime === this.cacheMtimeMs) return this.cache;
+      } catch {
+        // 文件被删除/不可读 → 走下面的重新加载路径
+      }
+    }
     if (!existsSync(this.filePath)) {
       this.cache = { revision: 0, projects: [] };
+      this.cacheMtimeMs = 0;
       return this.cache;
     }
     try {
@@ -177,9 +187,11 @@ export class ProjectRegistry {
       } else {
         this.cache = { revision: 0, projects: [] };
       }
+      this.cacheMtimeMs = statSync(this.filePath).mtimeMs;
     } catch (err) {
       console.warn(`[ProjectRegistry] 注册表解析失败，降级为空列表: ${this.filePath}`, err);
       this.cache = { revision: 0, projects: [] };
+      this.cacheMtimeMs = 0;
     }
     return this.cache;
   }
@@ -193,6 +205,7 @@ export class ProjectRegistry {
       writeFileSync(tmp, JSON.stringify(next, null, 2), "utf-8");
       renameSync(tmp, this.filePath);
       this.cache = next;
+      try { this.cacheMtimeMs = statSync(this.filePath).mtimeMs; } catch { this.cacheMtimeMs = 0; }
     } catch (err) {
       try { unlinkSync(tmp); } catch { /* 清理失败忽略 */ }
       throw err;

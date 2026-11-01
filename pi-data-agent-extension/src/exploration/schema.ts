@@ -23,6 +23,9 @@ export const MAX_PROMPT_TABLES = 20;
 /** 样例行数 */
 const SAMPLE_ROWS = 3;
 
+/** 样例查询超时（毫秒）：样例只是提示词辅助，不能拖死共享连接 */
+const SAMPLE_TIMEOUT_MS = 10_000;
+
 /** 系统 schema 排除 */
 const SYSTEM_SCHEMAS = new Set(["information_schema", "pg_catalog", "system", "temp"]);
 
@@ -128,7 +131,7 @@ export async function collectSchema(
     let sample: Array<Record<string, unknown>> | undefined;
     if (withSamples) {
       try {
-        const sampleResult = await engine.query(`SELECT * FROM ${qName} LIMIT ${SAMPLE_ROWS}`);
+        const sampleResult = await engine.query(`SELECT * FROM ${qName} LIMIT ${SAMPLE_ROWS}`, SAMPLE_TIMEOUT_MS);
         sample = sampleResult.rows.map((row) => {
           const record: Record<string, unknown> = {};
           sampleResult.columns.forEach((column, index) => {

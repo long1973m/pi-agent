@@ -93,6 +93,12 @@ export function createScheduleReportTool(params: ToolRegisterParams): ToolDefini
               if (!isSelectOnlySql(q.sql)) {
                 return errResult(`安全拦截：「${q.title}」不是 SELECT-only SQL（安全红线：定时执行只读）`);
               }
+              const check = rt.security?.checkSql(q.sql);
+              if (check && check.action !== "allow") {
+                return errResult(
+                  `安全拦截：「${q.title}」未通过安全检查（${check.reason ?? check.confirmMessage ?? "非 allow"}）`
+                );
+              }
             }
             if (store.get(args.task_id)) return errResult(`任务已存在: ${args.task_id}（可用 update 修改）`);
 
@@ -139,6 +145,12 @@ export function createScheduleReportTool(params: ToolRegisterParams): ToolDefini
               for (const q of args.queries) {
                 if (!q.title?.trim() || !q.sql?.trim()) return errResult("每条 query 需要 title 与 sql");
                 if (!isSelectOnlySql(q.sql)) return errResult(`安全拦截：「${q.title}」不是 SELECT-only SQL`);
+                const check = rt.security?.checkSql(q.sql);
+                if (check && check.action !== "allow") {
+                  return errResult(
+                    `安全拦截：「${q.title}」未通过安全检查（${check.reason ?? check.confirmMessage ?? "非 allow"}）`
+                  );
+                }
               }
               patch.queries = args.queries.map((q) => ({ title: q.title.trim(), sql: q.sql.trim() }));
             }
@@ -170,6 +182,8 @@ export function createScheduleReportTool(params: ToolRegisterParams): ToolDefini
               engine: rt.engine,
               reportsDir,
               runsDir,
+              security: rt.security,
+              queryTimeoutMs: rt.config.localQueryTimeoutMs,
             }, { force: true });
             store.upsert(task); // 回写失败计数/自暂停状态
             const text = result.ok
@@ -238,21 +252,39 @@ function errResult(message: string): AgentToolResult<unknown> {
   };
 }
 
-/** 生成 crontab 安装行（SR-4） */
+/** 生成 crontab 安装行（SR-4）；所有路径都做 shell 引号，避免含空格的项目路径静默失败 */
 function buildCronLine(task: ScheduledTask, projectDir: string, cwd: string): string {
   const runnerJs = join(dirname(fileURLToPath(import.meta.url)), "..", "scheduler", "run-report.js");
-  return `${task.cron} cd ${cwd} && ${process.execPath} ${runnerJs} --task ${task.id} >> ${join(projectDir, "scheduler", "cron.log")} 2>&1`;
+  const logPath = join(projectDir, "scheduler", "cron.log");
+  return (
+    `${task.cron} cd ${shellQuote(cwd)} && ${shellQuote(process.execPath)} ${shellQuote(runnerJs)} ` +
+    `--task ${task.id} >> ${shellQuote(logPath)} 2>&1`
+  );
+}
+
+/** 单引号转义，供 cron 行使用（POSIX shell：' → '\''） */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 /** 写入用户 crontab（安全红线 4：确认门；无 UI 时拒绝并只给指引） */
 async function installCronLine(cronLine: string, ctx: ExtensionContext): Promise<string> {
   if (!ctx.ui) {
-    return "⚠️ 无 UI 环境不自动写入 crontab。请手动执行：\n( crontab -l 2>/dev/null; echo '" + cronLine + "' ) | crontab -";
+    return "⚠️ 无 UI 环境不自动写入 crontab。请手动执行：\n( crontab -l 2>/dev/null; echo " + shellQuote(cronLine) + " ) | crontab -";
   }
   const confirmed = await ctx.ui.confirm("Schedule Report", `将以下行写入你的 crontab？\n\n${cronLine}`, { timeout: 30000 });
   if (!confirmed) return "已取消 crontab 写入（安装指引见上文，可手动执行）。";
   try {
-    const existing = execFileSync("crontab", ["-l"], { encoding: "utf-8" });
+    // 只有「用户还没有 crontab」才按空状态处理；权限/瞬时错误必须让写入失败，
+    // 否则后续 `crontab -` 会把用户原有 crontab 覆盖成只剩这一行。
+    let existing = "";
+    try {
+      existing = execFileSync("crontab", ["-l"], { encoding: "utf-8" });
+    } catch (err) {
+      const detail = String((err as { stderr?: string | Buffer })?.stderr ?? "") +
+        String((err as { message?: string })?.message ?? "");
+      if (!/no crontab/i.test(detail)) throw err;
+    }
     execFileSync("crontab", ["-"], { input: `${existing.trimEnd()}\n${cronLine}\n`, encoding: "utf-8" });
     return "✅ 已写入 crontab。卸载：crontab -e 删除该行。";
   } catch (err) {
