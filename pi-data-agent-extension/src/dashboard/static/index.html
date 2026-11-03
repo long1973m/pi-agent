@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Pi Data Agent Dashboard</title>
-<link rel="stylesheet" href="style.css?v=0.20.0">
+<link rel="stylesheet" href="style.css?v=0.23.0">
 <script>
   // 主题初始化（在 CSS 加载前执行，避免闪烁）
   const savedTheme = localStorage.getItem("dashboard-theme") || "dark";
@@ -49,6 +49,7 @@
       <li class="nav-item" data-tab="board"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg>看板</li>
       <li class="nav-item active" data-tab="overview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>概览</li>
       <li class="nav-item" data-tab="data"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>数据</li>
+      <li class="nav-item" data-tab="query"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>查询</li>
       <li class="nav-item" data-tab="knowledge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/><path d="M9 7h7"/><path d="M9 11h5"/></svg>知识</li>
       <li class="nav-item" data-tab="assets"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 7.5-9.17 4.16a2 2 0 0 1-1.66 0L2 7.5"/><path d="m22 12.5-9.17 4.16a2 2 0 0 1-1.66 0L2 12.5"/><path d="m22 17.5-9.17 4.16a2 2 0 0 1-1.66 0L2 17.5"/></svg>产物</li>
       <li class="nav-item" data-tab="automation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>自动化</li>
@@ -88,7 +89,8 @@
               <option value="">不使用技能</option>
             </select>
             <label class="chat-toggle-all"><input type="checkbox" id="chat-show-all-skills" onchange="ChatModule.toggleAllSkills(this.checked)"> 显示全部技能</label>
-            <span class="chat-lease-hint" id="chat-lease-hint" hidden>另一个标签页正在编辑</span>
+            <span class="chat-lease-hint" id="chat-lease-hint" hidden>只读</span>
+            <button class="btn btn-sm chat-lease-btn" id="chat-lease-btn" type="button" hidden onclick="ChatModule.takeoverLease()">接管编辑</button>
           </div>
           <textarea class="chat-input" id="chat-input" rows="3" placeholder="描述你的分析需求，Enter 发送，Shift+Enter 换行"></textarea>
           <div class="chat-composer-actions">
@@ -204,6 +206,38 @@
               <p class="empty-state">加载或连接数据后，这里会显示数据关系图。</p>
             </div>
           </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- ===================== 查询（v0.23 W-2） ===================== -->
+    <div id="tab-query" class="tab-panel">
+      <div class="panel-header">
+        <h2>查询</h2>
+        <div class="panel-header-actions">
+          <span class="panel-note">只读 SQL · 结果上限 5000 行</span>
+        </div>
+      </div>
+      <div class="panel-body">
+        <section class="panel query-editor-panel">
+          <div class="query-editor-wrap">
+            <div class="query-gutter" id="query-gutter" aria-hidden="true">1</div>
+            <textarea
+              id="query-input"
+              class="query-input"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="SELECT * FROM your_table LIMIT 100;&#10;&#10;Ctrl / Cmd + Enter 运行"></textarea>
+          </div>
+          <div class="query-toolbar">
+            <button class="btn btn-primary btn-sm" id="query-run-btn" type="button">运行</button>
+            <button class="btn btn-sm btn-ghost" id="query-clear-btn" type="button">清空</button>
+            <span class="query-status" id="query-status"></span>
+            <span class="query-hint">只读；写语句会被拒绝</span>
+          </div>
+        </section>
+        <section class="panel" id="query-result-panel">
+          <p class="empty-state">输入只读 SQL 后按 Ctrl / Cmd + Enter 运行。结果可复制、导出 CSV、存为已验证口径或固定到看板。</p>
         </section>
       </div>
     </div>
@@ -381,7 +415,7 @@
   </main>
 </div>
 <div class="toast-container" id="toast-container"></div>
-<script src="markdown.js?v=0.20.0"></script>
-<script src="app.js?v=0.20.0"></script>
+<script src="markdown.js?v=0.23.0"></script>
+<script src="app.js?v=0.23.0"></script>
 </body>
 </html>

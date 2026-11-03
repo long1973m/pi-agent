@@ -49,6 +49,7 @@ import { createScheduledTasksRouter } from "./routes/scheduled-tasks.js";
 import { createProjectsRouter } from "./routes/projects.js";
 import { createChatRouter } from "./routes/chat.js";
 import { createExploreRouter } from "./routes/explore.js";
+import { createSqlRunnerRouter } from "./routes/sql-runner.js";
 import { createProjectContext } from "./middleware/project-context.js";
 import { ProjectRegistry, makeProjectId } from "./services/project-registry.js";
 import { ProjectEnginePool } from "./services/project-scope.js";
@@ -59,6 +60,7 @@ import type { DataDictionaryManager } from "../hooks/data-dictionary.js";
 import type { QueryMemoryManager } from "../hooks/query-memory.js";
 import type { ChatService } from "./chat/service.js";
 import type { AppConfig } from "../config.js";
+import type { SecurityChecker } from "../security.js";
 import { createLogger } from "../utils/logger.js";
 
 const logger = createLogger("dashboard");
@@ -88,6 +90,10 @@ export interface DashboardDependencies {
   allowedPaths?: string[];
   /** v0.19: 面板对话服务（仅 `pida` 入口注入；TUI 的 /dashboard 为 undefined） */
   chat?: ChatService;
+  /** v0.23: 运行时安全层（SQL Runner 等写入口复用，避免按磁盘配置重建） */
+  security?: SecurityChecker;
+  /** v0.23: 运行时配置（超时/结果上限；缺省时按项目配置重建） */
+  runtimeConfig?: AppConfig;
 }
 
 /**
@@ -190,6 +196,8 @@ export async function createDashboardServer(
   }));
   // v0.20: 自动探索产物（关系图 / 看板）按项目作用域读写
   app.use(createExploreRouter(deps));
+  // v0.23 W-1: 只读 SQL Runner
+  app.use(createSqlRunnerRouter(deps));
 
   // ======== API 路由 ========
   app.use(createHealthRouter(writeToken));
@@ -205,6 +213,7 @@ export async function createDashboardServer(
     uploadsDir: deps.uploadsDir,
     engine: deps.engine,
     dataDictionary: deps.dictionaryManager ?? null,
+    globalConfigDir,
   }));
   app.use(createReportsRouter(deps));
   app.use(createDictionariesRouter(deps));

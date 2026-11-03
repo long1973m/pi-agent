@@ -113,6 +113,8 @@ function toDashboardDependencies(rt: RuntimeContext): DashboardDependencies {
     uploadsDir: rt.config.uploadsDir,
     globalConfigDir: rt.config.globalConfigDir,
     allowedPaths: rt.config.allowedPaths,
+    security: rt.security,
+    runtimeConfig: rt.config,
   };
 }
 
@@ -152,6 +154,12 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
         dbPath: config.dbPath,
         previewLimit: config.previewLimit,
         outputDir: config.outputDir,
+        maxResultRows: config.maxResultRows,
+        maxResultBytes: config.maxResultBytes,
+        memoryLimit: config.duckdbMemoryLimit,
+        tempDirectory: config.duckdbTempDirectory,
+        threads: config.duckdbThreads,
+        metadataTimeoutMs: config.metadataTimeoutMs,
       });
       await engine.init();
       logger.debug(`DuckDB connected: ${config.dbPath}`);

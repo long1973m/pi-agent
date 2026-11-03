@@ -29,6 +29,7 @@ interface FakeSession {
 function makeFakeSession(options: {
   streaming?: boolean;
   skills?: Array<{ name: string; description: string; owned?: boolean }>;
+  entries?: unknown[];
   promptImpl?: (text: string, opts: Record<string, unknown>) => Promise<void>;
 } = {}): FakeSession {
   const listeners: Array<(event: unknown) => void> = [];
@@ -71,7 +72,10 @@ function makeFakeSession(options: {
       return new Promise<void>(() => {});
     },
     abort: async () => {},
-    sessionManager: { getCwd: () => "/tmp/project" },
+    sessionManager: {
+      getCwd: () => "/tmp/project",
+      getBranch: () => options.entries ?? [],
+    },
   } as unknown as AgentSession;
 
   return {
@@ -166,6 +170,32 @@ describe("ChatService 事件归并", () => {
 
     // 同一 callId 不会重复插条目
     expect(chat.snapshot().items.filter((item) => item.role === "tool")).toHaveLength(1);
+  });
+
+  it("工具返回图片 → 附件引用 + 可取回（v0.23）", () => {
+    const { chat, fake } = makeService();
+    fake.emit({ type: "tool_execution_start", toolCallId: "call-img", toolName: "visualize", args: { sql: "select 1" } });
+    fake.emit({
+      type: "tool_execution_end",
+      toolCallId: "call-img",
+      toolName: "visualize",
+      result: {
+        content: [
+          { type: "text", text: "图表已生成" },
+          { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUg==" },
+        ],
+      },
+      isError: false,
+    });
+
+    const done = chat.snapshot().items.find((item) => item.role === "tool");
+    expect(done?.tool?.resultText).toBe("图表已生成");
+    expect(done?.tool?.images).toHaveLength(1);
+    expect(done?.tool?.images?.[0].mimeType).toBe("image/png");
+
+    const stored = chat.getAttachment(done!.tool!.images![0].id);
+    expect(stored?.mimeType).toBe("image/png");
+    expect(stored?.data).toBe("iVBORw0KGgoAAAANSUhEUg==");
   });
 
   it("外部送达的用户消息（非本面板发送）正常入流", () => {
@@ -286,39 +316,108 @@ describe("ChatService 确认门", () => {
 });
 
 // ============================================================================
+// 会话恢复（v0.23 W-4）
+// ============================================================================
+
+describe("ChatService 历史回填", () => {
+  it("从 getBranch 重建 user/assistant/tool 时间线，含工具图片与参数", () => {
+    const { chat } = makeService({
+      entries: [
+        {
+          type: "message",
+          id: "u1",
+          timestamp: "2026-01-01T00:00:00Z",
+          message: { role: "user", content: [{ type: "text", text: "看看销售" }] },
+        },
+        {
+          type: "message",
+          id: "a1",
+          timestamp: "2026-01-01T00:00:01Z",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: "我来查询" },
+              { type: "toolCall", id: "tc1", name: "query_data", arguments: { sql: "select 1" } },
+            ],
+          },
+        },
+        {
+          type: "message",
+          id: "t1",
+          timestamp: "2026-01-01T00:00:02Z",
+          message: {
+            role: "toolResult",
+            toolCallId: "tc1",
+            toolName: "query_data",
+            content: [
+              { type: "text", text: "1 行结果" },
+              { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUg==" },
+            ],
+          },
+        },
+        {
+          type: "message",
+          id: "a2",
+          timestamp: "2026-01-01T00:00:03Z",
+          message: { role: "assistant", content: [{ type: "text", text: "完成了" }] },
+        },
+      ],
+    });
+
+    const items = chat.snapshot().items;
+    expect(items.map((item) => item.role)).toEqual(["user", "assistant", "tool", "assistant"]);
+    expect(items[0].text).toBe("看看销售");
+    expect(items[1].text).toBe("我来查询");
+    expect(items[2].tool?.name).toBe("query_data");
+    expect(items[2].tool?.args).toEqual({ sql: "select 1" });
+    expect(items[2].tool?.resultText).toBe("1 行结果");
+    expect(items[2].tool?.images).toHaveLength(1);
+    expect(items[3].text).toBe("完成了");
+  });
+});
+
+// ============================================================================
 // 编辑租约
 // ============================================================================
 
 describe("ChatService 编辑租约", () => {
-  it("首个 clientId 拿到写权限，新 clientId 夺取后旧的只读", () => {
+  it("SSE 连接只注册不抢占；显式接管后才可写，新 client 接管后旧的只读", () => {
     const { chat } = makeService();
-    const first = chat.isWritable("tab-a");
-    expect(first).toBe(true);
+    const a = makeSSERequest("tab-a");
+    chat.stream(a.req, makeSSEResponse());
+
+    // v0.23 W-4: 建连不再自动拿租约
+    expect(chat.snapshot().leaseHolder).toBeNull();
+    expect(chat.isWritable("tab-a")).toBe(false);
+
+    chat.claimLease("tab-a");
+    expect(chat.isWritable("tab-a")).toBe(true);
     expect(chat.snapshot().leaseHolder).toBe("tab-a");
 
-    // 新标签页建立 SSE → 夺取租约
     chat.claimLease("tab-b");
     expect(chat.snapshot().leaseHolder).toBe("tab-b");
     expect(chat.isWritable("tab-a")).toBe(false);
   });
 
-  it("无 clientId 的调用（curl / 测试）不受租约限制", () => {
+  it("无 clientId 的调用一律只读", () => {
     const { chat } = makeService();
-    chat.isWritable("tab-a");
-    expect(chat.isWritable("")).toBe(true);
+    expect(chat.isWritable("")).toBe(false);
+    expect(chat.snapshot().leaseHolder).toBeNull();
   });
 
-  it("写标签页断开后，剩余标签页自动接管租约", () => {
+  it("写标签页断开后租约清空，不自动移交给其它标签页", () => {
     const { chat } = makeService();
     const a = makeSSERequest("tab-a");
     chat.stream(a.req, makeSSEResponse());
     const b = makeSSERequest("tab-b");
     chat.stream(b.req, makeSSEResponse());
+    chat.claimLease("tab-b");
     expect(chat.snapshot().leaseHolder).toBe("tab-b");
 
     b.close();
-    expect(chat.snapshot().leaseHolder).toBe("tab-a");
+    expect(chat.snapshot().leaseHolder).toBeNull();
     expect(chat.isWritable("tab-b")).toBe(false);
+    expect(chat.isWritable("tab-a")).toBe(false);
   });
 });
 
@@ -393,6 +492,7 @@ describe("对话路由参数校验", () => {
 
   it("超过 4 张图片 / 非法 MIME / 超长消息被拒", () => {
     const { chat } = makeService();
+    chat.claimLease("tab-a");
     const router = createChatRouter(chat);
 
     const tooMany = makeResponse();
@@ -418,7 +518,7 @@ describe("对话路由参数校验", () => {
   it("非租约持有者发送被拒（LEASE_REQUIRED）", () => {
     const { chat } = makeService();
     const router = createChatRouter(chat);
-    chat.isWritable("tab-a");
+    chat.claimLease("tab-a");
 
     const res = makeResponse();
     findHandler(router, "post", "/api/chat/message")({ body: { text: "hi", clientId: "tab-b" } } as Request, res);
@@ -428,6 +528,7 @@ describe("对话路由参数校验", () => {
 
   it("对话框应答：未知 id 返回 404，已知 id resolve", () => {
     const { chat } = makeService();
+    chat.claimLease("tab-a");
     const router = createChatRouter(chat);
     void chat.request({ method: "confirm", title: "确认" });
     const id = chat.snapshot().pendingDialogs[0].id;

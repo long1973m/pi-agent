@@ -20,13 +20,14 @@ import { createVisualizeTool } from "../tools/visualize.js";
 import { detectAmbiguity } from "../hooks/active-questioning.js";
 import type { ToolContext } from "../tools/tool-context.js";
 import { existsSync, statSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { cwd } from "node:process";
+import { fileURLToPath } from "node:url";
 import { defineScriptSuite } from "./helpers/vitest-suite.js";
 import { pythonChartingAvailable, pythonChartingSkipReason } from "./helpers/python-charting.js";
 
 const TEST_CWD = cwd();
-const FIXTURES_DIR = join(TEST_CWD, "src", "eval", "fixtures");
+const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
 const mockCtx = {
   ui: null,

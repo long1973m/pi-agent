@@ -19,6 +19,7 @@ import { PREVIEW_MAX_ROWS } from "../config.js";
 import { normalizeSql } from "../../utils/sql-normalizer.js";
 import { quoteSqlIdentifier } from "../../utils/sql.js";
 import { TableCardStore } from "../../table-cards/store.js";
+import { DictionaryStore } from "../services/dictionary-store.js";
 import { createLogger } from "../../utils/logger.js";
 import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 
@@ -34,14 +35,19 @@ const queryCache = new Map<string, { data: unknown; expireAt: number }>();
 const CACHE_TTL = 5 * 60 * 1000; // 5分钟
 
 /**
- * 获取缓存key
+ * 获取缓存 key（@internal 供隔离回归测试使用）
  *
- * key 格式 `<prefix>:<table>:<hash>`——显式带表名分段，
- * 使删表时能按表名精确失效（见 invalidateTableCache）。
+ * v0.21 P0-1：key 显式带项目 id。两个项目有同名表时，preview/schema/stats
+ * 不能共享缓存，否则切项目会显示另一个项目的数据。
  */
-function getCacheKey(prefix: string, table: string, params: Record<string, string | number>): string {
+function getCacheKey(
+  projectId: string,
+  prefix: string,
+  table: string,
+  params: Record<string, string | number>,
+): string {
   const str = JSON.stringify(params);
-  return `${prefix}:${table}:${createHash("md5").update(str).digest("hex")}`;
+  return `${projectId}:${prefix}:${table}:${createHash("md5").update(str).digest("hex")}`;
 }
 
 /** 获取缓存数据 */
@@ -56,16 +62,17 @@ function getCache<T>(key: string): T | null {
 }
 
 /**
- * 按表名失效缓存条目
+ * 按项目 + 表名失效缓存条目（@internal 供隔离回归测试使用）
  *
- * key 格式为 `<prefix>:<table>:<hash>`，按分段比对而非字符串包含，
- * 避免表名互为子串时误删（`sales` 不应失效 `sales_detail` 的缓存）。
+ * key 格式为 `<projectId>:<prefix>:<table>:<hash>`；按分段比对而非字符串包含，
+ * 避免表名互为子串时误删（`sales` 不应失效 `sales_detail` 的缓存），
+ * 也避免删 A 项目的表清掉 B 项目的同名表缓存。
  */
-function invalidateTableCache(table: string): number {
+function invalidateTableCache(projectId: string, table: string): number {
   let removed = 0;
   for (const key of Array.from(queryCache.keys())) {
     const parts = key.split(":");
-    if (parts.length >= 3 && parts[1] === table) {
+    if (parts.length >= 4 && parts[0] === projectId && parts[2] === table) {
       queryCache.delete(key);
       removed++;
     }
@@ -91,6 +98,14 @@ function setCache(key: string, data: unknown): void {
   }
   queryCache.set(key, { data, expireAt: Date.now() + CACHE_TTL });
 }
+
+/** @internal 测试专用：跨项目缓存隔离回归 */
+export const cacheTesting = {
+  getCacheKey,
+  invalidateTableCache,
+  get: getCache,
+  set: setCache,
+};
 
 export function createDatasetsRouter(deps: DatasetDependencies): Router {
   const router = Router();
@@ -150,7 +165,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
     }
 
     try {
-      const cacheKey = getCacheKey("preview", table, { table, rows: rows || 50 });
+      const cacheKey = getCacheKey(scope.project.id, "preview", table, { table, rows: rows || 50 });
       const cached = getCache(cacheKey);
       if (cached) {
         res.json({
@@ -190,7 +205,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
     }
 
     try {
-      const cacheKey = getCacheKey("schema", table, { table });
+      const cacheKey = getCacheKey(scope.project.id, "schema", table, { table });
       const cached = getCache(cacheKey);
       if (cached) {
         res.json({
@@ -231,7 +246,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
     }
 
     try {
-      const cacheKey = getCacheKey("stats", table, { table, mode });
+      const cacheKey = getCacheKey(scope.project.id, "stats", table, { table, mode });
       const cached = getCache(cacheKey);
       if (cached) {
         res.json({
@@ -373,7 +388,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
         dictionary: false,
       };
 
-      cleaned.queryCache = invalidateTableCache(table);
+      cleaned.queryCache = invalidateTableCache(scope.project.id, table);
 
       try {
         cleaned.tableCard = new TableCardStore(scope.projectDir).remove(table);
@@ -382,7 +397,14 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
       }
 
       try {
-        cleaned.dictionary = deps.dictionaryManager?.removeDictionary(table) ?? false;
+        // v0.21 P0-1：字典清理必须落在请求作用域的项目上。
+        // 活跃项目复用运行时管理器（同一目录，且能同步内存缓存）；
+        // 非活跃项目一律按 scope.projectDir 构造 store，避免删 A 表清掉 B 的字典。
+        if (scope.isActive && deps.dictionaryManager) {
+          cleaned.dictionary = deps.dictionaryManager.removeDictionary(table);
+        } else {
+          cleaned.dictionary = new DictionaryStore(scope.projectDir, scope.engine).remove(table);
+        }
       } catch (dictErr) {
         logger.debug(`清理字典条目失败 ${table}: ${dictErr instanceof Error ? dictErr.message : String(dictErr)}`);
       }

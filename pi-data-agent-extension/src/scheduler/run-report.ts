@@ -16,6 +16,9 @@ import { DuckDBEngine } from "../engine/duckdb.js";
 import { SecurityChecker } from "../security.js";
 import { SchedulerTaskStore } from "./task-store.js";
 import { runScheduledTask } from "./runner.js";
+import { runAlertTask } from "./alerts.js";
+import { PersistenceManager } from "../persistence.js";
+import { join } from "node:path";
 import { callLLM } from "../llm/call-llm.js";
 import type { CallLLMOptions } from "../llm/call-llm.js";
 
@@ -47,6 +50,7 @@ async function main(): Promise<number> {
   const cwd = process.env.PI_DATA_AGENT_CWD ?? process.cwd();
   const config = loadConfig({ cwd });
   const store = new SchedulerTaskStore(config.projectConfigDir);
+  const persistence = new PersistenceManager(config.globalConfigDir, config.projectConfigDir);
   const tasks = runAll ? store.list().filter((t) => t.enabled) : store.list().filter((t) => t.id === taskId);
 
   if (tasks.length === 0) {
@@ -58,6 +62,12 @@ async function main(): Promise<number> {
     dbPath: config.dbPath,
     previewLimit: config.previewLimit,
     outputDir: config.outputDir,
+    maxResultRows: config.maxResultRows,
+    maxResultBytes: config.maxResultBytes,
+    memoryLimit: config.duckdbMemoryLimit,
+    tempDirectory: config.duckdbTempDirectory,
+    threads: config.duckdbThreads,
+    metadataTimeoutMs: config.metadataTimeoutMs,
   });
   await engine.init();
 
@@ -69,12 +79,31 @@ async function main(): Promise<number> {
   let failures = 0;
   try {
     for (const task of tasks) {
+      if (task.kind === "alert") {
+        const result = await runAlertTask(task, {
+          engine,
+          alertsDir: join(config.projectConfigDir, "alerts"),
+          queryTimeoutMs: config.localQueryTimeoutMs,
+        });
+        store.upsert(task);
+        if (result.error) {
+          failures++;
+          console.error(`[fail] ${task.id}: ${result.error}`);
+        } else if (result.fired) {
+          console.log(`[alert] ${task.id}: ${result.event?.message}`);
+        } else {
+          console.log(`[ok]   ${task.id}: not fired${result.suppressed ? ` (${result.suppressed})` : ""}`);
+        }
+        continue;
+      }
+
       const result = await runScheduledTask(task, {
         engine,
         reportsDir,
         runsDir,
         security,
         queryTimeoutMs: config.localQueryTimeoutMs,
+        loadVerifiedQueries: () => persistence.loadVerifiedQueries(),
         callLLM: llmOptions ? (prompt, system) => callLLM(prompt, llmOptions, system).then((r) => r.content) : undefined,
       });
       // 状态回写（失败计数/自暂停/最近一次产物）

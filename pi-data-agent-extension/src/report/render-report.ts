@@ -25,6 +25,8 @@ export interface RenderReportParams {
   metaSummary?: string;
   /** reports 目录路径（用于生成索引页） */
   reportsDir?: string;
+  /** v0.21：会话内工具结果的可追溯 provenance 覆盖 */
+  provenance?: { total: number; traced: number; ids: string[] };
 }
 
 /** 报告渲染结果 */
@@ -75,9 +77,20 @@ export function renderReport(params: RenderReportParams): RenderReportResult {
   // meta datasets 用于索引页标签
   const metaDatasets = filteredDict?.map((e) => e.tableName).join(",") ?? "";
 
+  // v0.21：会话报告的证据覆盖面板（provenance id 来自工具结果文本）
+  const trustPanelHtml = params.provenance
+    ? `<section style="border-left:3px solid #90caf9;padding:10px 14px;margin:16px 0;background:#f7fbff;">
+  <h2 style="font-size:15px;margin:0 0 6px;">证据覆盖</h2>
+  <p style="margin:0 0 6px;font-size:13px;">可追溯 provenance：${params.provenance.traced}/${params.provenance.total} 条工具结果</p>
+  <p style="margin:0;font-size:12px;color:#555;">${params.provenance.ids.length > 0
+    ? params.provenance.ids.map((id) => id.replace(/[^a-z0-9-]/gi, "")).map((id) => `<code>${id}</code>`).join(" ")
+    : "本次会话没有可追溯的 provenance（可能未开启 Trust Pipeline）。"}</p>
+</section>`
+    : "";
+
   const baseHtml = buildHtmlFrame({
     title, generatedAt, messagesHtml,
-    chartsHtml: "", tocHtml, dictPanelHtml,
+    chartsHtml: "", tocHtml, dictPanelHtml, trustPanelHtml,
     metaSummary, metaDatasets, indexLinkHtml,
   });
   const baseSizeBytes = Buffer.byteLength(baseHtml, "utf-8");
@@ -93,7 +106,7 @@ export function renderReport(params: RenderReportParams): RenderReportResult {
   // 7. 组装最终 HTML
   const html = buildHtmlFrame({
     title, generatedAt, messagesHtml, chartsHtml, tocHtml,
-    dictPanelHtml, metaSummary, metaDatasets, indexLinkHtml,
+    dictPanelHtml, trustPanelHtml, metaSummary, metaDatasets, indexLinkHtml,
   });
 
   // 8. 更新索引页（不阻塞，失败不影响报告生成 — 红线 R6）

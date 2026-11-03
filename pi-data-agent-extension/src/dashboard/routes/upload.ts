@@ -27,12 +27,14 @@ import { writeFileSync, readdirSync, unlinkSync, statSync, existsSync, mkdirSync
 import { join, extname } from "node:path";
 import { loadFileIntoTable, deriveTableName } from "../../tools/load-data.js";
 import type { DuckDBEngine } from "../../engine/duckdb.js";
-import type { DataDictionaryManager } from "../../hooks/data-dictionary.js";
+import { DataDictionaryManager } from "../../hooks/data-dictionary.js";
+import { PersistenceManager } from "../../persistence.js";
 import { profileTable } from "../../hooks/data-profile.js";
 import type { TableProfile } from "../../hooks/data-profile.js";
 import { createLogger } from "../../utils/logger.js";
 import { formatFileSize } from "../../utils/format.js";
 import { scopeOf, fallbackScope } from "../middleware/project-context.js";
+import type { ProjectScope } from "../services/project-scope.js";
 
 const logger = createLogger("upload");
 
@@ -143,11 +145,38 @@ export interface UploadDeps {
   engine?: DuckDBEngine | null;
   /** 数据字典管理器（可选；自动加载时静默生成字典） */
   dataDictionary?: DataDictionaryManager | null;
+  /** v0.21：全局配置目录（非活跃项目的字典管理器需要它读 global 层） */
+  globalConfigDir?: string;
 }
 
 /** 创建上传路由 */
 export function createUploadRouter(deps: UploadDeps): Router {
   const router = Router();
+
+  /**
+   * v0.21 P0-1：按项目取字典管理器。
+   *
+   * 活跃项目沿用注入的运行时管理器（与 Agent 共享缓存）；
+   * 非活跃项目按 scope.projectDir 构造独立管理器，避免把上传结果写进活跃项目字典。
+   */
+  const dictManagers = new Map<string, DataDictionaryManager>();
+  const dictionaryFor = (scope: ProjectScope): DataDictionaryManager | null => {
+    if (scope.isActive && deps.dataDictionary) return deps.dataDictionary;
+    const cached = dictManagers.get(scope.projectDir);
+    if (cached) return cached;
+    try {
+      const globalDir =
+        deps.globalConfigDir ?? join(process.env.HOME ?? "~", ".config", "pi-data-agent");
+      const manager = new DataDictionaryManager(
+        new PersistenceManager(globalDir, scope.projectDir),
+      );
+      dictManagers.set(scope.projectDir, manager);
+      return manager;
+    } catch (err) {
+      logger.debug(`构造项目字典管理器失败 ${scope.projectDir}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  };
 
   /** v0.18: 上传目录与 engine 按请求作用域解析（切项目即换目录） */
   const scopeFor = (res: Response) => {
@@ -241,7 +270,8 @@ export function createUploadRouter(deps: UploadDeps): Router {
       const loaded = await autoLoadUploadedFile(
         {
           engine: scope.engine ?? null,
-          dataDictionary: deps.dataDictionary ?? null,
+          // v0.21 P0-1：字典必须写当前项目，不能用活跃项目的管理器
+          dataDictionary: dictionaryFor(scope),
         },
         { filePath, originalName: filename, size: stats.size }
       );

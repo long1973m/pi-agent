@@ -33,6 +33,8 @@ export interface ChatToolState {
   args?: unknown;
   /** 结果文本（截断后） */
   resultText?: string;
+  /** v0.23：工具返回的图片（引用，不含 base64） */
+  images?: ChatAttachmentRef[];
   isError?: boolean;
   running: boolean;
 }

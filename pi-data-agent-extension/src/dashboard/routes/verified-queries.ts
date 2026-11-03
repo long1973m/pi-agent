@@ -1,7 +1,8 @@
 /**
- * Dashboard — 已验证查询路由（v0.15 VQ-6）
+ * Dashboard — 已验证查询路由（v0.15 VQ-6；v0.23 W-2 增加入库）
  *
  * GET    /api/verified-queries            → { data: { verified }, meta }
+ * POST   /api/verified-queries             从查询 Tab 入库（只读 SQL）
  * POST   /api/verified-queries/:id/toggle  启用/停用（body: { enabled }）
  * DELETE /api/verified-queries/:id         删除（= revoke）
  */
@@ -10,6 +11,8 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { VerifiedQueryStore } from "../services/verified-query-store.js";
+import { computeVerifiedFingerprint } from "../../hooks/verified-queries.js";
+import { extractSqlTableNames } from "../../hooks/l2-injection.js";
 import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 
@@ -44,6 +47,89 @@ export function createVerifiedQueriesRouter(deps: DashboardDependencies): Router
     } catch (err) {
       const msg = err instanceof Error ? err.message : "获取已验证查询失败";
       res.status(500).json({ error: { code: "VERIFIED_QUERIES_LIST_ERROR", message: msg }, meta: { requestId: randomUUID() } });
+    }
+  });
+
+  /**
+   * v0.23 W-2：从查询 Tab 显式存入知识层。
+   *
+   * body: { question, sql, datasets?, note?, verifiedBy? }
+   * 写令牌由全局中间件校验；SQL 再过一次只读安全链，防止绕过 /api/sql/run。
+   */
+  router.post("/api/verified-queries", async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const question = typeof body.question === "string" ? body.question.trim() : "";
+    const sql = typeof body.sql === "string" ? body.sql.trim() : "";
+    if (!question || !sql) {
+      res.status(400).json({
+        error: { code: "INVALID_VERIFIED_QUERY", message: "question 与 sql 不能为空" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+    if (sql.length > 100_000) {
+      res.status(400).json({
+        error: { code: "SQL_TOO_LONG", message: "SQL 超过 100KB 上限" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+    if (deps.security) {
+      const check = deps.security.checkSql(sql);
+      if (check.action !== "allow") {
+        res.status(400).json({
+          error: {
+            code: "SQL_BLOCKED",
+            message: check.reason ?? check.confirmMessage ?? "SQL 未通过只读安全校验",
+          },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+    }
+    const rawDatasets = Array.isArray(body.datasets)
+      ? body.datasets.filter((item): item is string => typeof item === "string").slice(0, 50)
+      : undefined;
+    const note = typeof body.note === "string" ? body.note.slice(0, 500) : undefined;
+    const verifiedBy = typeof body.verifiedBy === "string" ? body.verifiedBy.slice(0, 60) : undefined;
+
+    try {
+      const scope = scopeFor(res);
+      const datasets = rawDatasets ?? extractSqlTableNames(sql);
+      let schemaFingerprint: string | null = null;
+      if (scope.engine && datasets.length > 0) {
+        try {
+          schemaFingerprint = await computeVerifiedFingerprint(
+            (tableName) => scope.engine!.getSchema(tableName),
+            datasets,
+          );
+        } catch {
+          schemaFingerprint = null;
+        }
+      }
+
+      const result = new VerifiedQueryStore(scope.projectDir).create({
+        question,
+        sql,
+        datasets,
+        note,
+        verifiedBy,
+        schemaFingerprint,
+      });
+      if (!result.ok) {
+        res.status(400).json({
+          error: { code: "VERIFIED_QUERY_REJECTED", message: result.error },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+      res.json({
+        data: { id: result.id, updated: result.updated, datasets },
+        meta: { requestId: randomUUID() },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "保存已验证查询失败";
+      res.status(500).json({ error: { code: "VERIFIED_QUERY_CREATE_ERROR", message: msg }, meta: { requestId: randomUUID() } });
     }
   });
 

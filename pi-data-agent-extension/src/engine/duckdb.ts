@@ -21,6 +21,7 @@ import {
 } from "@duckdb/node-api";
 import { mkdirSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { totalmem } from "node:os";
 import { createLogger } from "../utils/logger.js";
 import { quoteSqlIdentifier } from "../utils/sql.js";
 import type {
@@ -48,6 +49,32 @@ export interface DuckDBEngineConfig {
   previewLimit: number;
   /** 查询结果落盘目录 */
   outputDir: string;
+  /** v0.21 P0-4: 单次查询最大返回行数（0/未设置 = 200k 默认；负数 = 不限） */
+  maxResultRows?: number;
+  /** v0.21 P0-4: 单次查询最大字节估算（0/未设置 = 256MB 默认；负数 = 不限） */
+  maxResultBytes?: number;
+  /** v0.21 P0-4: DuckDB memory_limit（如 "2GB"）；未设置按物理内存 60% 且不超过 2GB */
+  memoryLimit?: string;
+  /** v0.21 P0-4: DuckDB temp_directory；未设置用 <dbDir>/tmp */
+  tempDirectory?: string;
+  /** v0.21 P0-4: DuckDB 线程数；默认 4 */
+  threads?: number;
+  /** v0.21 P0-5: schema/元数据读取超时；默认 30s */
+  metadataTimeoutMs?: number;
+}
+
+/** 默认结果上限 */
+const DEFAULT_MAX_RESULT_ROWS = 200_000;
+const DEFAULT_MAX_RESULT_BYTES = 256 * 1024 * 1024;
+const DEFAULT_METADATA_TIMEOUT_MS = 30_000;
+const DEFAULT_THREADS = 4;
+
+/** 单次查询的可选上限 */
+export interface QueryLimitOptions {
+  /** 最大返回行数；0 = 使用引擎默认，负数 = 不限 */
+  maxRows?: number;
+  /** 最大字节估算；0 = 使用引擎默认，负数 = 不限 */
+  maxBytes?: number;
 }
 
 /** DuckDB 引擎 */
@@ -89,8 +116,25 @@ export class DuckDBEngine {
     mkdirSync(dirname(this.config.dbPath), { recursive: true });
     mkdirSync(this.config.outputDir, { recursive: true });
 
-    // 连接（文件已存在则复用，不存在则创建）
-    this.instance = await DuckDBInstance.create(this.config.dbPath);
+    const settings = this.resolveRuntimeSettings();
+    mkdirSync(settings.tempDirectory, { recursive: true });
+
+    // v0.21 P0-4：把资源上限交给 DuckDB 自身管理，避免大查询吃光内存/线程。
+    // 某些 DuckDB 版本/构建可能不认识某个 config key，失败时退回无配置创建，
+    // 再逐个 SET（同样单条失败不阻断启动）。
+    const options: Record<string, string> = {
+      memory_limit: settings.memoryLimit,
+      threads: String(settings.threads),
+      temp_directory: settings.tempDirectory,
+    };
+    try {
+      this.instance = await DuckDBInstance.create(this.config.dbPath, options);
+    } catch (err) {
+      logger.warn(
+        `DuckDB config 应用失败，退回默认设置: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      this.instance = await DuckDBInstance.create(this.config.dbPath);
+    }
     this.connection = await this.instance.connect();
 
     // 设置 DuckDB home 目录到项目目录（避免沙箱中 ~/.duckdb 权限问题）
@@ -101,9 +145,52 @@ export class DuckDBEngine {
       // 某些 DuckDB 版本可能不支持此设置，忽略
     }
 
+    await this.applyRuntimeSettings(settings);
+
     // DuckDB 文件模式天然持久化，无需显式 WAL 配置
     this.initialized = true;
     logger.debug(`Connected to ${this.config.dbPath}`);
+  }
+
+  /** 计算并兜底运行时资源设置 */
+  private resolveRuntimeSettings(): {
+    memoryLimit: string;
+    tempDirectory: string;
+    threads: number;
+  } {
+    const totalGB = totalmem() / 1024 ** 3;
+    const defaultMemoryLimit = `${Math.max(0.5, Math.min(2, Math.round(totalGB * 0.6 * 10) / 10))}GB`;
+    const memoryLimit =
+      typeof this.config.memoryLimit === "string" && this.config.memoryLimit.trim()
+        ? this.config.memoryLimit.trim()
+        : defaultMemoryLimit;
+    const tempDirectory =
+      this.config.tempDirectory?.trim() || join(dirname(this.config.dbPath), "tmp");
+    const threads =
+      Number.isFinite(this.config.threads) && (this.config.threads ?? 0) > 0
+        ? Math.floor(this.config.threads as number)
+        : DEFAULT_THREADS;
+    return { memoryLimit, tempDirectory, threads };
+  }
+
+  /** 逐条应用 SET；单条失败只告警，不阻断启动 */
+  private async applyRuntimeSettings(settings: {
+    memoryLimit: string;
+    tempDirectory: string;
+    threads: number;
+  }): Promise<void> {
+    const statements = [
+      `SET temp_directory = '${settings.tempDirectory.replace(/'/g, "''")}'`,
+      `SET memory_limit = '${settings.memoryLimit.replace(/'/g, "''")}'`,
+      `SET threads = ${settings.threads}`,
+    ];
+    for (const statement of statements) {
+      try {
+        await this.connection!.run(statement);
+      } catch (err) {
+        logger.warn(`应用 ${statement} 失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
 
   /** 关闭连接 */
@@ -174,32 +261,76 @@ export class DuckDBEngine {
   }
 
   /**
-   * 执行只读查询，返回完整结果（小结果集）
+   * 执行只读查询，返回结果（默认带行/字节上限）
    *
-   * 适用：已知结果行数较少的查询（如 COUNT、DESCRIBE）
+   * 适用：已知结果行数较少的查询（如 COUNT、DESCRIBE），或明确需要截断的读路径。
    *
    * @param timeoutMs 可选超时（毫秒）。超时后调用 DuckDB 的 interrupt 中断当前查询，
    *   避免一张慢卡占住单连接队列（看板、探索、对话共用同一连接）。
+   * @param limits 可选行列上限；未传时使用引擎配置（默认 20 万行 / 256MB）。
    */
-  async query(sql: string, timeoutMs?: number): Promise<QueryResult> {
+  async query(
+    sql: string,
+    timeoutMs?: number,
+    limits?: QueryLimitOptions,
+  ): Promise<QueryResult> {
     this.ensureInitialized();
     return this.runExclusive(async () => {
       const start = Date.now();
+      const maxRows = resolveLimit(
+        limits?.maxRows,
+        this.config.maxResultRows,
+        DEFAULT_MAX_RESULT_ROWS,
+      );
+      const maxBytes = resolveLimit(
+        limits?.maxBytes,
+        this.config.maxResultBytes,
+        DEFAULT_MAX_RESULT_BYTES,
+      );
+
       return this.runWithTimeout(timeoutMs, async () => {
-        const reader = await this.connection!.runAndReadAll(sql);
+        // runAndReadUntil 只读到目标行数附近，不会先物化全表
+        const reader =
+          maxRows > 0
+            ? await this.connection!.runAndReadUntil(sql, maxRows + 1)
+            : await this.connection!.runAndReadAll(sql);
         const columns = this.extractColumns(reader);
-        const rows = reader.getRowsJson();
+        const truncatedByRows = maxRows > 0 && !reader.done;
+        let rows = reader.getRowsJson();
+        if (maxRows > 0 && rows.length > maxRows) {
+          rows = rows.slice(0, maxRows);
+        }
+        const capped = this.capRowsByBytes(rows, maxBytes);
 
         return {
           columns,
-          rows,
-          totalRowCount: rows.length,
-          returnedRowCount: rows.length,
-          truncated: false,
+          rows: capped.rows,
+          totalRowCount: capped.rows.length,
+          returnedRowCount: capped.rows.length,
+          truncated: truncatedByRows || capped.truncated,
           executionTimeMs: Date.now() - start,
         };
       });
     });
+  }
+
+  /** 按字节上限截断结果行（估算使用 JSON 字节数） */
+  private capRowsByBytes(
+    rows: unknown[][],
+    maxBytes: number,
+  ): { rows: unknown[][]; truncated: boolean } {
+    if (maxBytes <= 0) return { rows, truncated: false };
+    let bytes = 0;
+    const kept: unknown[][] = [];
+    for (const row of rows) {
+      const size = Buffer.byteLength(JSON.stringify(row) ?? "", "utf8");
+      if (bytes + size > maxBytes && kept.length > 0) {
+        return { rows: kept, truncated: true };
+      }
+      kept.push(row);
+      bytes += size;
+    }
+    return { rows: kept, truncated: false };
   }
 
   /**
@@ -245,10 +376,9 @@ export class DuckDBEngine {
   /**
    * 执行查询并处理大结果集
    *
-   * 流程：
-   * 1. 先 COUNT(*) 获取总行数
-   * 2. 如果 <= previewLimit，直接返回全部
-   * 3. 如果 > previewLimit，只取前 N 行 + 落盘 CSV
+   * 流程（v0.21 P0-4 调整）：
+   * 1. 用户 SQL 自带小 LIMIT（≤ previewLimit）→ 直接执行，不做全表 COUNT
+   * 2. 否则先读到 previewLimit+1 行判断大小，只有确实是大结果才 COUNT + 落盘 CSV
    *
    * 返回：预览行 + 总行数 + 落盘路径（如有）
    */
@@ -257,40 +387,51 @@ export class DuckDBEngine {
     return this.runExclusive(async () => {
       const start = Date.now();
       return this.runWithTimeout(timeoutMs, async () => {
-        // 1. 提取基础 SQL（去掉 LIMIT/OFFSET/ORDER BY 用于 COUNT）
-        const countSql = this.buildCountSql(sql);
-
-        const countResult = await this.connection!.runAndReadAll(countSql);
-        const countRows = countResult.getRowsJson();
-        const totalRowCount = countRows.length > 0 ? Number(countRows[0][0]) : 0;
-
-        // 2. 小结果集：直接返回
-        if (totalRowCount <= this.config.previewLimit) {
+        // 1. 用户自带小 LIMIT：保留原语义，不触发全表 COUNT（旧实现会剥掉 LIMIT）
+        const userLimit = this.parseTrailingLimit(sql);
+        if (userLimit !== null && userLimit <= this.config.previewLimit) {
           const reader = await this.connection!.runAndReadAll(sql);
           const columns = this.extractColumns(reader);
           const rows = reader.getRowsJson();
-
           return {
             columns,
             rows,
-            totalRowCount,
+            totalRowCount: rows.length,
             returnedRowCount: rows.length,
+            truncated: false,
+            limitApplied: true,
+            executionTimeMs: Date.now() - start,
+          };
+        }
+
+        // 2. 先读预览，避免在判断大小前就做全表 COUNT
+        const previewReader = await this.connection!.runAndReadUntil(
+          sql,
+          this.config.previewLimit + 1,
+        );
+        const columns = this.extractColumns(previewReader);
+        const readRows = previewReader.getRowsJson();
+        const isLarge = !previewReader.done || readRows.length > this.config.previewLimit;
+
+        // 3. 小结果集：直接返回
+        if (!isLarge) {
+          return {
+            columns,
+            rows: readRows,
+            totalRowCount: readRows.length,
+            returnedRowCount: readRows.length,
             truncated: false,
             executionTimeMs: Date.now() - start,
           };
         }
 
-        // 3. 大结果集：预览 + 落盘
-        const previewSql = this.buildPreviewSql(sql, this.config.previewLimit);
-        const previewReader = await this.connection!.runAndReadAll(previewSql);
-        const columns = this.extractColumns(previewReader);
-        const previewRows = previewReader.getRowsJson();
+        // 4. 大结果集：需要精确总数才 COUNT；预览 + 落盘
+        const countResult = await this.connection!.runAndReadAll(this.buildCountSql(sql));
+        const countRows = countResult.getRowsJson();
+        const totalRowCount = countRows.length > 0 ? Number(countRows[0][0]) : 0;
+        const previewRows = readRows.slice(0, this.config.previewLimit);
 
-        // 落盘 CSV
-        const csvPath = join(
-          this.config.outputDir,
-          `query_${Date.now()}.csv`
-        );
+        const csvPath = join(this.config.outputDir, `query_${Date.now()}.csv`);
         await this.exportToCsv(sql, csvPath);
 
         return {
@@ -306,6 +447,14 @@ export class DuckDBEngine {
     });
   }
 
+  /** 解析 SQL 末尾的 LIMIT（无则 null） */
+  private parseTrailingLimit(sql: string): number | null {
+    const match = sql.trim().match(/\bLIMIT\s+(\d+)(?:\s+OFFSET\s+\d+)?\s*;?\s*$/i);
+    if (!match) return null;
+    const value = parseInt(match[1], 10);
+    return Number.isFinite(value) ? value : null;
+  }
+
   /** 导出查询结果为 CSV */
   private async exportToCsv(sql: string, csvPath: string): Promise<void> {
     const exportSql = `COPY (${sql}) TO '${csvPath}' (HEADER, DELIMITER ',');`;
@@ -315,71 +464,56 @@ export class DuckDBEngine {
   /** 构造 COUNT SQL */
   private buildCountSql(sql: string): string {
     const trimmed = sql.trim();
-    // 简单包裹：如果已有 LIMIT，先去掉
+    // 大结果分支才调用：用户 LIMIT 不参与总数统计
     const withoutLimit = trimmed.replace(/\s+LIMIT\s+\d+(\s+OFFSET\s+\d+)?\s*;?\s*$/i, "");
     return `SELECT COUNT(*) FROM (${withoutLimit}) AS _count_subquery_`;
-  }
-
-  /** 构造预览 SQL（加 LIMIT） */
-  private buildPreviewSql(sql: string, limit: number): string {
-    const trimmed = sql.trim();
-    // 如果已有 LIMIT 且更小，保留原 LIMIT
-    const existingLimit = trimmed.match(/\s+LIMIT\s+(\d+)\s*;?\s*$/i);
-    if (existingLimit) {
-      const existing = parseInt(existingLimit[1], 10);
-      if (existing <= limit) return trimmed;
-    }
-    // 去掉末尾分号，加 LIMIT
-    const withoutSemi = trimmed.replace(/;\s*$/, "");
-    return `${withoutSemi} LIMIT ${limit}`;
   }
 
   // ==========================================================================
   // Schema Introspection
   // ==========================================================================
 
+  /** 元数据读取默认超时 */
+  private metadataTimeout(timeoutMs?: number): number {
+    return timeoutMs && timeoutMs > 0
+      ? timeoutMs
+      : this.config.metadataTimeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS;
+  }
+
   /** 获取所有表名 */
-  async getTables(): Promise<string[]> {
+  async getTables(timeoutMs?: number): Promise<string[]> {
     this.ensureInitialized();
     return this.runExclusive(async () => {
-      const reader = await this.connection!.runAndReadAll(
-        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' ORDER BY table_name"
-      );
-      const rows = reader.getRowsJson();
-      return rows.map((r) => String(r[0]));
+      return this.runWithTimeout(this.metadataTimeout(timeoutMs), async () => {
+        const reader = await this.connection!.runAndReadAll(
+          "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' ORDER BY table_name"
+        );
+        const rows = reader.getRowsJson();
+        return rows.map((r) => String(r[0]));
+      });
     });
   }
 
   /** 获取表结构 */
-  async getSchema(tableName: string): Promise<ColumnInfo[]> {
+  async getSchema(tableName: string, timeoutMs?: number): Promise<ColumnInfo[]> {
     this.ensureInitialized();
     return this.runExclusive(async () => {
-      // 支持 schema.table 格式（如 sqlite attach 后的表）
-      const parts = tableName.split(".");
-      const pragmaArg = parts.length === 2
-        ? `${this.quoteIdentifier(parts[0])}.${this.quoteIdentifier(parts[1])}`
-        : this.quoteIdentifier(tableName);
-      const reader = await this.connection!.runAndReadAll(
-        `PRAGMA table_info(${pragmaArg})`
-      );
-      const rows = reader.getRowsJson();
-      // PRAGMA table_info returns: cid, name, type, notnull, dflt_value, pk
-      return rows.map((row) => ({
-        name: String(row[1]),
-        type: this.mapDuckDBType(String(row[2])),
-        nullable: !row[3], // notnull is boolean
-      }));
+      return this.runWithTimeout(this.metadataTimeout(timeoutMs), async () => {
+        return this.getSchemaInternal(tableName);
+      });
     });
   }
 
   /** 获取表样本数据 */
-  async getSample(tableName: string, limit = 5): Promise<unknown[][]> {
+  async getSample(tableName: string, limit = 5, timeoutMs?: number): Promise<unknown[][]> {
     this.ensureInitialized();
     return this.runExclusive(async () => {
-      const reader = await this.connection!.runAndReadAll(
-        `SELECT * FROM ${this.quoteIdentifier(tableName)} LIMIT ${limit}`
-      );
-      return reader.getRowsJson();
+      return this.runWithTimeout(this.metadataTimeout(timeoutMs), async () => {
+        const reader = await this.connection!.runAndReadAll(
+          `SELECT * FROM ${this.quoteIdentifier(tableName)} LIMIT ${limit}`
+        );
+        return reader.getRowsJson();
+      });
     });
   }
 
@@ -397,10 +531,12 @@ export class DuckDBEngine {
    */
   async loadTableFast(
     tableName: string,
-    sampleSize: number = 100
+    sampleSize: number = 100,
+    timeoutMs?: number,
   ): Promise<TableOverview> {
     this.ensureInitialized();
     return this.runExclusive(async () => {
+      return this.runWithTimeout(this.metadataTimeout(timeoutMs), async () => {
       // 1. 获取列信息（PRAGMA 是元数据操作，极快）
       const columns = await this.getSchemaInternal(tableName);
 
@@ -444,27 +580,30 @@ export class DuckDBEngine {
         columns,
         rowCountEstimated: estimated,
       } as TableOverview & { rowCountEstimated: boolean };
+      });
     });
   }
 
   /** 获取表概览（行数、列数、列信息） */
-  async getTableOverview(tableName: string): Promise<TableOverview> {
+  async getTableOverview(tableName: string, timeoutMs?: number): Promise<TableOverview> {
     this.ensureInitialized();
     return this.runExclusive(async () => {
-      const schema = await this.getSchemaInternal(tableName);
-      const countResult = await this.connection!.runAndReadAll(
-        `SELECT COUNT(*) FROM ${this.quoteIdentifier(tableName)}`
-      );
+      return this.runWithTimeout(this.metadataTimeout(timeoutMs), async () => {
+        const schema = await this.getSchemaInternal(tableName);
+        const countResult = await this.connection!.runAndReadAll(
+          `SELECT COUNT(*) FROM ${this.quoteIdentifier(tableName)}`
+        );
 
-      const countRows = countResult.getRowsJson();
-      const rowCount = countRows.length > 0 ? Number(countRows[0][0]) : 0;
+        const countRows = countResult.getRowsJson();
+        const rowCount = countRows.length > 0 ? Number(countRows[0][0]) : 0;
 
-      return {
-        name: tableName,
-        rowCount,
-        columnCount: schema.length,
-        columns: schema,
-      };
+        return {
+          name: tableName,
+          rowCount,
+          columnCount: schema.length,
+          columns: schema,
+        };
+      });
     });
   }
 
@@ -574,6 +713,22 @@ export class DuckDBEngine {
   quoteIdentifier(name: string): string {
     return quoteSqlIdentifier(name);
   }
+}
+
+/**
+ * 解析结果上限：未传/0 用配置或默认值；负数 = 不限（0）。
+ * 返回 0 表示不限制。
+ */
+function resolveLimit(
+  explicit: number | undefined,
+  configured: number | undefined,
+  fallback: number,
+): number {
+  const raw = explicit ?? configured;
+  if (raw === undefined) return fallback;
+  if (!Number.isFinite(raw)) return fallback;
+  if (raw <= 0) return 0;
+  return Math.floor(raw);
 }
 
 /** 创建默认引擎（基于当前 cwd） */

@@ -25,7 +25,19 @@ const ConfirmDictionaryParams = Type.Object({
     Type.Array(
       Type.Object({
         column_name: Type.String({ description: "字段名" }),
-        user_meaning: Type.Optional(Type.String({ description: "用户修正后的语义含义（update_fields 时必填）" })),
+        user_meaning: Type.Optional(Type.String({ description: "用户修正后的语义含义（update_fields 时与 role 至少一个）" })),
+        role: Type.Optional(
+          Type.Union(
+            [
+              Type.Literal("dimension"),
+              Type.Literal("measure"),
+              Type.Literal("time"),
+              Type.Literal("entity_key"),
+              Type.Literal("unknown"),
+            ],
+            { description: "v0.22：确认/修正字段角色（dimension/measure/time/entity_key/unknown）" },
+          ),
+        ),
       }),
       { description: "目标字段列表（update_fields / mark_uncertain 时必填）" }
     )
@@ -38,8 +50,8 @@ export function createConfirmDictionaryTool(params: ToolRegisterParams): ToolDef
     label: "Confirm Dictionary",
     description:
       "Confirm, correct, or mark uncertain field semantics in the data dictionary. " +
-      "Actions: 'confirm_all' marks all columns as user-confirmed; " +
-      "'update_fields' updates column meanings to user-corrected; " +
+      "Actions: 'confirm_all' marks all columns as user-confirmed (and their roles as user-confirmed); " +
+      "'update_fields' updates column meanings and/or roles to user-corrected/user-defined; " +
       "'mark_uncertain' marks columns as uncertain. " +
       "Persisted across restarts.",
     parameters: ConfirmDictionaryParams,
@@ -48,7 +60,11 @@ export function createConfirmDictionaryTool(params: ToolRegisterParams): ToolDef
       args: {
         table_name: string;
         action: "confirm_all" | "update_fields" | "mark_uncertain";
-        fields?: Array<{ column_name: string; user_meaning?: string }>;
+        fields?: Array<{
+          column_name: string;
+          user_meaning?: string;
+          role?: "dimension" | "measure" | "time" | "entity_key" | "unknown";
+        }>;
       },
       signal: AbortSignal | undefined,
       onUpdate: ((partialResult: AgentToolResult<unknown>) => void) | undefined,
@@ -116,13 +132,19 @@ export function createConfirmDictionaryTool(params: ToolRegisterParams): ToolDef
             }
 
             const updates = args.fields
-              .filter((f) => f.user_meaning && f.user_meaning.trim().length > 0)
-              .map((f) => ({ columnName: f.column_name, userMeaning: f.user_meaning!.trim() }));
+              .map((f) => ({
+                columnName: f.column_name,
+                ...(f.user_meaning && f.user_meaning.trim().length > 0
+                  ? { userMeaning: f.user_meaning.trim() }
+                  : {}),
+                ...(f.role ? { role: f.role } : {}),
+              }))
+              .filter((u) => u.userMeaning !== undefined || u.role !== undefined);
 
             if (updates.length === 0) {
               return {
                 content: [
-                  { type: "text", text: "Error: No valid field updates provided. Each field must have a user_meaning." },
+                  { type: "text", text: "Error: No valid field updates provided. Each field must have a user_meaning or role." },
                 ],
                 details: { toolName: "confirm_dictionary", error: "invalid_updates", action: "update_fields" },
               };
@@ -140,8 +162,12 @@ export function createConfirmDictionaryTool(params: ToolRegisterParams): ToolDef
               content: [
                 {
                   type: "text",
-                  text: `✏️ 已修正 ${updates.length} 个字段含义：\n${updates
-                    .map((u) => `  - ${u.columnName}: ${u.userMeaning}`)
+                  text: `✏️ 已修正 ${updates.length} 个字段：\n${updates
+                    .map(
+                      (u) =>
+                        `  - ${u.columnName}: ${u.userMeaning ?? "（含义未改）"}` +
+                        ("role" in u && u.role ? `（角色：${u.role}）` : ""),
+                    )
                     .join("\n")}`,
                 },
               ],

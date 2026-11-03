@@ -17,6 +17,7 @@ import type { PersistenceManager } from "../persistence.js";
 import type { DuckDBEngine } from "../engine/duckdb.js";
 import { createHash } from "node:crypto";
 import { maskPII } from "../pii-guard.js";
+import { inferDictionaryRole } from "../dictionary/roles.js";
 
 /** 数据字典管理器 */
 export class DataDictionaryManager {
@@ -50,6 +51,10 @@ export class DataDictionaryManager {
       }
       if (col.validated && !col.confirmedAt) {
         col.confirmedAt = entry.validatedAt ?? entry.generatedAt;
+      }
+      // v0.22 R-1：旧字典补 role；不伪造来源与置信度
+      if (!col.role) {
+        col.role = "unknown";
       }
     }
     return entry;
@@ -137,11 +142,61 @@ export class DataDictionaryManager {
     }
 
     // 生成新字典
-    const entry = await this.generateDictionary(tableName, engine);
+    const generated = await this.generateDictionary(tableName, engine);
+    // v0.22 R-1：重新生成不得覆盖用户确认/修正过的含义与 role
+    const entry = existing ? this.mergePreservingUserFields(generated, existing) : generated;
     this.cache.set(tableName, entry);
     this.save();
 
     return { entry, isNew: true };
+  }
+
+  /**
+   * 合并新生成的字典与现有条目：
+   * - status=user-* 或 roleSource=user 的列保留用户值
+   * - 表级 validated/user-corrected 状态保留
+   * - 其余字段使用最新推断
+   */
+  private mergePreservingUserFields(
+    generated: DataDictionaryEntry,
+    existing: DataDictionaryEntry,
+  ): DataDictionaryEntry {
+    const byName = new Map(existing.columns.map((column) => [column.name, column]));
+    const columns = generated.columns.map((column) => {
+      const old = byName.get(column.name);
+      if (!old) return column;
+
+      const merged: ColumnSemantic & { notes?: string } = { ...column };
+      const userOwned =
+        old.status === "user-confirmed" ||
+        old.status === "user-corrected" ||
+        old.roleSource === "user";
+
+      if (userOwned) {
+        if (old.userMeaning) merged.userMeaning = old.userMeaning;
+        if (old.status === "user-confirmed" || old.status === "user-corrected") {
+          merged.status = old.status;
+          merged.validated = old.validated;
+          merged.confirmedAt = old.confirmedAt;
+        }
+        if (old.roleSource === "user") {
+          merged.role = old.role;
+          merged.roleSource = "user";
+          merged.roleConfidence = 1;
+        }
+        const oldNotes = (old as ColumnSemantic & { notes?: string }).notes;
+        if (oldNotes !== undefined) merged.notes = oldNotes;
+      }
+      return merged;
+    });
+
+    const entry: DataDictionaryEntry = { ...generated, columns };
+    if (existing.status === "validated" || existing.status === "user-corrected") {
+      entry.status = existing.status;
+      entry.validatedBy = existing.validatedBy;
+      entry.validatedAt = existing.validatedAt;
+    }
+    return entry;
   }
 
   /**
@@ -153,17 +208,34 @@ export class DataDictionaryManager {
     const schema = await engine.getSchema(tableName);
     const sample = await engine.getSample(tableName, 3);
 
-    const columns: ColumnSemantic[] = schema.map((col) => ({
-      name: col.name,
-      type: col.type,
-      inferredMeaning: this.inferColumnMeaning(col.name, col.type),
-      sampleValues: sample.slice(0, 3).map((row) => {
-        const raw = String(row[schema.findIndex((c) => c.name === col.name)] ?? "");
-        return maskPII(raw).masked;
-      }),
-      status: "ai-guessed",
-      validated: false,
-    }));
+    const columns: ColumnSemantic[] = schema.map((col, index) => {
+      const rawValues = sample
+        .map((row) => row[index])
+        .filter((value) => value !== null && value !== undefined);
+      const distinct = new Set(rawValues.map((value) => String(value))).size;
+      const uniqueRate = rawValues.length > 0 ? distinct / rawValues.length : undefined;
+      const role = inferDictionaryRole({
+        name: col.name,
+        type: col.type,
+        uniqueRate,
+        distinctCount: distinct,
+      });
+
+      return {
+        name: col.name,
+        type: col.type,
+        inferredMeaning: this.inferColumnMeaning(col.name, col.type),
+        sampleValues: sample.slice(0, 3).map((row) => {
+          const raw = String(row[index] ?? "");
+          return maskPII(raw).masked;
+        }),
+        status: "ai-guessed" as ColumnSemanticStatus,
+        validated: false,
+        role: role.role,
+        roleSource: "inferred" as const,
+        roleConfidence: role.confidence,
+      };
+    });
 
     const fingerprint = await this.computeFingerprint(tableName, engine);
 
@@ -239,6 +311,10 @@ export class DataDictionaryManager {
       col.status = "user-confirmed";
       col.confirmedAt = now;
       col.validated = true;
+      // 确认全部字段也视为确认了当前角色；之后推断不再覆盖
+      if (!col.role) col.role = "unknown";
+      col.roleSource = "user";
+      col.roleConfidence = 1;
     }
     entry.status = "validated";
     entry.validatedBy = "user";
@@ -249,22 +325,30 @@ export class DataDictionaryManager {
     return true;
   }
 
-  /** 修改单个/多个字段含义 → user-corrected */
+  /** 修改字段含义 / 角色 → user-corrected / roleSource=user */
   updateColumnMeanings(
     tableName: string,
-    updates: Array<{ columnName: string; userMeaning: string }>
+    updates: Array<{ columnName: string; userMeaning?: string; role?: ColumnSemantic["role"] }>
   ): boolean {
     const entry = this.cache.get(tableName);
     if (!entry) return false;
 
     const now = new Date().toISOString();
-    for (const { columnName, userMeaning } of updates) {
+    for (const { columnName, userMeaning, role } of updates) {
       const col = entry.columns.find((c) => c.name === columnName);
       if (!col) continue;
-      col.userMeaning = userMeaning;
-      col.status = "user-corrected";
-      col.confirmedAt = now;
-      col.validated = true;
+      if (role) {
+        col.role = role;
+        col.roleSource = "user";
+        col.roleConfidence = 1;
+        col.confirmedAt = now;
+      }
+      if (userMeaning !== undefined && userMeaning.length > 0) {
+        col.userMeaning = userMeaning;
+        col.status = "user-corrected";
+        col.confirmedAt = now;
+        col.validated = true;
+      }
     }
 
     entry.generatedAt = now;
@@ -705,11 +789,22 @@ export class DataDictionaryManager {
   }
 
   private save(): void {
-    this.persistence.saveDataDictionary(this.getAllDictionaries(), "project");
-    // 同时保存到 global 层级，确保跨项目复用
-    // 沙箱环境可能无权限，失败时静默降级
+    // v0.21 P0-3：合并模式——会话期间 Dashboard 的编辑不会被结束时的整份覆盖
+    this.persistence.saveDataDictionary(this.getAllDictionaries(), "project", { merge: true });
+
+    // global 只存“用户显式确认/修正过”的字段语义，避免每次推断都让 global 无限增长。
+    // 沙箱环境可能无权限，失败时静默降级。
     try {
-      this.persistence.saveDataDictionary(this.getAllDictionaries(), "global");
+      const confirmed = this.getAllDictionaries()
+        .filter((entry) =>
+          entry.columns.some(
+            (col) => col.status === "user-confirmed" || col.status === "user-corrected",
+          ),
+        )
+        .map((entry) => ({ ...entry, sourceProject: this.persistence.getProjectDir() }));
+      if (confirmed.length > 0) {
+        this.persistence.saveDataDictionary(confirmed, "global", { merge: true });
+      }
     } catch (err) {
       // global 保存失败不影响 project 级持久化
     }

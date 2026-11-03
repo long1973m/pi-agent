@@ -110,7 +110,8 @@ describe("export_result XLSX 导出（EX-1）", () => {
     );
 
     const wb = XLSX.read(readFileSync(outPath), { type: "buffer" });
-    expect(wb.SheetNames).toEqual(["data"]);
+    // v0.21/v0.23：xlsx 固定附带 summary 与 _provenance（口径与来源可追溯）
+    expect(wb.SheetNames).toEqual(["data", "summary", "_provenance"]);
 
     const aoa = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["data"], { header: 1 });
     // 1 表头 + 2 数据行
@@ -138,10 +139,15 @@ describe("export_result XLSX 导出（EX-1）", () => {
     );
 
     const wb = XLSX.read(readFileSync(outPath), { type: "buffer" });
-    expect(wb.SheetNames).toEqual(["data", "summary"]);
+    expect(wb.SheetNames).toEqual(["data", "summary", "_provenance"]);
 
     const summaryAoa = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["summary"], { header: 1 });
-    expect(summaryAoa).toEqual([["KPI: 总金额 300"], ["环比 +15%"]]);
+    // v0.23 W-9：summary 固定带口径/行数/SQL 元信息，用户 notes 追加在后
+    expect(summaryAoa[0]).toEqual(["field", "value"]);
+    expect(summaryAoa).toEqual(expect.arrayContaining([["row_count", 2]]));
+    expect(summaryAoa).toEqual(expect.arrayContaining([["notes"]]));
+    expect(summaryAoa).toEqual(expect.arrayContaining([["KPI: 总金额 300"]]));
+    expect(summaryAoa).toEqual(expect.arrayContaining([["环比 +15%"]]));
   });
 
   it("X4: 不传 format 默认仍是 csv（向后兼容）", async () => {
@@ -179,5 +185,104 @@ describe("export_result XLSX 导出（EX-1）", () => {
 
     expect(details.blocked).toBe(true);
     expect(existsSync(oobPath)).toBe(false);
+  });
+});
+
+describe("export_result XLSX 多 Sheet（v0.23 W-9）", () => {
+  it("W9-1: charts 写入 chart data sheet，顺序 data/summary/chart/_provenance", async () => {
+    const { tool, dir } = await setup();
+    const outPath = join(dir, "charts.xlsx");
+
+    const result = await tool.execute(
+      "w91",
+      {
+        sql: TEST_SQL,
+        format: "xlsx",
+        output_path: outPath,
+        charts: [
+          { name: "按月汇总", sql: "SELECT 'apple' AS fruit, 1 AS cnt" },
+          { sql: "SELECT 2 AS total" },
+        ],
+      },
+      undefined,
+      undefined,
+      { ui: null, cwd: dir } as never,
+    );
+    const details = result.details as Record<string, unknown>;
+    expect(details.chartSheets).toEqual(["按月汇总", "chart_2"]);
+
+    const wb = XLSX.read(readFileSync(outPath), { type: "buffer" });
+    expect(wb.SheetNames).toEqual(["data", "summary", "按月汇总", "chart_2", "_provenance"]);
+    const chartAoa = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["按月汇总"], { header: 1 });
+    expect(chartAoa).toEqual([["fruit", "cnt"], ["apple", 1]]);
+  });
+
+  it("W9-2: sheet 名非法字符/重名被消毒且不覆盖内置 sheet", async () => {
+    const { tool, dir } = await setup();
+    const outPath = join(dir, "sheet-names.xlsx");
+
+    await tool.execute(
+      "w92",
+      {
+        sql: TEST_SQL,
+        format: "xlsx",
+        output_path: outPath,
+        charts: [
+          { name: "data", sql: "SELECT 1 AS a" },
+          { name: "a/b:c*?", sql: "SELECT 2 AS b" },
+        ],
+      },
+      undefined,
+      undefined,
+      { ui: null, cwd: dir } as never,
+    );
+
+    const wb = XLSX.read(readFileSync(outPath), { type: "buffer" });
+    const names = wb.SheetNames;
+    expect(names[0]).toBe("data");
+    expect(names).toContain("data_2");
+    expect(names).toContain("a_b_c__");
+    expect(new Set(names.map((n) => n.toLowerCase())).size).toBe(names.length);
+  });
+
+  it("W9-3: chart SQL 不是只读查询时整体拒绝且不落盘", async () => {
+    const { tool, dir } = await setup();
+    const outPath = join(dir, "chart-evil.xlsx");
+
+    const result = await tool.execute(
+      "w93",
+      {
+        sql: TEST_SQL,
+        format: "xlsx",
+        output_path: outPath,
+        charts: [{ name: "bad", sql: "DELETE FROM some_table" }],
+      },
+      undefined,
+      undefined,
+      { ui: null, cwd: dir } as never,
+    );
+    const details = result.details as Record<string, unknown>;
+    expect(details.blocked).toBe(true);
+    expect(existsSync(outPath)).toBe(false);
+  });
+
+  it("W9-4: 非 xlsx 格式传 charts 直接报错", async () => {
+    const { tool, dir } = await setup();
+    const outPath = join(dir, "charts.csv");
+
+    const result = await tool.execute(
+      "w94",
+      {
+        sql: TEST_SQL,
+        output_path: outPath,
+        charts: [{ name: "x", sql: "SELECT 1" }],
+      },
+      undefined,
+      undefined,
+      { ui: null, cwd: dir } as never,
+    );
+    const details = result.details as Record<string, unknown>;
+    expect(details.error).toBe("charts_requires_xlsx");
+    expect(existsSync(outPath)).toBe(false);
   });
 });

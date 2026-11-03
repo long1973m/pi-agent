@@ -96,6 +96,22 @@ export function createChatRouter(chat: ChatService | null): Router {
     chat.stream(req, res);
   });
 
+  /**
+   * v0.23 W-4：显式接管编辑租约。
+   * SSE 连接不再自动抢占；前端「接管编辑」按钮调用本接口。
+   */
+  router.post("/api/chat/lease", (req: Request, res: Response) => {
+    if (!requireChat(chat, res)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const clientId = typeof body.clientId === "string" ? body.clientId : "";
+    if (!clientId) {
+      fail(res, 400, "CLIENT_ID_REQUIRED", "缺少 clientId");
+      return;
+    }
+    chat.claimLease(clientId);
+    res.json({ data: { leaseHolder: chat.snapshot().leaseHolder }, meta: { requestId: randomUUID() } });
+  });
+
   /** 附件按引用读取（时间线不再携带 base64） */
   router.get("/api/chat/attachment/:id", (req: Request, res: Response) => {
     if (!requireChat(chat, res)) return;

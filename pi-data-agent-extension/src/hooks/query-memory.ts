@@ -373,7 +373,8 @@ export class QueryMemoryManager {
   private save(): void {
     // 查询记忆是附带遥测：写盘失败只告警，不能让已经成功的查询变成失败
     try {
-      this.persistence.saveQueryMemory(this.memory, "project");
+      // v0.21 P0-3：合并 Dashboard 的 pinned/status/notes 编辑
+      this.persistence.saveQueryMemory(this.memory, "project", { merge: true });
     } catch (err) {
       console.warn("[QueryMemory] Failed to persist memory:", err);
     }

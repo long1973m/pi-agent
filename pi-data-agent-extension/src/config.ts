@@ -4,7 +4,7 @@
  * 来源优先级：调用方覆盖 > 环境变量 > 项目级配置文件 > 默认值
  */
 
-import { homedir } from "node:os";
+import { homedir, totalmem } from "node:os";
 import { join, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import type { SecurityConfig } from "./types.js";
@@ -53,6 +53,29 @@ export interface AppConfig {
   maxVerifiedQueries: number;
   /** v0.20: 连接/加载数据后是否自动探索（关系图 + 判断看板），默认 true */
   autoExplore: boolean;
+  /** v0.21 P0-4: 单次查询结果最大返回行数（0 = 不限） */
+  maxResultRows: number;
+  /** v0.21 P0-4: 单次查询结果最大字节估算（0 = 不限） */
+  maxResultBytes: number;
+  /** v0.21 P0-4: DuckDB memory_limit（如 "2GB"）；空字符串 = 使用引擎默认 */
+  duckdbMemoryLimit: string;
+  /** v0.21 P0-4: DuckDB temp_directory；空字符串 = <projectDir>/tmp */
+  duckdbTempDirectory: string;
+  /** v0.21 P0-4: DuckDB 线程数 */
+  duckdbThreads: number;
+  /** v0.21 P0-4: xlsx 导出最大行数 */
+  exportMaxRows: number;
+  /** v0.21 P0-4: xlsx 导出最大文件字节 */
+  exportMaxBytes: number;
+  /** v0.21 P0-5: schema/元数据读取超时（毫秒） */
+  metadataTimeoutMs: number;
+}
+
+/** DuckDB 内存上限默认值：min(2GB, 物理内存 × 0.6)，保留一位小数 */
+function defaultMemoryLimit(): string {
+  const totalGB = totalmem() / 1024 ** 3;
+  const limit = Math.max(0.5, Math.min(2, Math.round(totalGB * 0.6 * 10) / 10));
+  return `${limit}GB`;
 }
 
 /** 每次加载都按最终 cwd 创建默认配置，避免路径和数组跨实例共享。 */
@@ -79,6 +102,14 @@ function createDefaults(cwd: string): AppConfig {
     l2InjectionEnabled: true,
     maxVerifiedQueries: 200,
     autoExplore: true,
+    maxResultRows: 200_000,
+    maxResultBytes: 256 * 1024 * 1024,
+    duckdbMemoryLimit: defaultMemoryLimit(),
+    duckdbTempDirectory: join(cwd, ".pi-data-agent", "tmp"),
+    duckdbThreads: 4,
+    exportMaxRows: 200_000,
+    exportMaxBytes: 100 * 1024 * 1024,
+    metadataTimeoutMs: 30_000,
   };
 }
 
@@ -100,6 +131,14 @@ const ENV_MAP: Record<string, keyof AppConfig> = {
   PI_DATA_AGENT_L2_INJECTION: "l2InjectionEnabled",
   PI_DATA_AGENT_MAX_VERIFIED_QUERIES: "maxVerifiedQueries",
   PI_DATA_AGENT_AUTO_EXPLORE: "autoExplore",
+  PI_DATA_AGENT_MAX_RESULT_ROWS: "maxResultRows",
+  PI_DATA_AGENT_MAX_RESULT_BYTES: "maxResultBytes",
+  PI_DATA_AGENT_DUCKDB_MEMORY_LIMIT: "duckdbMemoryLimit",
+  PI_DATA_AGENT_DUCKDB_TEMP_DIRECTORY: "duckdbTempDirectory",
+  PI_DATA_AGENT_DUCKDB_THREADS: "duckdbThreads",
+  PI_DATA_AGENT_EXPORT_MAX_ROWS: "exportMaxRows",
+  PI_DATA_AGENT_EXPORT_MAX_BYTES: "exportMaxBytes",
+  PI_DATA_AGENT_METADATA_TIMEOUT_MS: "metadataTimeoutMs",
 };
 
 /** 从环境变量读取配置 */
@@ -129,6 +168,12 @@ function readFromEnv(): Partial<AppConfig> {
       case "previewLimit":
       case "visualizeMaxRows":
       case "maxVerifiedQueries":
+      case "maxResultRows":
+      case "maxResultBytes":
+      case "duckdbThreads":
+      case "exportMaxRows":
+      case "exportMaxBytes":
+      case "metadataTimeoutMs":
         result[configKey] = parseInt(value, 10);
         break;
       case "samplingStrategy":
@@ -222,6 +267,13 @@ function coerceStringArray(value: unknown): string[] {
   return [];
 }
 
+/** 整数夹紧：非有限数回落默认值，再夹到 [min, max] */
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
 /** 加载配置（优先级：调用方覆盖 > 环境变量 > 项目配置 > 默认值） */
 export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
   const envConfig = readFromEnv();
@@ -251,6 +303,12 @@ export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
   merged.projectConfigDir = resolve(merged.cwd, merged.projectConfigDir);
   merged.outputDir = resolve(merged.cwd, merged.outputDir);
   merged.uploadsDir = resolve(merged.cwd, merged.uploadsDir);
+  if (!merged.duckdbTempDirectory) {
+    merged.duckdbTempDirectory = join(merged.projectConfigDir, "tmp");
+  }
+  merged.duckdbTempDirectory = resolve(merged.cwd, merged.duckdbTempDirectory);
+  merged.duckdbMemoryLimit =
+    typeof merged.duckdbMemoryLimit === "string" ? merged.duckdbMemoryLimit.trim() : "";
 
   // config.json 里写成字符串 "false" 时 JSON.parse 得到真值字符串，会被误判为开启自动确认。
   // 这里显式按字符串语义解析，避免静默放行写操作。
@@ -277,6 +335,14 @@ export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
     merged.maxVerifiedQueries = 200;
   }
   merged.maxVerifiedQueries = Math.floor(merged.maxVerifiedQueries);
+
+  // v0.21 P0-4: 资源上限（0 = 不限；负数/非有限数回落默认）
+  merged.maxResultRows = clampInt(merged.maxResultRows, 200_000, 0, Number.MAX_SAFE_INTEGER);
+  merged.maxResultBytes = clampInt(merged.maxResultBytes, 256 * 1024 * 1024, 0, Number.MAX_SAFE_INTEGER);
+  merged.duckdbThreads = clampInt(merged.duckdbThreads, 4, 1, 64);
+  merged.exportMaxRows = clampInt(merged.exportMaxRows, 200_000, 1, Number.MAX_SAFE_INTEGER);
+  merged.exportMaxBytes = clampInt(merged.exportMaxBytes, 100 * 1024 * 1024, 1, Number.MAX_SAFE_INTEGER);
+  merged.metadataTimeoutMs = clampInt(merged.metadataTimeoutMs, 30_000, 1_000, 600_000);
 
   // 确保 uploads 目录始终在白名单中（上传功能的必要条件）
   if (!merged.allowedPaths.some((p) => p === merged.uploadsDir)) {

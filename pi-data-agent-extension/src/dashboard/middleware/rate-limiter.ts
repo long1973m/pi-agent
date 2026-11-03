@@ -1,11 +1,15 @@
 /**
  * Middleware: 请求频率限制
  *
- * 基于 IP 的简单滑动窗口限流。
+ * v0.21 P0-6：从「按 socket IP」改为「按写令牌/身份 + 端点」。
+ * 所有浏览器请求都来自 127.0.0.1，按 IP 限流会让一个标签页的轮询
+ * 把所有人的额度打满；分端点后，单个端点再忙也不会 429 其它端点。
  * 默认每分钟 60 次请求，超过返回 429。
  */
 
 import type { Request, Response, NextFunction } from "express";
+import { createHash } from "node:crypto";
+import { WRITE_TOKEN_HEADER } from "../config.js";
 
 interface RateLimitEntry {
   count: number;
@@ -25,6 +29,21 @@ const store = new Map<string, RateLimitEntry>();
 
 /** 上次清理时间 */
 let lastCleanup = Date.now();
+
+/**
+ * 限流 key：写令牌（存在时，哈希后只存前 16 位）或 IP，再按端点分桶。
+ * 不用原始令牌做 key，避免密钥在内存表里以明文堆积。
+ */
+function rateLimitKey(req: Request, ip: string): string {
+  const raw = req.headers[WRITE_TOKEN_HEADER.toLowerCase()];
+  const token = Array.isArray(raw) ? raw[0] : raw;
+  const identity = token
+    ? `token:${createHash("sha256").update(token).digest("hex").slice(0, 16)}`
+    : `ip:${ip}`;
+  const path = String(req.originalUrl || req.url || req.path || "");
+  const endpoint = `${req.method ?? "GET"}:${path.split("?")[0]}`;
+  return `${identity}|${endpoint}`;
+}
 
 /** 请求频率限制中间件 */
 export function rateLimiter(req: Request, res: Response, next: NextFunction): void {
@@ -54,11 +73,11 @@ export function rateLimiter(req: Request, res: Response, next: NextFunction): vo
     lastCleanup = now;
   }
 
-  const entry = store.get(ip);
+  const entry = store.get(rateLimitKey(req, ip));
 
   if (!entry || now - entry.windowStart > WINDOW_MS) {
     // 新窗口
-    store.set(ip, { count: 1, windowStart: now });
+    store.set(rateLimitKey(req, ip), { count: 1, windowStart: now });
     setRateLimitHeaders(res, 1, MAX_REQUESTS_PER_MINUTE, now + WINDOW_MS);
     next();
     return;

@@ -43,6 +43,8 @@ export interface AddReportInput {
     generatedAt: string;
     dataset?: string;
     thumbnailUrl?: string;
+    /** v0.21：图表对应的分析 provenance id */
+    provenanceId?: string;
   }>;
   reportMode?: AnalysisReportMode;
   sourceSessionId?: string;
@@ -68,6 +70,8 @@ interface ManifestReport {
     generatedAt: string;
     dataset?: string;
     thumbnailUrl?: string;
+    /** v0.21：图表对应的分析 provenance id */
+    provenanceId?: string;
   }>;
   reportMode?: AnalysisReportMode;
   sourceSessionId?: string;
@@ -82,6 +86,8 @@ interface ManifestReport {
 interface ReportManifest {
   revision: number;
   reports: ManifestReport[];
+  /** v0.21：落盘结构版本 */
+  schemaVersion?: number;
 }
 
 /**
@@ -89,6 +95,8 @@ interface ReportManifest {
  */
 export class ReportIndexService {
   private reportsDir: string;
+  /** 最近一次 readManifest 是否遇到损坏（用于决定是否从 HTML 重建） */
+  private manifestCorrupted = false;
 
   constructor(projectDir: string) {
     this.reportsDir = join(projectDir, "reports");
@@ -200,8 +208,14 @@ export class ReportIndexService {
       }
     }
 
-    // 读取现有 manifest
-    const manifest = this.readManifest() ?? { revision: 0, reports: [] };
+    // 读取现有 manifest。
+    // - 文件不存在 = 全新项目，用空清单（不要扫描目录，否则会把旧 HTML 误当新索引）
+    // - 文件损坏 = 索引不可信，从 .bak 或 HTML 文件重建，绝不用空清单覆盖
+    const manifest =
+      this.readManifest() ??
+      (this.manifestCorrupted
+        ? this.rebuildManifestFromLegacy()
+        : { revision: 0, reports: [], schemaVersion: 1 });
 
     // 同 id 更新，否则追加
     const idx = manifest.reports.findIndex((r) => r.id === report.id);
@@ -235,6 +249,7 @@ export class ReportIndexService {
     const newManifest: ReportManifest = {
       revision: newRevision,
       reports: manifest.reports,
+      schemaVersion: 1,
     };
 
     this.atomicWriteManifest(manifestPath, newManifest);
@@ -283,14 +298,103 @@ export class ReportIndexService {
     return this.scanLegacyReports();
   }
 
+  /**
+   * 读取 manifest。
+   *
+   * v0.21：主文件损坏时隔离为 `*.corrupt-<ts>` 并尝试 `.bak`；
+   * 两者都不可用返回 null，由调用方从 HTML 文件重建。
+   */
   private readManifest(): ReportManifest | null {
+    // 注意：不在这里重置 manifestCorrupted。
+    // 损坏文件被隔离后，下一次 read 看到的是“不存在”，若重置标志会把
+    // “损坏→重建”误判成“全新项目→空清单”，旧报告会从索引里消失。
     const manifestPath = join(this.reportsDir, "manifest.json");
-    if (!existsSync(manifestPath)) return null;
-    try {
-      return JSON.parse(readFileSync(manifestPath, "utf-8")) as ReportManifest;
-    } catch {
-      return null;
+    const main = this.parseManifestFile(manifestPath);
+
+    if (main.ok) return main.value;
+
+    if (main.reason === "corrupt") {
+      this.manifestCorrupted = true;
+      this.isolateManifest(manifestPath);
     }
+
+    const bak = this.parseManifestFile(`${manifestPath}.bak`);
+    if (bak.ok) {
+      // 用备份复原主文件（备份保留）
+      this.writeManifestRaw(manifestPath, bak.value);
+      return bak.value;
+    }
+    if (bak.reason === "corrupt") {
+      this.manifestCorrupted = true;
+      this.isolateManifest(`${manifestPath}.bak`);
+    }
+    return null;
+  }
+
+  /** 解析 manifest 文件；区分“不存在”和“损坏” */
+  private parseManifestFile(
+    path: string,
+  ): { ok: true; value: ReportManifest } | { ok: false; reason: "missing" | "corrupt" } {
+    if (!existsSync(path)) return { ok: false, reason: "missing" };
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof (parsed as ReportManifest).revision === "number" &&
+        Array.isArray((parsed as ReportManifest).reports)
+      ) {
+        return { ok: true, value: parsed as ReportManifest };
+      }
+      return { ok: false, reason: "corrupt" };
+    } catch {
+      return { ok: false, reason: "corrupt" };
+    }
+  }
+
+  /** 损坏 manifest 隔离（重命名，不删除） */
+  private isolateManifest(path: string): void {
+    try {
+      if (!existsSync(path)) return;
+      renameSync(path, `${path}.corrupt-${Date.now()}`);
+      console.warn(`[ReportIndexService] 损坏的 manifest 已隔离: ${path}.corrupt-<ts>`);
+    } catch {
+      // 隔离失败不阻塞
+    }
+  }
+
+  private writeManifestRaw(path: string, manifest: ReportManifest): void {
+    try {
+      writeFileSync(path, JSON.stringify(manifest, null, 2), "utf-8");
+    } catch (err) {
+      console.warn(`[ReportIndexService] 备份复原失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** manifest 不可用时从已有 HTML 报告重建，避免旧报告从索引消失 */
+  private rebuildManifestFromLegacy(): ReportManifest {
+    let reports: ManifestReport[] = [];
+    try {
+      reports = this.scanLegacyReports().map((r) => ({
+        id: r.id,
+        type: r.type,
+        title: r.title,
+        summary: r.summary,
+        createdAt: r.createdAt,
+        file: r.file,
+        datasets: r.datasets,
+        charts: r.charts,
+        reportMode: r.reportMode,
+        sourceSessionId: r.sourceSessionId,
+        sourceSessionReportId: r.sourceSessionReportId,
+        evidenceCoverage: r.evidenceCoverage,
+        evidencePath: r.evidencePath,
+        analysisReportIds: r.analysisReportIds,
+      }));
+    } catch {
+      reports = [];
+    }
+    return { revision: 0, reports, schemaVersion: 1 };
   }
 
   private scanLegacyReports(): ReportSummary[] {
@@ -463,6 +567,7 @@ export class ReportIndexService {
         sourceReportId: manifestReport.id,
         dataset: c.dataset,
         thumbnailUrl: c.thumbnailUrl,
+        provenanceId: c.provenanceId,
       })),
     };
 
@@ -555,14 +660,7 @@ export class ReportIndexService {
       );
     }
 
-    // 清理备份
-    try {
-      if (existsSync(`${filePath}.bak`)) {
-        unlinkSync(`${filePath}.bak`);
-      }
-    } catch {
-      // 忽略
-    }
+    // v0.21：保留 .bak 作为上一版，供损坏时恢复（不再写后即删）
 
     console.log(
       `[ReportIndexService] Manifest written (revision: ${manifest.revision}, ${manifest.reports.length} reports)`

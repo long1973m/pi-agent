@@ -20,11 +20,13 @@ export function buildHtmlFrame(params: {
   chartsHtml: string;
   tocHtml: string;
   dictPanelHtml?: string;
+  /** v0.21：会话报告的证据覆盖面板 */
+  trustPanelHtml?: string;
   metaSummary?: string;
   metaDatasets?: string;
   indexLinkHtml?: string;
 }): string {
-  const { title, generatedAt, messagesHtml, chartsHtml, tocHtml, dictPanelHtml, metaSummary, metaDatasets, indexLinkHtml } = params;
+  const { title, generatedAt, messagesHtml, chartsHtml, tocHtml, dictPanelHtml, trustPanelHtml, metaSummary, metaDatasets, indexLinkHtml } = params;
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -49,6 +51,8 @@ ${SQL_HIGHLIGHT_CSS}
   </header>
 
   ${dictPanelHtml ?? ""}
+
+  ${trustPanelHtml ?? ""}
 
   ${tocHtml ? `<nav class="toc">${tocHtml}</nav>` : ""}
 

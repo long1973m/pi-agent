@@ -2,7 +2,7 @@
 
 基于 [Pi Extension API](https://pi.dev) + DuckDB 的数据分析智能体扩展：让 Pi 具备加载数据、SQL 查询、可视化、生成报告的完整分析能力，并以数据字典、查询记忆、表卡片三层知识库沉淀分析资产。
 
-当前版本：**v0.20.0**（待发布；npm 上最新为 v0.19.1。v0.20 起连接/加载数据后自动探索：数据关系图（Mermaid ER）+ 判断看板；用 `npx -p pi-data-agent-extension pida` 直启面板。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)）。
+当前版本：**v0.23.0**（待发布；npm 上最新为 v0.19.1。v0.23 起 Dashboard 变成工作台：查询 Tab 直接跑只读 SQL 并可存口径/固定看板，定时任务与告警可在面板内管理；数据接入补齐多 Sheet / 编码 / 多文件 / zip·gz / JSON flatten。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)）。
 
 ## 功能概览
 
@@ -12,7 +12,8 @@
 - **PM 分析模板（v0.13）**：`run_analysis_template` 一键跑漏斗 / 留存 cohort / A/B 检验——统计全部确定性计算（LLM 只解释不计算），uncertain 字段 fail-closed，结果自带"方法与局限"说明
 - **可视化**：matplotlib 静态图（bar/line/scatter/histogram/pie/box/heatmap），Python 失败时自动回退 CSV
 - **报告**：会话报告（HTML 单文件离线自包含）+ 正式分析报告（executive/detailed，证据覆盖度质量门）
-- **Dashboard + 面板对话（v0.19/v0.20）**：`npx -p pi-data-agent-extension pida` 直启本地 Web 面板，按任务流分八个一级页：**对话**（流式问答 / 工具调用与思考折叠 / 图片附件 / 技能选择 / 写操作确认门）、**看板**（连接或加载数据后自动探索：AI 提议维度指标 → 确定性校验后生成 KPI / 趋势 / 分布 / 明细卡片，可编辑、单卡重算、删除；未通过校验的提议单独列出）、**概览**（项目状态快照 + 待办提醒）、**数据**（主从浏览：左表清单 / 右预览·体检·表卡片·**关系**）、**知识**（字段字典 / 指标口径 / 已验证口径）、**产物**（报告 / 图表 / 本地副本）、**自动化**（定时任务运行状态）、**SQL 历史**；深浅双主题，暗色为默认。数据页「关系」子 Tab 用内置 Mermaid 渲染 ER 图（推断关系标注置信度，可确认/删除、可复制 Mermaid 文本）。对话消息在会话内存中保留，刷新不丢；多标签页仅最新一个可写，其余只读
+- **真实数据接入（v0.23）**：多 Sheet Excel（每 sheet 一张表）、CSV/TSV 编码探测（BOM / UTF-8 / GB18030）、多文件与 glob 合并 + `append`（列漂移拒绝）、`.zip` / `.gz` 解包（拒绝 `../` 路径穿越与超大成员）、JSON `flatten`（一层对象压成 `a.b`、单层标量数组展开成多行）；Excel 导出含 `data` / `summary` / chart data / `_provenance` 多 Sheet
+- **Dashboard + 面板对话（v0.19/v0.20）**：`npx -p pi-data-agent-extension pida` 直启本地 Web 面板，按任务流分八个一级页：**对话**（流式问答 / 工具调用与思考折叠 / 图片附件 / 技能选择 / 写操作确认门）、**看板**（连接或加载数据后自动探索：AI 提议维度指标 → 确定性校验后生成 KPI / 趋势 / 分布 / 明细卡片，可编辑、单卡重算、删除；未通过校验的提议单独列出）、**概览**（项目状态快照 + 待办提醒）、**数据**（主从浏览：左表清单 / 右预览·体检·表卡片·**关系**）、**知识**（字段字典 / 指标口径 / 已验证口径）、**产物**（报告 / 图表 / 本地副本）、**查询**（只读 SQL 编辑器 + 结果分页/复制/导出 CSV/存为已验证口径/固定到看板）、**自动化**（定时任务与告警的创建/暂停/恢复/立即运行/事件历史）、**SQL 历史**；深浅双主题，暗色为默认。数据页「关系」子 Tab 用内置 Mermaid 渲染 ER 图（推断关系标注置信度，可确认/删除、可复制 Mermaid 文本）。对话消息在会话内存中保留，刷新不丢；多标签页仅最新一个可写，其余只读
 - **外部数据库**：MySQL 远程只读连接（v0.12），SQLite 本地文件；ATTACH 架构，远程表即普通 DuckDB 表，18 个工具可复用；MySQL 全链路已真机验收（v0.14.2），远程表物化见 `materialize_remote_table`
 - **已验证口径（v0.15）**：纠错/确认过的 Q→SQL 一键晋升为知识层资产（`verify_query`），同类问题自动沿用并标注「✓ 已验证口径」，表结构变更自动降级提示；记忆层自动沉淀纠错候选，晋升必经显式确认
 - **定时报告（v0.15）**：`schedule_report` 定义任务 + 系统 cron 调 headless `run-report.js` 周期跑数，离线 HTML 入报告库，静默期 + 连续失败自暂停，逐期对比；LLM 叙事可选（`PI_DATA_AGENT_LLM_*` 环境变量）
@@ -162,6 +163,8 @@ pi-data-agent-extension/
 
 ## 版本历史
 
+- **v0.23**：工作台化（查询 Tab / 定时任务与告警管理面）、真实数据接入（多 Sheet/编码/多文件/zip·gz/JSON flatten）、Excel 多 Sheet 导出。
+
 各版本执行规范与交付评审见 `../specs/` 与本目录 `v0.*-REVIEW-REPORT.md` / `v0.*-DELIVERY-REPORT.md`；跨版本欠账统一收录在 `../specs/BACKLOG.md`。
 
 ## Dashboard 信息架构（v0.17）
@@ -174,12 +177,13 @@ pi-data-agent-extension/
 | 数据 | 主从布局：左表清单，右详情三子 Tab（预览 / 体检 / 表卡片） | `/api/datasets*`、`/api/table-cards` |
 | 知识 | 三子 Tab：字段字典 / 指标口径 / 已验证口径 | `/api/dictionaries*`、`/api/metrics`、`/api/verified-queries` |
 | 产物 | 三子 Tab：报告 / 图表 / 本地副本 | `/api/reports`、`/api/charts`、`/api/materializations` |
-| 自动化 | 定时任务运行状态（只读）+ 告警（规划中） | `GET /api/scheduled-tasks` |
+| 查询 | 只读 SQL 编辑器（Ctrl/Cmd+Enter）、结果分页/复制/导出 CSV、存为已验证口径、固定到看板 | `POST /api/sql/run`、`POST /api/verified-queries`、`POST /api/dashboard/cards` |
+| 自动化 | 定时任务与告警管理：创建/编辑/暂停/恢复/立即运行/删除、告警事件历史 | `/api/scheduled-tasks*` |
 | SQL 历史 | 查询记录与意图标注 | `/api/sql-history` |
 
-设计取舍：对话仍留在 Pi TUI，Dashboard 定位为**只读控制台 + 轻量编辑**；定时任务、已验证口径、物化副本的写操作统一走对话工具（保持单一写入方，避免前端与 Agent 共写同一 JSON）。完整设计见 [`../pi-design/pi-dashboard-product-ia.md`](../pi-design/pi-dashboard-product-ia.md)。
+设计取舍（v0.23 更新）：早期定位为「只读控制台 + 轻量编辑」，v0.23 起查询、已验证口径、定时任务/告警、看板卡片都可在面板内显式编辑；写入仍全部经写令牌 + 只读/单语句/路径安全链，落盘统一走 revisioned store（写前读盘 + revision 校验），前端与 Agent 共写同一 JSON 不会互相覆盖。物化副本仍只走对话工具。完整设计见 [`../pi-design/pi-dashboard-product-ia.md`](../pi-design/pi-dashboard-product-ia.md)。
 
-新增的两个接口均为只读聚合：`/api/overview` 单块失败降级为 `null` 不影响整体；`/api/scheduled-tasks` 额外读取 `scheduler/runs/{taskId}.json` 提供上次运行明细。
+`/api/overview` 单块失败降级为 `null` 不影响整体；`/api/scheduled-tasks` 额外读取 `scheduler/runs/{taskId}.json` 提供上次运行明细；告警任务还会读取 `alerts/state.json` 与 `alerts/events.jsonl`。
 
 ## 项目制（v0.18）
 

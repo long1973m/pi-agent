@@ -11,6 +11,29 @@ export function securityHeaders(req: Request, res: Response, next: NextFunction)
   // 防止 MIME 类型嗅探
   res.setHeader("X-Content-Type-Options", "nosniff");
 
+  // v0.21 P0-6: 渐进 CSP。
+  //
+  // app.js 与 index.html 仍有大量内联 onclick（约 110 处），
+  // script-src 暂时必须保留 'unsafe-inline' 才不会打断现有 UI。
+  // 这一步先锁住：外部脚本、外连、插件对象、表单目标、被嵌入。
+  // 移除 unsafe-inline 作为后续前端改造项（先把内联 handler 换成 addEventListener）。
+  res.setHeader(
+    "Content-Security-Policy",
+    [
+      "default-src 'self'",
+      "base-uri 'self'",
+      "object-src 'none'",
+      "frame-ancestors 'none'",
+      "form-action 'self'",
+      "img-src 'self' data: blob:",
+      "style-src 'self' 'unsafe-inline'",
+      "script-src 'self' 'unsafe-inline'",
+      "connect-src 'self'",
+      "font-src 'self'",
+      "worker-src 'self' blob:",
+    ].join("; "),
+  );
+
   // 防止页面被 iframe 嵌入（点击劫持防护）
   res.setHeader("X-Frame-Options", "DENY");
 

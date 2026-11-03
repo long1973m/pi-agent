@@ -92,6 +92,9 @@ export function createGenerateSessionReportTool(params: ToolRegisterParams): Too
         // 6. 提取摘要 — 取第一条用户消息的文本前 100 字符
         const metaSummary = extractFirstUserQuery(entries);
 
+        // 6.5 v0.21：从工具结果文本里的 `🔍 provenance: prov-...` 提取证据覆盖
+        const provenance = extractProvenanceCoverage(entries);
+
         // 7. 渲染报告
         const result = renderReport({
           entries: entries as Array<{ type: string; id: string; parentId: string | null; timestamp: string; message?: unknown }>,
@@ -100,6 +103,7 @@ export function createGenerateSessionReportTool(params: ToolRegisterParams): Too
           dictionaryEntries: dictArray.length > 0 ? dictArray : undefined,
           metaSummary,
           reportsDir,
+          provenance: provenance.total > 0 ? provenance : undefined,
         });
 
         // 6. 写入文件
@@ -117,6 +121,7 @@ export function createGenerateSessionReportTool(params: ToolRegisterParams): Too
           `路径: ${outputPath}\n` +
           `消息数: ${result.messageCount}\n` +
           `图表数: ${result.inlinedChartCount}/${result.chartCount}（内联/总计）\n` +
+          `可追溯 provenance: ${provenance.traced}/${provenance.total}\n` +
           `文件大小: ${(result.htmlSizeBytes / 1024).toFixed(1)} KB\n` +
           browserNote;
 
@@ -130,6 +135,9 @@ export function createGenerateSessionReportTool(params: ToolRegisterParams): Too
             inlinedChartCount: result.inlinedChartCount,
             fileSizeBytes: result.htmlSizeBytes,
             browserOpened: opened,
+            provenanceCoverage:
+              provenance.total > 0 ? provenance.traced / provenance.total : undefined,
+            provenanceIds: provenance.ids,
           },
         };
       } catch (err) {
@@ -145,8 +153,7 @@ export function createGenerateSessionReportTool(params: ToolRegisterParams): Too
 
 /**
  * 从 session entries 中提取第一条用户消息作为摘要
- */
-function extractFirstUserQuery(entries: unknown[]): string {
+ */function extractFirstUserQuery(entries: unknown[]): string {
   try {
     for (const entry of entries) {
       const e = entry as { type?: string; message?: { role?: string; content?: unknown } };
@@ -168,4 +175,50 @@ function extractFirstUserQuery(entries: unknown[]): string {
     // 提取失败不影响报告生成
   }
   return "分析会话";
+}
+
+/**
+ * v0.21：统计会话内可追溯的 provenance。
+ *
+ * 工具结果文本里的 `🔍 provenance: prov-...` 是唯一跨会话可持久化的来源标记
+ * （SDK 的 toolResult message 不落 structure details）。
+ */
+function extractProvenanceCoverage(entries: unknown[]): {
+  total: number;
+  traced: number;
+  ids: string[];
+} {
+  const toolNames = new Set([
+    "query_data",
+    "export_result",
+    "visualize",
+    "run_analysis_template",
+  ]);
+  let total = 0;
+  const ids = new Set<string>();
+  for (const entry of entries) {
+    const e = entry as {
+      type?: string;
+      message?: { role?: string; toolName?: string; content?: unknown };
+    };
+    if (e.type !== "message" || e.message?.role !== "toolResult") continue;
+    if (!toolNames.has(String(e.message.toolName ?? ""))) continue;
+    total++;
+    const text = textOf(e.message.content);
+    for (const match of text.matchAll(/🔍\s*provenance:\s*(prov-[0-9a-z-]+)/gi)) {
+      ids.add(match[1]);
+    }
+  }
+  return { total, traced: ids.size, ids: [...ids] };
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      const p = part as { type?: string; text?: string };
+      return p.type === "text" ? p.text ?? "" : "";
+    })
+    .join("\n");
 }

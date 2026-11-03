@@ -105,7 +105,118 @@ export class ChatService implements WebUIBridge {
 
   constructor(session: AgentSession) {
     this.session = session;
+    this.rebuildFromHistory();
     this.unsubscribe = session.subscribe((event) => this.handleSessionEvent(event));
+  }
+
+  /**
+   * v0.23 W-4：从 session.messages（getBranch）回填历史时间线。
+   *
+   * `pida --session` 恢复会话时，items 不能从空开始；按 user/assistant/toolResult
+   * 重建为 ChatItem，工具图片仍走有界附件缓存（时间线只存引用）。
+   */
+  private rebuildFromHistory(): void {
+    try {
+      const manager = (this.session as {
+        sessionManager?: { getBranch?: () => unknown[] };
+      }).sessionManager;
+      const entries = manager?.getBranch?.() ?? [];
+      if (!Array.isArray(entries) || entries.length === 0) return;
+
+      const toolCalls = new Map<string, { name: string; args: unknown }>();
+      for (const entry of entries) {
+        const e = entry as { type?: string; message?: ChatMessageLike };
+        if (e.type !== "message" || !e.message || e.message.role !== "assistant") continue;
+        const content = Array.isArray(e.message.content) ? e.message.content : [];
+        for (const block of content) {
+          const typed = block as ChatContentBlock & { id?: string; name?: string; arguments?: unknown };
+          if (typed.type === "toolCall" && typed.id) {
+            toolCalls.set(typed.id, { name: String(typed.name ?? ""), args: typed.arguments });
+          }
+        }
+      }
+
+      for (const entry of entries) {
+        const e = entry as {
+          type?: string;
+          id?: string;
+          timestamp?: string;
+          message?: ChatMessageLike;
+        };
+        if (e.type !== "message" || !e.message) continue;
+        const at = e.timestamp ? Date.parse(e.timestamp) || Date.now() : Date.now();
+        const role = e.message.role;
+
+        if (role === "user") {
+          const parsed = parseUserMessage(e.message);
+          const attachments = parsed.attachments
+            .map((attachment) => {
+              try {
+                return this.storeAttachment(attachment);
+              } catch {
+                return null;
+              }
+            })
+            .filter((ref): ref is ChatAttachmentRef => ref !== null);
+          if (!parsed.text && attachments.length === 0) continue;
+          this.items.push({
+            id: `hist-${e.id ?? this.nextItemId++}`,
+            role: "user",
+            at,
+            text: parsed.text,
+            skill: parsed.skill,
+            attachments: attachments.length > 0 ? attachments : undefined,
+          });
+          continue;
+        }
+
+        if (role === "assistant") {
+          const parsed = parseAssistantMessage(e.message);
+          if (!parsed.text && !parsed.thinking && !parsed.error) continue;
+          this.items.push({
+            id: `hist-${e.id ?? this.nextItemId++}`,
+            role: "assistant",
+            at,
+            text: parsed.text,
+            thinking: parsed.thinking,
+            error: parsed.error,
+          });
+          continue;
+        }
+
+        if (role === "toolResult") {
+          const callId = String(e.message.toolCallId ?? e.id ?? "");
+          if (!callId) continue;
+          const call = toolCalls.get(callId);
+          const content = toolResultContent({ content: e.message.content });
+          const images = content.images
+            .map((attachment) => {
+              try {
+                return this.storeAttachment(attachment);
+              } catch {
+                return null;
+              }
+            })
+            .filter((ref): ref is ChatAttachmentRef => ref !== null);
+          this.items.push({
+            id: `tool-${callId}`,
+            role: "tool",
+            at,
+            tool: {
+              callId,
+              name: String(e.message.toolName ?? call?.name ?? "工具"),
+              args: call?.args,
+              resultText: truncate(content.text),
+              images: images.length > 0 ? images : undefined,
+              isError: Boolean(e.message.isError),
+              running: false,
+            },
+          });
+        }
+      }
+    } catch {
+      // 历史回填是增强；失败时保持空时间线，不影响新对话
+    }
   }
 
   // ==========================================================================
@@ -234,9 +345,8 @@ export class ChatService implements WebUIBridge {
     res.write("retry: 3000\n\n");
 
     const clientId = String(req.query.clientId ?? "");
-    if (clientId) {
-      this.claimLease(clientId);
-    }
+    // v0.23 W-4：SSE 连接只注册，不自动抢占编辑租约。
+    // 用户需要显式点击「接管编辑」（POST /api/chat/lease）。
 
     // 每次新连接都先发权威快照。
     // 只靠 Last-Event-ID 续传在「进程重启后 id 落在新序列内」时仍会漏事件，
@@ -258,14 +368,10 @@ export class ChatService implements WebUIBridge {
       clearInterval(client.heartbeat);
       this.clients.delete(client);
       if (this.lease !== null && this.lease === client.clientId) {
+        // v0.23 W-4：持有者断开后不自动移交给别的标签页，
+        // 由用户在新标签页显式点击「接管编辑」。
         this.lease = null;
-        // 写标签页关闭后，把租约交给仍在线的最后一个标签页（否则剩余标签页会一直只读）
-        const next = [...this.clients].pop();
-        if (next && next.clientId) {
-          this.claimLease(next.clientId);
-        } else {
-          this.emitState();
-        }
+        this.emitState();
       }
     });
   }
@@ -371,15 +477,12 @@ export class ChatService implements WebUIBridge {
   }
 
   isWritable(clientId: string): boolean {
-    if (!clientId) return true;
-    if (this.lease === null) {
-      this.claimLease(clientId);
-      return true;
-    }
+    // v0.23 W-4：没有租约时一律只读，必须显式 claimLease（接管编辑）。
+    if (!clientId) return false;
     return this.lease === clientId;
   }
 
-  /** 夺取编辑租约（最新连接的标签页生效，旧标签收到 state 后转只读） */
+  /** 夺取编辑租约（需用户显式触发；旧标签收到 state 后转只读） */
   claimLease(clientId: string): void {
     if (!clientId || this.lease === clientId) return;
     this.lease = clientId;
@@ -579,11 +682,22 @@ export class ChatService implements WebUIBridge {
   private handleToolEnd(callId: string, name: string, result: unknown, isError: boolean): void {
     const id = `tool-${callId}`;
     const item = this.findItem(id);
+    const parsed = toolResultContent(result);
+    const images = parsed.images
+      .map((attachment) => {
+        try {
+          return this.storeAttachment(attachment);
+        } catch {
+          return null;
+        }
+      })
+      .filter((ref): ref is ChatAttachmentRef => ref !== null);
     const tool: ChatItem["tool"] = {
       callId,
       name: item?.tool?.name ?? name,
       args: item?.tool?.args,
-      resultText: truncate(toolResultText(result)),
+      resultText: truncate(parsed.text),
+      images: images.length > 0 ? images : undefined,
       isError,
       running: false,
     };
@@ -685,6 +799,7 @@ interface ChatContentBlock {
   mimeType?: string;
   id?: string;
   name?: string;
+  arguments?: unknown;
 }
 
 interface ChatMessageLike {
@@ -693,6 +808,9 @@ interface ChatMessageLike {
   content?: string | ChatContentBlock[];
   stopReason?: string;
   errorMessage?: string;
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
 }
 
 function parseUserMessage(message: ChatMessageLike): {
@@ -741,20 +859,31 @@ function parseAssistantMessage(message: ChatMessageLike): {
   };
 }
 
-function toolResultText(result: unknown): string {
-  if (!result || typeof result !== "object") return "";
+/**
+ * v0.23：工具结果拆成文本 + 图片。
+ *
+ * 图片只保留 dataUrl 供调用方写入有界附件缓存，避免把 base64 塞进时间线/SSE。
+ */
+function toolResultContent(result: unknown): { text: string; images: ChatAttachment[] } {
+  if (!result || typeof result !== "object") return { text: "", images: [] };
   const content = (result as { content?: unknown }).content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((block) => {
-      if (!block || typeof block !== "object") return "";
-      const typed = block as ChatContentBlock;
-      if (typed.type === "text") return typed.text ?? "";
-      if (typed.type === "image") return "[图片]";
-      return "";
-    })
-    .filter(Boolean)
-    .join("\n");
+  if (!Array.isArray(content)) return { text: "", images: [] };
+
+  const texts: string[] = [];
+  const images: ChatAttachment[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const typed = block as ChatContentBlock;
+    if (typed.type === "text") {
+      if (typed.text) texts.push(typed.text);
+    } else if (typed.type === "image" && typed.data) {
+      images.push({
+        mimeType: typed.mimeType ?? "image/png",
+        dataUrl: `data:${typed.mimeType ?? "image/png"};base64,${typed.data}`,
+      });
+    }
+  }
+  return { text: texts.join("\n"), images };
 }
 
 function truncate(text: string): string {

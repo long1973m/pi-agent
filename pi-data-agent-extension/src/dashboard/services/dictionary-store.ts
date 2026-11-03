@@ -10,7 +10,7 @@
  */
 
 import { join } from "node:path";
-import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
 import type { DataDictionaryEntry, ColumnSemantic, ColumnSemanticStatus } from "../../types.js";
 import type { DuckDBEngine } from "../../engine/duckdb.js";
 import type { RevisionedData } from "../types.js";
@@ -52,16 +52,21 @@ export class DictionaryStore {
     };
 
     this.atomicStore = new AtomicStore<ExtendedDataDictionaryEntry[]>(dictPath, auditWriter);
-
-    // 如果旧版文件没有 revision 包装，迁移
-    this.migrateIfLegacy(dictPath);
+    // 旧版裸数组由 AtomicStore 读取时归一化，下一次写入自动升级为 revisioned
   }
 
   /**
-   * 获取所有字典数据
+   * 获取所有字典数据（旧条目补 role: unknown）
    */
   read(): RevisionedData<ExtendedDataDictionaryEntry[]> | null {
-    return this.atomicStore.read();
+    const data = this.atomicStore.read();
+    if (!data) return null;
+    for (const entry of data.data) {
+      for (const column of entry.columns) {
+        if (!column.role) column.role = "unknown";
+      }
+    }
+    return data;
   }
 
   /**
@@ -160,10 +165,12 @@ export class DictionaryStore {
       userMeaning?: string;
       notes?: string;
       status?: ColumnSemanticStatus;
+      /** v0.22：用户确认/修正的字段角色 */
+      role?: ColumnSemantic["role"];
     },
     expectedRevision: number,
   ): RevisionedData<ExtendedDataDictionaryEntry[]> {
-    const data = this.atomicStore.read();
+    const data = this.read();
     if (!data) throw new RevisionConflictError("字典数据不存在");
 
     const entries = data.data.map((entry) => {
@@ -186,6 +193,11 @@ export class DictionaryStore {
           }
           if (updates.notes !== undefined) {
             updated.notes = updates.notes;
+          }
+          if (updates.role !== undefined) {
+            updated.role = updates.role;
+            updated.roleSource = "user";
+            updated.roleConfidence = 1;
           }
 
           // 状态推导
@@ -292,36 +304,23 @@ export class DictionaryStore {
     return this.atomicStore.write(entries, expectedRevision, auditTarget);
   }
 
+  /**
+   * 删除单张表的字典条目（删表时级联清理，按项目目录操作）
+   *
+   * @returns 是否存在并删除了条目
+   */
+  remove(tableName: string): boolean {
+    const data = this.atomicStore.read();
+    if (!data) return false;
+    const filtered = data.data.filter((entry) => entry.tableName !== tableName);
+    if (filtered.length === data.data.length) return false;
+    this.atomicStore.write(filtered, data.revision, `dictionary:${tableName}:remove`);
+    return true;
+  }
+
   // =========================================================================
   // Private
   // =========================================================================
-
-  /** 迁移旧版无 revision 包装的 data-dictionary.json */
-  private migrateIfLegacy(filePath: string): void {
-    if (!existsSync(filePath)) return;
-    try {
-      const raw = readFileSync(filePath, "utf-8");
-      const parsed = JSON.parse(raw);
-
-      // 如果已经是 RevisionedData 格式，跳过
-      if (parsed && typeof parsed.revision === "number" && Array.isArray(parsed.data)) {
-        return;
-      }
-
-      // 如果是旧版 DataDictionaryEntry[] 格式，包装为 RevisionedData
-      if (Array.isArray(parsed)) {
-        console.log("[DictionaryStore] Migrating legacy data-dictionary.json to RevisionedData format");
-        const wrapped: RevisionedData<ExtendedDataDictionaryEntry[]> = {
-          data: parsed as ExtendedDataDictionaryEntry[],
-          revision: 1,
-          updatedAt: new Date().toISOString(),
-        };
-        writeFileSync(filePath, JSON.stringify(wrapped, null, 2), "utf-8");
-      }
-    } catch {
-      // 忽略
-    }
-  }
 
   private writeAuditLog(entry: {
     action: string;

@@ -60,10 +60,15 @@ async function enumerateAttachedTables(
   rt: NonNullable<ReturnType<ToolRegisterParams["getRuntime"]>>,
   alias: string
 ): Promise<Array<{ name: string; columns: Array<{ name: string; type: string }> }>> {
+  // v0.21 P0-5：一张坏表不能卡死整个连接枚举，给整个枚举一个总截止时间
+  const deadline = Date.now() + 60_000;
+  const remaining = () => Math.max(1_000, deadline - Date.now());
+
   let tableNames: string[] = [];
   try {
     const r1 = await rt.engine!.executeQueryWithLimit(
-      `SELECT table_name FROM information_schema.tables WHERE table_schema = '${alias.replace(/'/g, "''")}' ORDER BY table_name`
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = '${alias.replace(/'/g, "''")}' ORDER BY table_name`,
+      remaining(),
     );
     tableNames = r1.rows.map((r) => String(r[0]));
   } catch {
@@ -72,7 +77,8 @@ async function enumerateAttachedTables(
   if (tableNames.length === 0) {
     try {
       const r2 = await rt.engine!.executeQueryWithLimit(
-        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND table_catalog = '${alias.replace(/'/g, "''")}' ORDER BY table_name`
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND table_catalog = '${alias.replace(/'/g, "''")}' ORDER BY table_name`,
+        remaining(),
       );
       tableNames = r2.rows.map((r) => String(r[0]));
     } catch {
@@ -82,7 +88,8 @@ async function enumerateAttachedTables(
   if (tableNames.length === 0) {
     try {
       const r3 = await rt.engine!.executeQueryWithLimit(
-        `SHOW TABLES FROM ${rt.engine!.quoteIdentifier(alias)}`
+        `SHOW TABLES FROM ${rt.engine!.quoteIdentifier(alias)}`,
+        remaining(),
       );
       tableNames = r3.rows.map((r) => String(r[0]));
     } catch {
@@ -92,8 +99,15 @@ async function enumerateAttachedTables(
 
   const tableSchemas: Array<{ name: string; columns: Array<{ name: string; type: string }> }> = [];
   for (const tableName of tableNames) {
+    if (Date.now() >= deadline) {
+      tableSchemas.push({
+        name: tableName,
+        columns: [{ name: "<error>", type: "schema enumeration timeout" }],
+      });
+      continue;
+    }
     try {
-      const schema = await rt.engine!.getSchema(`${alias}.${tableName}`);
+      const schema = await rt.engine!.getSchema(`${alias}.${tableName}`, remaining());
       tableSchemas.push({
         name: tableName,
         columns: schema.map((c) => ({ name: c.name, type: c.type })),

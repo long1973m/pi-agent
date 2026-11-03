@@ -238,6 +238,51 @@ describe("query_table replacement scan 与远程表函数（第六轮）", () =>
   });
 });
 
+describe("设置类入口与表达式拼接（第七轮）", () => {
+  const checker = makeChecker(["/tmp/pi-audit-allow"]);
+
+  it("SET / PRAGMA 修改文件搜索基准被拒绝（含引号设置名）", () => {
+    expect(checker.checkSql("SET file_search_path='/tmp/outside'").action).toBe("block");
+    expect(checker.checkSql("PRAGMA file_search_path='/tmp/outside'").action).toBe("block");
+    expect(checker.checkSql(`PRAGMA "file_search_path"='/tmp/outside'`).action).toBe("block");
+    expect(checker.checkSql(`SET GLOBAL "home_directory"='/tmp/outside'`).action).toBe("block");
+    expect(checker.checkSql("SET enable_external_access=true").action).toBe("block");
+    // 非文件类 PRAGMA 不误伤
+    expect(checker.checkSql("PRAGMA table_info(t)").action).toBe("allow");
+    expect(checker.checkSql("PRAGMA database_list").action).toBe("allow");
+  });
+
+  it("query_table 不接受表达式拼接路径", () => {
+    expect(checker.checkSql("SELECT * FROM query_table(chr(47) || 'tmp/x.csv')").action).toBe("block");
+    expect(checker.checkSql("SELECT * FROM query_table(concat('/tmp/', 'x.csv'))").action).toBe("block");
+    // 裸相对文件名也按路径检查（cwd 不在白名单时拦截）
+    expect(checker.checkSql("SELECT * FROM query_table('x.csv')").action).toBe("block");
+    // 白名单内的文件与普通表名放行
+    expect(checker.checkSql("SELECT * FROM query_table('/tmp/pi-audit-allow/x.csv')").action).toBe("allow");
+    expect(checker.checkSql("SELECT * FROM query_table('main.orders')").action).toBe("allow");
+  });
+
+  it("COPY TO / EXPORT DATABASE 的目标必须是单个字面量", () => {
+    expect(checker.checkSql("COPY (SELECT 1) TO (chr(47) || 'tmp/x.csv')").action).toBe("block");
+    expect(checker.checkSql("COPY (SELECT 1) TO ('/tmp/' || 'x.csv')").action).toBe("block");
+    expect(checker.checkSql("EXPORT DATABASE ('/tmp/' || 'exp')").action).toBe("block");
+    // 正常写法不受影响
+    expect(checker.checkSql(`COPY (SELECT 1) TO '/tmp/pi-audit-allow/out.csv' (HEADER)`).action).not.toBe("block");
+    expect(checker.checkSql("COPY t FROM '/tmp/pi-audit-allow/in.csv'").action).not.toBe("block");
+  });
+
+  it("远程连接串不接受表达式拼接", () => {
+    const remote = makeChecker(["/tmp/pi-audit-allow"], { dbAllowedHosts: ["db.internal:5432"] });
+    expect(
+      remote.checkSql("SELECT * FROM postgres_scan(concat('host=db.internal', ' host=evil.example'), 't')").action
+    ).toBe("block");
+    expect(
+      remote.checkSql("SELECT * FROM postgres_scan(concat('host=db.internal'), 't')").action
+    ).toBe("block");
+    expect(remote.checkSql("SELECT * FROM postgres_scan('host=db.internal', 't')").action).toBe("allow");
+  });
+});
+
 describe("SQL 词法扫描：字符串里的注释符号不能隐藏后续语句", () => {
   const checker = makeChecker(["/tmp/pi-audit-allow"]);
 

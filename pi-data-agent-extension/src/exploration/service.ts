@@ -28,6 +28,7 @@ import type {
   DashboardView,
   ExplorationTable,
   ExploreStatus,
+  ProposedCard,
   RelationsPayload,
   RelationsView,
 } from "./types.js";
@@ -537,6 +538,69 @@ export class ExploreService {
 
     const cards = stored.payload.cards.map((item) => (item.id === id ? updated : item));
     const written = new DashboardStore(this.projectDir).write({ ...stored.payload, cards }, expectedRevision);
+    return { ...written.payload, revision: written.revision };
+  }
+
+  /**
+   * v0.23 W-2：从查询 Tab 固定一张卡片到看板。
+   *
+   * 与 AI 提议走同一个 validateCard（可执行 + 只读 + 列引用校验），
+   * 落盘沿用看板 JSON 的 revision 乐观锁。
+   */
+  async addCard(
+    engine: DuckDBEngine,
+    input: {
+      title: string;
+      type: CardType;
+      sql: string;
+      x?: string;
+      y?: string;
+      unit?: string;
+      rationale?: string;
+    },
+  ): Promise<DashboardView> {
+    const stored = new DashboardStore(this.projectDir).read();
+    if (!stored) throw new ExploreError("尚未生成看板", 404, "DASHBOARD_NOT_FOUND");
+    if (stored.payload.cards.length >= MAX_DASHBOARD_CARDS) {
+      throw new ExploreError(`看板卡片已达上限 ${MAX_DASHBOARD_CARDS} 张，请先删除不需要的卡片`, 409, "CARD_LIMIT_REACHED");
+    }
+
+    const candidate: ProposedCard = {
+      title: String(input.title ?? "").trim(),
+      rationale: input.rationale?.trim() || "从查询 Tab 固定",
+      type: input.type,
+      sql: input.sql,
+      x: input.x,
+      y: input.y,
+      unit: input.unit,
+    };
+    const schema = await collectSchema(engine, { samples: false });
+    const result = await validateCard(candidate, {
+      security: this.security,
+      tables: schema,
+      runSql: (sql) => engine.query(sql, CARD_SQL_TIMEOUT_MS),
+    });
+    if (!result.ok || !result.card) {
+      throw new ExploreError(result.reason ?? "卡片未通过校验", 400, "CARD_INVALID");
+    }
+
+    const card: DashboardCard = {
+      id: `card_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: result.card.title,
+      rationale: result.card.rationale,
+      type: result.card.type,
+      sql: result.card.sql,
+      x: result.card.x,
+      y: result.card.y,
+      unit: result.card.unit,
+      limit: result.card.limit,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const written = new DashboardStore(this.projectDir).write(
+      { ...stored.payload, cards: [...stored.payload.cards, card] },
+      stored.revision,
+    );
     return { ...written.payload, revision: written.revision };
   }
 

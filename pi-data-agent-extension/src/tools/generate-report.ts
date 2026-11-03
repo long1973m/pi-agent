@@ -16,9 +16,11 @@
 
 import type { ToolDefinition, AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import type { ToolRegisterParams } from "./tool-context.js";
+import { ProvenanceStore } from "../trust/index.js";
+import { normalizeSql } from "../utils/sql-normalizer.js";
 
 const GenerateReportParams = Type.Object({
   title: Type.String({ description: "报告标题" }),
@@ -71,8 +73,38 @@ export function createGenerateReportTool(params: ToolRegisterParams): ToolDefini
 
       try {
         const outputPath = args.output_path
-          ? args.output_path
+          ? resolve(args.output_path)
           : join(rt.config.outputDir, `report_${Date.now()}.md`);
+
+        // v0.21 P0-6：写文件前过路径白名单（与 generate_session_report 保持一致）
+        const pathCheck = rt.security.checkPath(outputPath);
+        if (pathCheck.action === "block") {
+          return {
+            content: [{ type: "text", text: `Security blocked: ${pathCheck.reason}` }],
+            details: { toolName: "generate_report", blocked: true, reason: pathCheck.reason },
+          };
+        }
+        mkdirSync(dirname(outputPath), { recursive: true });
+
+        // v0.21 Trust Step 3：证据门——报告里的每条 SQL 都要能追溯到 provenance。
+        // 用规范化 SQL 匹配索引里最近的记录；匹配不到就明确标注“不可追溯”，不假装有来源。
+        const provenanceBySql = new Map<string, string>();
+        try {
+          for (const p of new ProvenanceStore(rt.config.projectConfigDir).list(1000)) {
+            const key = normalizeSql(p.sql);
+            if (!provenanceBySql.has(key)) provenanceBySql.set(key, p.id);
+          }
+        } catch {
+          // provenance 索引不可读时按“全部未追溯”处理
+        }
+        const sqlQueries = (args.sql_queries ?? []).map((q) => ({
+          ...q,
+          provenanceId: provenanceBySql.get(normalizeSql(q.sql)),
+        }));
+        const tracedQueries = sqlQueries.filter((q) => q.provenanceId);
+        const untracedQueries = sqlQueries.filter((q) => !q.provenanceId);
+        const provenanceCoverage =
+          sqlQueries.length > 0 ? tracedQueries.length / sqlQueries.length : undefined;
 
         // 构建 Markdown 报告
         const lines: string[] = [];
@@ -119,22 +151,42 @@ export function createGenerateReportTool(params: ToolRegisterParams): ToolDefini
         }
 
         // 4. SQL 查询
-        if (args.sql_queries && args.sql_queries.length > 0) {
+        if (sqlQueries.length > 0) {
           lines.push("## 分析过程");
           lines.push("");
-          for (let i = 0; i < args.sql_queries.length; i++) {
-            const q = args.sql_queries[i];
+          for (let i = 0; i < sqlQueries.length; i++) {
+            const q = sqlQueries[i];
             lines.push(`### 查询 ${i + 1}：${q.description}`);
             lines.push("");
             lines.push("```sql");
             lines.push(q.sql);
             lines.push("```");
             lines.push("");
+            lines.push(
+              q.provenanceId
+                ? `**溯源**：\`${q.provenanceId}\``
+                : "**溯源**：⚠ 未找到 provenance（该数字不可追溯）",
+            );
+            lines.push("");
             if (q.result_summary) {
               lines.push(`**结果摘要**：${q.result_summary}`);
               lines.push("");
             }
           }
+        }
+
+        // 4.5 证据覆盖（v0.21 Trust Step 3）
+        if (sqlQueries.length > 0) {
+          lines.push("## 证据覆盖");
+          lines.push("");
+          lines.push(`- 查询溯源：${tracedQueries.length}/${sqlQueries.length} 条可追溯到 provenance。`);
+          if (untracedQueries.length > 0) {
+            lines.push(
+              `- ⚠ 证据缺口：${untracedQueries.length} 条查询没有 provenance（未经 query_data/export_result 执行，或 Trust Pipeline 被关闭）：` +
+                untracedQueries.map((q) => `「${q.description}」`).join("、"),
+            );
+          }
+          lines.push("");
         }
 
         // 5. 图表
@@ -184,6 +236,9 @@ export function createGenerateReportTool(params: ToolRegisterParams): ToolDefini
             queryCount: args.sql_queries?.length ?? 0,
             chartCount: args.charts?.length ?? 0,
             hasUncertainties: (args.uncertainties?.length ?? 0) > 0,
+            provenanceCoverage,
+            provenanceIds: tracedQueries.map((q) => q.provenanceId),
+            untracedQueries: untracedQueries.map((q) => q.description),
           },
         };
       } catch (err) {

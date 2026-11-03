@@ -9,6 +9,7 @@
  * GET  /api/dashboard               看板卡片（不含数据）
  * GET  /api/dashboard/cards/:id/data       按需执行卡片 SQL
  * POST /api/dashboard/regenerate    重新生成看板（后台）
+ * POST /api/dashboard/cards         从查询 Tab 固定一张卡片（v0.23 W-2）
  * PATCH  /api/dashboard/cards/:id   编辑卡片（会重新校验）
  * DELETE /api/dashboard/cards/:id   删除卡片
  *
@@ -23,6 +24,7 @@ import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 import { getExploreService, ExploreError } from "../../exploration/service.js";
 import type { CardPatch } from "../../exploration/service.js";
+import type { CardType } from "../../exploration/types.js";
 
 function fail(res: Response, status: number, code: string, message: string): void {
   res.status(status).json({ error: { code, message }, meta: { requestId: randomUUID() } });
@@ -146,6 +148,43 @@ export function createExploreRouter(deps: DashboardDependencies): Router {
       const service = serviceFor(res);
       void service.generate(scope.engine);
       res.json({ data: { started: true }, meta: { requestId: randomUUID() } });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post("/api/dashboard/cards", async (req: Request, res: Response) => {
+    try {
+      const scope = scopeFor(res);
+      if (!scope.engine) {
+        fail(res, 503, "ENGINE_UNAVAILABLE", scope.degradedMessage ?? "该项目数据库暂不可用");
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      const sql = typeof body.sql === "string" ? body.sql.trim() : "";
+      const type = typeof body.type === "string" ? body.type : "table";
+      if (!title || !sql) {
+        fail(res, 400, "INVALID_CARD", "title 与 sql 不能为空");
+        return;
+      }
+      const allowedTypes = ["kpi", "line", "bar", "pie", "scatter", "table"];
+      if (!allowedTypes.includes(type)) {
+        fail(res, 400, "INVALID_CARD_TYPE", `不支持的卡片类型: ${type}`);
+        return;
+      }
+
+      const service = serviceFor(res);
+      const view = await service.addCard(scope.engine, {
+        title,
+        type: type as CardType,
+        sql,
+        x: typeof body.x === "string" ? body.x : undefined,
+        y: typeof body.y === "string" ? body.y : undefined,
+        unit: typeof body.unit === "string" ? body.unit : undefined,
+        rationale: typeof body.rationale === "string" ? body.rationale : undefined,
+      });
+      res.json({ data: view, meta: { requestId: randomUUID() } });
     } catch (err) {
       handleError(res, err);
     }

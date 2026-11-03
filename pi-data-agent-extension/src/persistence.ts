@@ -6,23 +6,55 @@
  * - Project: ./.pi-data-agent/                 (项目级)
  * - Session: 内存（session 生命周期内）         (运行时)
  *
- * 能力：读写 YAML/JSON 配置文件、session 数据恢复
+ * v0.21 P0-3：
+ * - 所有落盘走 `RevisionedStore`（Agent 与 Dashboard 共用同一个 writer 实现）
+ * - 写前重新读盘，`merge` 模式合并 Dashboard 会话期间的编辑，不静默覆盖
+ * - 读取兼容裸数组 / 旧 revisioned / `{entries}` 格式
  */
 
-import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, rmSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { DataDictionaryEntry, QueryMemory, PersistableData, PersistenceLevel, CaliberEntry, VerifiedQueryEntry } from "./types.js";
+import type {
+  DataDictionaryEntry,
+  ColumnSemantic,
+  QueryMemory,
+  PersistableData,
+  PersistenceLevel,
+  CaliberEntry,
+  VerifiedQueryEntry,
+} from "./types.js";
+import { RevisionedStore } from "./store/revisioned-store.js";
+
+/** 保存选项 */
+export interface SaveOptions {
+  /**
+   * 是否与磁盘上的并发修改合并（默认 false = 整份替换）。
+   *
+   * 合并用于“Agent 持有长生命周期缓存”的字典/查询记忆；
+   * 显式删除（removeDictionary / revoke）必须用替换模式。
+   */
+  merge?: boolean;
+}
 
 /** 持久化管理器 */
 export class PersistenceManager {
   private globalDir: string;
   private projectDir: string;
   private sessionCache: PersistableData = {};
+  /** 按文件路径缓存 store（共享 revision 视图） */
+  private stores = new Map<string, RevisionedStore<unknown>>();
+  /** 最近一次读取的 revision（用于乐观锁写入） */
+  private loadedRevisions = new Map<string, number>();
 
   constructor(globalDir: string, projectDir: string) {
     this.globalDir = globalDir;
     this.projectDir = projectDir;
     this.ensureDirs();
+  }
+
+  /** 项目数据目录（.pi-data-agent 绝对路径），用于 provenance / 来源标注 */
+  getProjectDir(): string {
+    return this.projectDir;
   }
 
   /** 确保目录存在 */
@@ -46,34 +78,24 @@ export class PersistenceManager {
     }
   }
 
-  /** 读取 JSON 文件 */
-  private readJson<T>(path: string): T | undefined {
-    if (!existsSync(path)) return undefined;
-    try {
-      const raw = readFileSync(path, "utf-8");
-      return JSON.parse(raw) as T;
-    } catch {
-      console.warn(`[Persistence] Failed to read ${path}`);
-      return undefined;
+  /** 取（并缓存）某文件的 revisioned store */
+  private storeFor<T>(level: PersistenceLevel, filename: string): RevisionedStore<T> {
+    const path = this.getFilePath(level, filename);
+    let store = this.stores.get(path);
+    if (!store) {
+      store = new RevisionedStore<unknown>(path);
+      this.stores.set(path, store);
     }
+    return store as RevisionedStore<T>;
   }
 
-  /**
-   * 写入 JSON 文件（临时文件 + rename，避免进程崩溃留下半截文件）。
-   *
-   * 失败时向上抛错：调用方必须能区分「已成功」与「没写进去」，
-   * 不能只打一条 warn 就继续返回成功。
-   */
-  private writeJson(path: string, data: unknown): void {
-    const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-    try {
-      writeFileSync(tmp, JSON.stringify(data, null, 2), "utf-8");
-      renameSync(tmp, path);
-    } catch (err) {
-      try { unlinkSync(tmp); } catch { /* 清理失败忽略 */ }
-      console.warn(`[Persistence] Failed to write ${path}:`, err);
-      throw err instanceof Error ? err : new Error(String(err));
-    }
+  /** 记录一次读取的 revision */
+  private rememberRevision(level: PersistenceLevel, filename: string, revision: number): void {
+    this.loadedRevisions.set(this.getFilePath(level, filename), revision);
+  }
+
+  private revisionOf(level: PersistenceLevel, filename: string): number {
+    return this.loadedRevisions.get(this.getFilePath(level, filename)) ?? -1;
   }
 
   // ============================================================================
@@ -81,12 +103,23 @@ export class PersistenceManager {
   // ============================================================================
 
   /** 保存数据字典 */
-  saveDataDictionary(entries: DataDictionaryEntry[], level: PersistenceLevel = "project"): void {
+  saveDataDictionary(
+    entries: DataDictionaryEntry[],
+    level: PersistenceLevel = "project",
+    opts: SaveOptions = {},
+  ): void {
     if (level === "session") {
       this.sessionCache.dataDictionary = entries;
       return;
     }
-    this.writeJson(this.getFilePath(level, "data-dictionary.json"), entries);
+    const store = this.storeFor<DataDictionaryEntry[]>(level, "data-dictionary.json");
+    let toWrite = entries;
+    if (opts.merge) {
+      const disk = store.read();
+      if (disk) toWrite = mergeDictionaryEntries(disk.data, entries);
+    }
+    // 写入内部会重新读盘递增 revision；字典的并发修改由 merge 负责吸收
+    store.write(toWrite, -1, "dictionary");
   }
 
   /** 读取数据字典 */
@@ -94,14 +127,11 @@ export class PersistenceManager {
     if (level === "session") {
       return this.sessionCache.dataDictionary;
     }
-    const raw = this.readJson<DataDictionaryEntry[] | { data: DataDictionaryEntry[]; revision: number }>(
-      this.getFilePath(level, "data-dictionary.json")
-    );
-    if (raw === undefined) return undefined;
-    // 兼容 RevisionedData 格式（Dashboard v0.6 迁移后）
-    if (Array.isArray(raw)) return raw;
-    if (raw && typeof raw === "object" && "data" in raw && Array.isArray(raw.data)) return raw.data;
-    return undefined;
+    const store = this.storeFor<DataDictionaryEntry[]>(level, "data-dictionary.json");
+    const data = store.read();
+    if (!data) return undefined;
+    this.rememberRevision(level, "data-dictionary.json", data.revision);
+    return data.data;
   }
 
   /** 合并所有层级的数据字典（session > project > global） */
@@ -131,12 +161,23 @@ export class PersistenceManager {
   // ============================================================================
 
   /** 保存查询记忆 */
-  saveQueryMemory(memory: QueryMemory, level: PersistenceLevel = "project"): void {
+  saveQueryMemory(
+    memory: QueryMemory,
+    level: PersistenceLevel = "project",
+    opts: SaveOptions = {},
+  ): void {
     if (level === "session") {
       this.sessionCache.queryMemory = memory;
       return;
     }
-    this.writeJson(this.getFilePath(level, "query-memory.json"), memory);
+    const store = this.storeFor<QueryMemory>(level, "query-memory.json");
+    let toWrite = memory;
+    if (opts.merge) {
+      const disk = store.read();
+      if (disk) toWrite = mergeQueryMemory(disk.data, memory);
+    }
+    // 写入内部会重新读盘递增 revision；Dashboard 的编辑由 merge 负责吸收
+    store.write(toWrite, -1, "query-memory");
   }
 
   /** 读取查询记忆 */
@@ -144,19 +185,11 @@ export class PersistenceManager {
     if (level === "session") {
       return this.sessionCache.queryMemory;
     }
-    const raw = this.readJson<QueryMemory | { data: QueryMemory; revision: number }>(
-      this.getFilePath(level, "query-memory.json")
-    );
-    if (raw === undefined) return undefined;
-    // 兼容 RevisionedData 格式（Dashboard AtomicStore 迁移后）
-    if (raw && typeof raw === "object" && "data" in raw && raw.data && typeof raw.data === "object" && "entries" in raw.data) {
-      return raw.data as QueryMemory;
-    }
-    // 旧版格式
-    if (raw && typeof raw === "object" && "entries" in raw && Array.isArray((raw as { entries?: unknown }).entries)) {
-      return raw as QueryMemory;
-    }
-    return undefined;
+    const store = this.storeFor<QueryMemory>(level, "query-memory.json");
+    const data = store.read();
+    if (!data) return undefined;
+    this.rememberRevision(level, "query-memory.json", data.revision);
+    return data.data;
   }
 
   /** 合并所有层级的查询记忆 */
@@ -182,21 +215,24 @@ export class PersistenceManager {
   // 已验证查询（v0.15 VQ-1：知识层，project 层）
   // ============================================================================
 
-  /** 保存已验证查询 */
+  /** 保存已验证查询（替换模式 + 读盘 revision 乐观锁） */
   saveVerifiedQueries(entries: VerifiedQueryEntry[]): void {
-    this.writeJson(this.getFilePath("project", "verified-queries.json"), entries);
+    const store = this.storeFor<VerifiedQueryEntry[]>("project", "verified-queries.json");
+    const result = store.write(
+      entries,
+      this.revisionOf("project", "verified-queries.json"),
+      "verified-queries",
+    );
+    this.rememberRevision("project", "verified-queries.json", result.revision);
   }
 
-  /** 读取已验证查询（兼容数组 / RevisionedData 两种落盘格式） */
+  /** 读取已验证查询（兼容数组 / RevisionedData / {entries} 三种落盘格式） */
   loadVerifiedQueries(): VerifiedQueryEntry[] {
-    const raw = this.readJson<
-      VerifiedQueryEntry[] | { data: VerifiedQueryEntry[]; revision: number } | { entries: VerifiedQueryEntry[] }
-    >(this.getFilePath("project", "verified-queries.json"));
-    if (raw === undefined) return [];
-    if (Array.isArray(raw)) return raw;
-    if (raw && typeof raw === "object" && "data" in raw && Array.isArray(raw.data)) return raw.data;
-    if (raw && typeof raw === "object" && "entries" in raw && Array.isArray(raw.entries)) return raw.entries;
-    return [];
+    const store = this.storeFor<VerifiedQueryEntry[]>("project", "verified-queries.json");
+    const data = store.read();
+    if (!data) return [];
+    this.rememberRevision("project", "verified-queries.json", data.revision);
+    return data.data;
   }
 
   // ============================================================================
@@ -207,7 +243,7 @@ export class PersistenceManager {
   saveSessionState(data: PersistableData): void {
     this.sessionCache = { ...data };
     // 同时持久化到 project 层，用于崩溃恢复
-    this.writeJson(this.getFilePath("project", "session-state.json"), data);
+    this.sessionStateStore().write(data, -1, "session-state");
   }
 
   /** 恢复 session 状态 */
@@ -217,13 +253,31 @@ export class PersistenceManager {
       return { ...this.sessionCache };
     }
     // 内存无数据，从 project 层恢复
-    const saved = this.readJson<PersistableData>(
-      this.getFilePath("project", "session-state.json")
-    );
+    const saved = this.sessionStateStore().read()?.data;
     if (saved) {
       this.sessionCache = saved;
     }
     return saved ?? {};
+  }
+
+  /** session-state 兼容旧版裸对象格式（{dataDictionary, queryMemory}） */
+  private sessionStateStore(): RevisionedStore<PersistableData> {
+    const path = this.getFilePath("project", "session-state.json");
+    let store = this.stores.get(path);
+    if (!store) {
+      store = new RevisionedStore<PersistableData>(path, undefined, (parsed) => {
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          ("dataDictionary" in parsed || "queryMemory" in parsed || "config" in parsed)
+        ) {
+          return parsed as PersistableData;
+        }
+        return undefined;
+      });
+      this.stores.set(path, store);
+    }
+    return store as RevisionedStore<PersistableData>;
   }
 
   /** 清理 session 状态 */
@@ -244,10 +298,14 @@ export class PersistenceManager {
     if (level === "session") {
       return this.sessionCache.config?.[key] as T | undefined;
     }
-    const config = this.readJson<Record<string, unknown>>(
-      this.getFilePath(level, "config.json")
-    );
-    return config?.[key] as T | undefined;
+    const path = this.getFilePath(level, "config.json");
+    if (!existsSync(path)) return undefined;
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
+      return parsed?.[key] as T | undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** 写入配置 */
@@ -257,9 +315,11 @@ export class PersistenceManager {
       return;
     }
     const path = this.getFilePath(level, "config.json");
-    const existing = this.readJson<Record<string, unknown>>(path) ?? {};
+    const existing = existsSync(path)
+      ? (JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>)
+      : {};
     existing[key] = value;
-    this.writeJson(path, existing);
+    writeFileSync(path, JSON.stringify(existing, null, 2), "utf-8");
   }
 
   // ============================================================================
@@ -317,4 +377,124 @@ export class PersistenceManager {
     const calibers = this.loadCalibers();
     return calibers.slice(-count);
   }
+}
+
+// ============================================================================
+// 合并策略（Agent 缓存 vs Dashboard 并发编辑）
+// ============================================================================
+
+function isUserConfirmed(status: ColumnSemantic["status"] | undefined): boolean {
+  return status === "user-confirmed" || status === "user-corrected";
+}
+
+/** 字典列可能带 Dashboard 扩展字段（notes） */
+type ColumnWithNotes = ColumnSemantic & { notes?: string };
+
+/** 合并单列：用户确认/修正优先，其次确认时间较新者，其余以 Agent 推断为准 */
+function mergeColumn(disk: ColumnSemantic, memory: ColumnSemantic): ColumnSemantic {
+  const d = disk as ColumnWithNotes;
+  const m = memory as ColumnWithNotes;
+  const dUser = isUserConfirmed(d.status);
+  const mUser = isUserConfirmed(m.status);
+
+  if (dUser && !mUser) return { ...m, ...d };
+  if (mUser && !dUser) return { ...d, ...m };
+  if (dUser && mUser) {
+    const dAt = d.confirmedAt ?? "";
+    const mAt = m.confirmedAt ?? "";
+    return dAt > mAt ? { ...m, ...d } : { ...d, ...m };
+  }
+  // 双方都未确认：最新推断（内存）优先，但保留 Dashboard 写的 notes
+  const merged: ColumnWithNotes = { ...d, ...m, notes: d.notes ?? m.notes };
+  return merged;
+}
+
+/** 合并单表字典 */
+function mergeDictionaryEntry(
+  disk: DataDictionaryEntry,
+  memory: DataDictionaryEntry,
+): DataDictionaryEntry {
+  const mergedColumns: ColumnSemantic[] = [];
+  const byName = new Map(disk.columns.map((c) => [c.name, c]));
+  for (const memCol of memory.columns) {
+    const diskCol = byName.get(memCol.name);
+    if (!diskCol) {
+      mergedColumns.push(memCol);
+      continue;
+    }
+    byName.delete(memCol.name);
+    mergedColumns.push(mergeColumn(diskCol, memCol));
+  }
+  // 磁盘独有列（Dashboard 侧新增/旧版本字段）保留
+  mergedColumns.push(...byName.values());
+
+  const diskValidated = disk.status === "validated" || disk.status === "user-corrected";
+  const memValidated = memory.status === "validated" || memory.status === "user-corrected";
+
+  return {
+    ...disk,
+    ...memory,
+    columns: mergedColumns,
+    // 表级验证状态：用户侧确认优先
+    status: diskValidated && !memValidated ? disk.status : memory.status,
+    validatedAt: diskValidated && !memValidated ? disk.validatedAt : memory.validatedAt,
+    schemaFingerprint: memory.schemaFingerprint ?? disk.schemaFingerprint,
+  };
+}
+
+/** 合并字典文件：内存顺序优先，磁盘独有表追加在后 */
+function mergeDictionaryEntries(
+  disk: DataDictionaryEntry[],
+  memory: DataDictionaryEntry[],
+): DataDictionaryEntry[] {
+  const byTable = new Map(disk.map((e) => [e.tableName, e]));
+  const merged: DataDictionaryEntry[] = [];
+  for (const memEntry of memory) {
+    const diskEntry = byTable.get(memEntry.tableName);
+    if (diskEntry) {
+      byTable.delete(memEntry.tableName);
+      merged.push(mergeDictionaryEntry(diskEntry, memEntry));
+    } else {
+      merged.push(memEntry);
+    }
+  }
+  merged.push(...byTable.values());
+  return merged;
+}
+
+/**
+ * 合并查询记忆：按 id 取并集。
+ *
+ * Dashboard 可编辑的字段（pinned / status / notes / naturalLanguageQuery）以磁盘为准，
+ * 因为会话侧只追加查询与累加 useCount，不会主动改这些字段。
+ */
+function mergeQueryMemory(disk: QueryMemory, memory: QueryMemory): QueryMemory {
+  const byId = new Map(disk.entries.map((e) => [e.id, e]));
+  const merged: QueryMemory["entries"] = [];
+
+  for (const memEntry of memory.entries) {
+    const diskEntry = byId.get(memEntry.id);
+    if (!diskEntry) {
+      merged.push(memEntry);
+      continue;
+    }
+    byId.delete(memEntry.id);
+    merged.push({
+      ...memEntry,
+      naturalLanguageQuery: diskEntry.naturalLanguageQuery || memEntry.naturalLanguageQuery,
+      notes: diskEntry.notes ?? memEntry.notes,
+      status: diskEntry.status ?? memEntry.status,
+      pinned: diskEntry.pinned ?? memEntry.pinned,
+    });
+  }
+  // 磁盘独有的条目只保留用户固定的（pinned）：会话侧负责容量淘汰，
+  // 若无条件保留磁盘独有条目，淘汰会被下一次 save 撤销。
+  for (const diskEntry of byId.values()) {
+    if (diskEntry.pinned) merged.push(diskEntry);
+  }
+
+  return {
+    maxEntries: Math.max(disk.maxEntries || 0, memory.maxEntries || 0) || memory.maxEntries || 5,
+    entries: merged,
+  };
 }

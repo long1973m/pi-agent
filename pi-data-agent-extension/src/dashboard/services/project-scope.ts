@@ -254,6 +254,15 @@ export class ProjectEnginePool {
     return this.current?.projectId ?? null;
   }
 
+  /** 诊断/测试：某项目当前在途引用数 */
+  inUseCount(projectId: string): number {
+    if (this.current?.projectId === projectId) return this.current.inUse;
+    for (const entry of this.retired) {
+      if (entry.projectId === projectId) return entry.inUse;
+    }
+    return 0;
+  }
+
   private async openEngine(project: ProjectRecord, dbPath: string): Promise<PoolEntry | null> {
     let instance: DuckDBInstance | null = null;
     try {
@@ -308,5 +317,32 @@ export class ProjectEnginePool {
     }, this.idleMs);
     // 不阻止进程退出
     entry.timer.unref?.();
+  }
+}
+
+/** acquire 结果（供 withProjectEngine 回调使用） */
+export interface AcquiredProjectEngine {
+  engine: DuckDBEngine | null;
+  degraded?: DegradedReason;
+  degradedMessage?: string;
+}
+
+/**
+ * 在项目 engine 上执行一段逻辑，保证 release。
+ *
+ * v0.21 P0-2：路由里直接 `pool.acquire()` 而忘记 release 会让 `inUse` 永远 > 0，
+ * 空闲计时器无法关闭 engine，DuckDB 文件锁留到进程退出。
+ * 活跃项目的 acquire 不增加引用，release 为 no-op，可安全统一调用。
+ */
+export async function withProjectEngine<T>(
+  pool: ProjectEnginePool,
+  project: ProjectRecord,
+  fn: (acquired: AcquiredProjectEngine) => Promise<T>,
+): Promise<T> {
+  const acquired = await pool.acquire(project);
+  try {
+    return await fn(acquired);
+  } finally {
+    pool.release(project.id);
   }
 }

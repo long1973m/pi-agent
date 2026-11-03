@@ -7,6 +7,7 @@
  */
 
 import type { ColumnRole, ExplorationColumn } from "./types.js";
+import { inferDictionaryRole } from "../dictionary/roles.js";
 
 /** 数值类型集合（归一化后的类型名） */
 const NUMERIC_TYPES = new Set([
@@ -46,21 +47,10 @@ export function isComplexType(type: string): boolean {
   return COMPLEX_TYPES.has(normalizeType(type));
 }
 
-/** 判断列角色 */
+/** 判断列角色（委托字典角色规则；entity_key → key 做值映射） */
 export function inferRole(name: string, type: string): ColumnRole {
-  const normalized = normalizeType(type);
-  if (COMPLEX_TYPES.has(normalized)) return "unknown";
-
-  // 时间优先：`year` 这类数值列也必须当时时间轴
-  if (isTimeType(normalized) || TIME_NAME.test(name)) return "time";
-  if (KEY_NAME.test(name)) return "key";
-
-  if (NUMERIC_TYPES.has(normalized)) return "measure";
-  if (normalized === "BOOLEAN" || normalized === "VARCHAR" || normalized === "UUID" || normalized === "JSON") {
-    // JSON 作为维度通常不可聚合，但可以作为分组键；保守归为 unknown
-    return normalized === "JSON" ? "unknown" : "dimension";
-  }
-  return "dimension";
+  const role = inferDictionaryRole({ name, type }).role;
+  return role === "entity_key" ? "key" : role;
 }
 
 /** 为整表推断角色并返回新对象（不改入参） */

@@ -46,15 +46,13 @@ export interface ApiErrorResponse {
   };
 }
 
-/** Revision 包装的存储项（用于字典和口径的乐观并发控制） */
-export interface RevisionedData<T> {
-  /** 数据内容 */
-  data: T;
-  /** 版本号（每次写入递增） */
-  revision: number;
-  /** 最后更新时间 */
-  updatedAt: string;
-}
+/**
+ * Revision 包装的存储项（用于字典和口径的乐观并发控制）。
+ *
+ * v0.21 起定义收敛到 `src/store/revisioned-store.ts`；这里只做再导出，
+ * 避免两份结构定义漂移。
+ */
+export type { RevisionedData } from "../store/revisioned-store.js";
 
 /** 分页请求参数 */
 export interface PaginationParams {
@@ -112,6 +110,8 @@ export interface ChartSummary {
   dataset?: string;
   /** 缩略图 URL 或 data URI */
   thumbnailUrl?: string;
+  /** v0.21：生成该图表的分析 provenance id（可追溯到 SQL/口径） */
+  provenanceId?: string;
 }
 
 /** 数据集列表项 */

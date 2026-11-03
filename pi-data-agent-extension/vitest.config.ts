@@ -10,6 +10,8 @@ export default defineConfig({
     // fixtures 目录不是测试文件，仅作数据引用。
     include: ["src/eval/**/*.test.ts"],
     exclude: ["src/eval/fixtures/**"],
+    // v0.21 P0-7：每个测试文件切到独立临时 cwd + HOME，避免污染仓库运行时目录
+    setupFiles: ["src/eval/setup-isolation.ts"],
     // 运行环境（纯逻辑测试用 node 即可）
     environment: "node",
     // 超时时间（部分测试需要初始化 DuckDB；Python 绘图用例在慢机/冷启动下

@@ -65,6 +65,43 @@ export function resolveConfirmGate(
 }
 
 /**
+ * 统计顶层语句数（入参须是 lexSql 产出的 code 骨架：注释/字符串已置空）。
+ * 末尾分号不算第二条语句；空输入返回 0。
+ */
+export function countTopLevelStatements(code: string): number {
+  let count = 0;
+  let hasContent = false;
+  for (const ch of code) {
+    if (ch === ";") {
+      if (hasContent) {
+        count++;
+        hasContent = false;
+      }
+      continue;
+    }
+    if (!/\s/.test(ch)) hasContent = true;
+  }
+  if (hasContent) count++;
+  return count;
+}
+
+/**
+ * 破坏性 SQL 判定（autoConfirmWrite 不豁免）。
+ * 入参须是 code 骨架，避免字符串里的 'DROP' 误判。
+ */
+export function isDestructiveSql(code: string): boolean {
+  const upper = code.toUpperCase();
+  if (/\b(?:DROP|TRUNCATE)\b/.test(upper)) return true;
+  if (/\bALTER\s+(?:TABLE|DATABASE|SCHEMA|USER|ROLE)\b/.test(upper)) return true;
+  if (/\b(?:GRANT|REVOKE)\b/.test(upper)) return true;
+  if (/\bCREATE\s+OR\s+REPLACE\s+(?:TABLE|VIEW)\b/.test(upper)) return true;
+  // DELETE/UPDATE 没有 WHERE = 全表影响
+  if (/\bDELETE\b/.test(upper) && !/\bWHERE\b/.test(upper)) return true;
+  if (/\bUPDATE\b/.test(upper) && !/\bWHERE\b/.test(upper)) return true;
+  return false;
+}
+
+/**
  * 解析路径的真实位置（跟随符号链接）。
  *
  * - 目标存在 → realpath
@@ -348,6 +385,31 @@ const NON_FILE_TABLE_FUNCTIONS = new Set([
  * 不能放行，必须按路径参数做白名单检查（见 QUERY_TABLE 的说明）。
  */
 const REPLACEMENT_SCAN_FUNCTIONS = new Set(["QUERY_TABLE"]);
+
+/** 数据文件扩展名：query_table 的裸文件名参数命中后按路径检查 */
+const DATA_FILE_EXT_RE =
+  /\.(?:csv|tsv|txt|parquet|json|jsonl|ndjson|avro|xlsx?|db|duckdb|sqlite3?|gz|zst)$/i;
+
+/**
+ * 会改变文件系统解析基准的 DuckDB 设置。
+ *
+ * `PRAGMA file_search_path='...'` 实测可执行且当前被归为 read（allow），
+ * 之后 `read_csv('secret.csv')` 会从白名单外目录解析。模型侧一律拒绝这些设置。
+ */
+const PROTECTED_SETTINGS = new Set([
+  "home_directory",
+  "extension_directory",
+  "temp_directory",
+  "file_search_path",
+  "allowed_directories",
+  "enable_external_access",
+  "lock_configuration",
+  "secret_directory",
+  "autoinstall_known_extensions",
+  "autoload_known_extensions",
+  "allow_community_extensions",
+  "allow_unsigned_extensions",
+]);
 
 /**
  * 本地的文件格式 _SCAN 函数（首参是文件路径）。
@@ -740,6 +802,20 @@ export class SecurityChecker {
       };
     }
 
+    // 1.6 多语句拒绝（v0.21 P0-6）
+    //
+    // 模型侧 SQL 只允许单条语句。多语句会让「第一条只读、第二条写」绕过
+    // 分类与确认门，也让外层包装（COPY (${sql})）产生注入面。
+    // 放在 ATTACH 之后：多语句夹带 ATTACH 时优先给出更具体的 ATTACH 原因。
+    const { code: sqlCode } = lexSql(normalized);
+    if (countTopLevelStatements(sqlCode) > 1) {
+      return {
+        action: "block",
+        reason: "Multiple SQL statements are not allowed. Submit one statement per call.",
+        matchedPattern: "multiple_statements",
+      };
+    }
+
     // 2. SQL 内嵌文件路径白名单检查
     const pathViolation = this.findSqlPathViolation(normalized);
     if (pathViolation) {
@@ -760,6 +836,18 @@ export class SecurityChecker {
     // 危险/写操作需确认
     if (category === "dangerous" || category === "write") {
       if (this.config.autoConfirmWrite) {
+        // v0.21 P0-6：autoConfirmWrite 只放行非破坏性 DML；
+        // DROP/TRUNCATE/ALTER/DELETE·UPDATE without WHERE 即使自动确认也拒绝。
+        if (isDestructiveSql(sqlCode)) {
+          return {
+            action: "block",
+            reason:
+              "Destructive SQL is blocked even with autoConfirmWrite " +
+              "(DROP / TRUNCATE / ALTER / DELETE or UPDATE without WHERE). " +
+              "Use transform_data with an explicit predicate.",
+            matchedPattern: "destructive_sql_no_auto_confirm",
+          };
+        }
         return { action: "allow" };
       }
       return {
@@ -872,6 +960,16 @@ export class SecurityChecker {
         return `远程表函数 ${name} 必须在首参提供连接串（host/port），无法确定目标时已拒绝。`;
       }
 
+      // 连接串必须是单个字面量：`concat('host=db.internal',' host=evil')`
+      // 这类表达式拼接会绕过后面的 host 解析
+      const firstArgCode = stripOuterParens(code.slice(span.start, span.end).trim());
+      if (!/^'\s*'$/.test(firstArgCode)) {
+        return (
+          `远程表函数 ${name} 的连接串必须是单个字符串字面量（检测到表达式）：` +
+          `${firstArgCode.slice(0, 100) || "（空参数）"}`
+        );
+      }
+
       const value = first.value;
       // 目标相关参数无法可靠归一化：直接拒绝
       if (/(?:^|[;\s])(?:hostaddr|service|servicefile)\s*=/i.test(value)) {
@@ -904,6 +1002,27 @@ export class SecurityChecker {
         : null;
     };
 
+    /**
+     * replacement scan 函数（query_table）：参数必须是单个字面量。
+     * 表达式可用 chr()/concat() 拼出路径而逃过「像路径」的启发式判断。
+     * 参数是普通表名时放行；像路径或数据文件扩展名时按白名单检查。
+     */
+    const checkReplacementScan = (name: string, openParen: number): string | null => {
+      const span = firstArgumentSpan(code, openParen);
+      const argCode = stripOuterParens(code.slice(span.start, span.end).trim());
+      if (!/^'\s*'$/.test(argCode)) {
+        return (
+          `replacement scan 函数 ${name} 的参数必须是单个字符串字面量（检测到表达式）：` +
+          `${argCode.slice(0, 100) || "（空参数）"}`
+        );
+      }
+      const lit = literals.find((item) => item.start >= span.start && item.start < span.end);
+      if (!lit) return null;
+      const value = lit.value.trim();
+      if (!looksLikePathArg(value) && !DATA_FILE_EXT_RE.test(value)) return null;
+      return check(value);
+    };
+
     /** 对一组函数调用按名称分流：远程连接串 / 本地文件函数严格参数 / 其他通用路径检查 */
     const checkFunction = (name: string, openParen: number): string | null => {
       const isRemote =
@@ -914,8 +1033,8 @@ export class SecurityChecker {
       if (name.endsWith("_ATTACH")) {
         return `ATTACH 类表函数 ${name} 不允许出现在模型侧 SQL 中，请使用 connect_database 工具。`;
       }
-      // replacement scan 函数：参数既可能是表名也可能是文件路径，只检查像路径/文件扩展名的参数
-      if (REPLACEMENT_SCAN_FUNCTIONS.has(name)) return checkFunctionArgs(name, openParen, false);
+      // replacement scan 函数：参数既可能是表名也可能是文件路径
+      if (REPLACEMENT_SCAN_FUNCTIONS.has(name)) return checkReplacementScan(name, openParen);
       if (FILE_FUNCTION_RE.test(name)) return checkFunctionArgs(name, openParen, true);
       if (NON_FILE_TABLE_FUNCTIONS.has(name)) return null;
       return checkFunctionArgs(name, openParen, false);
@@ -957,20 +1076,57 @@ export class SecurityChecker {
       if (violation) return violation;
     }
 
-    // 3) COPY ... TO 'path'（不设长度上限，避免长查询绕过）
+    /**
+     * 校验「关键字 + 目标」形式（COPY TO / EXPORT DATABASE / IMPORT DATABASE）。
+     * 目标必须是单个字符串字面量：实测 DuckDB 接受 `TO ('/a' || 'b.csv')` 与
+     * `TO (chr(47) || 'tmp/x.csv')`，表达式拼接可绕过路径白名单。
+     */
+    const checkLiteralTarget = (label: string, after: number): string | null => {
+      const lit = literals.find((item) => item.start >= after);
+      if (!lit) return `${label} 的目标必须是字符串字面量。`;
+      const between = code.slice(after, lit.start);
+      if (!/^[\s(]*$/.test(between)) {
+        return `${label} 的目标必须是单个字符串字面量（检测到表达式）。`;
+      }
+      let q = lit.end;
+      while (q < code.length && /\s/.test(code[q])) q++;
+      const next = code[q];
+      if (q < code.length && next !== "(" && next !== ")" && next !== ";") {
+        return `${label} 的目标必须是单个字符串字面量（检测到表达式）。`;
+      }
+      return check(lit.value);
+    };
+
+    // 3) COPY ... TO 'path'：TO 只在顶层括号深度匹配，避免把子查询里的列名当 TO
     const copyPattern = /\bCOPY\b/gi;
     let cm: RegExpExecArray | null;
     while ((cm = copyPattern.exec(code)) !== null) {
-      const toPattern = /\bTO\b/gi;
-      toPattern.lastIndex = cm.index + cm[0].length;
-      const tm = toPattern.exec(code);
-      if (!tm) continue;
-      const afterTo = tm.index + tm[0].length;
-      const lit = literals.find((item) => item.start >= afterTo);
-      if (lit) {
-        const violation = check(lit.value);
-        if (violation) return violation;
+      let depth = 0;
+      let k = cm.index + cm[0].length;
+      let toEnd = -1;
+      while (k < code.length) {
+        const c = code[k];
+        if (c === "(") depth++;
+        else if (c === ")") {
+          if (depth === 0) break;
+          depth--;
+        } else if (depth === 0 && c === ";") {
+          break;
+        } else if (depth === 0 && /[A-Za-z_]/.test(c)) {
+          let j = k;
+          while (j < code.length && /[A-Za-z0-9_]/.test(code[j])) j++;
+          if (code.slice(k, j).toUpperCase() === "TO") {
+            toEnd = j;
+            break;
+          }
+          k = j;
+          continue;
+        }
+        k++;
       }
+      if (toEnd < 0) continue;
+      const violation = checkLiteralTarget("COPY TO", toEnd);
+      if (violation) return violation;
     }
 
     // 4) EXPORT / IMPORT DATABASE 'path'（不是 COPY，必须单独检查目录路径）
@@ -978,11 +1134,8 @@ export class SecurityChecker {
     let em: RegExpExecArray | null;
     while ((em = exportImportPattern.exec(code)) !== null) {
       const after = em.index + em[0].length;
-      const lit = literals.find((item) => item.start >= after);
-      if (lit) {
-        const violation = check(lit.value);
-        if (violation) return violation;
-      }
+      const violation = checkLiteralTarget("EXPORT/IMPORT DATABASE", after);
+      if (violation) return violation;
     }
 
     return null;
@@ -998,7 +1151,7 @@ export class SecurityChecker {
   private findAttachViolation(sql: string): string | null {
     // code 已由单遍扫描产出：注释被替换为空格，字符串/标识符内容置空，
     // 因此字符串里的 '--' 不会把后面的 ATTACH 隐藏掉，注释里的 ATTACH 也不会误报。
-    const { code } = lexSql(sql);
+    const { code, quotedIdentifiers } = lexSql(sql);
     if (/\bATTACH\b/i.test(code) || /\bDETACH\b/i.test(code)) {
       return (
         "ATTACH/DETACH is not allowed in model-issued SQL. " +
@@ -1015,6 +1168,37 @@ export class SecurityChecker {
     // 模型侧创建后可被其它远程函数复用，一律 block。
     if (/\bCREATE\s+SECRET\b/i.test(code)) {
       return "CREATE SECRET is not allowed in model-issued SQL.";
+    }
+
+    // SET / PRAGMA 会修改文件系统解析基准（如 file_search_path / home_directory），
+    // 之后相对路径会从白名单外解析。带引号的设置名（"file_search_path"）同样要识别，
+    // 不能只依赖被 mask 的 code 骨架。
+    const settingToken = (pos: number): string => {
+      if (code[pos] === '"' || code[pos] === "`") {
+        const token = quotedIdentifiers.find((item) => item.start === pos);
+        return (token?.value ?? "").trim().toLowerCase();
+      }
+      let j = pos;
+      while (j < code.length && /[A-Za-z0-9_]/.test(code[j])) j++;
+      return code.slice(pos, j).trim().toLowerCase();
+    };
+    const settingPattern = /\b(?:SET|PRAGMA)\b/gi;
+    let sm: RegExpExecArray | null;
+    while ((sm = settingPattern.exec(code)) !== null) {
+      let p = sm.index + sm[0].length;
+      while (p < code.length && /\s/.test(code[p])) p++;
+      const scope = /^(?:GLOBAL|LOCAL|SESSION)\b/i.exec(code.slice(p));
+      if (scope) {
+        p += scope[0].length;
+        while (p < code.length && /\s/.test(code[p])) p++;
+      }
+      const name = settingToken(p);
+      if (PROTECTED_SETTINGS.has(name)) {
+        return (
+          `SET/PRAGMA ${name} is not allowed in model-issued SQL. ` +
+          "它会让后续相对路径按白名单外的目录解析，文件访问必须使用绝对路径且经安全层校验。"
+        );
+      }
     }
     return null;
   }

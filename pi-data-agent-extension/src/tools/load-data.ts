@@ -15,9 +15,13 @@
 import type { ToolDefinition, AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { basename, extname, join } from "node:path";
-import { statSync, existsSync, writeFileSync, unlinkSync, openSync, readSync, closeSync, readFileSync } from "node:fs";
+import {
+  statSync, existsSync, writeFileSync, unlinkSync, openSync, readSync, closeSync, readFileSync, globSync,
+  mkdirSync, mkdtempSync, rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
+import { gunzipSync, inflateRawSync } from "node:zlib";
 import * as XLSX from "xlsx";
 import type { ToolContext, ToolRegisterParams } from "./tool-context.js";
 import type { TableOverview } from "../types.js";
@@ -41,8 +45,32 @@ const MAX_EXCEL_CELLS = 5_000_000;
 /** Excel 解析防护：转换后 CSV 文本体积上限 */
 const MAX_EXCEL_CSV_BYTES = 200 * 1024 * 1024;
 
-/** read_csv_auto 逃生参数（F2，仅 csv/tsv 生效）：类型推断或日期解析不符合预期时使用 */
-export interface ReadCsvOptions {
+// ============================================================================
+// v0.23 W-8：zip / gz 解包与 JSON flatten 防护上限
+// ============================================================================
+
+/** zip 压缩包本身的大小上限（整包读入内存前先拦） */
+const MAX_ARCHIVE_COMPRESSED_BYTES = 512 * 1024 * 1024;
+/** 单个解包成员解压后的大小上限（防 zip bomb） */
+const MAX_ARCHIVE_MEMBER_BYTES = 512 * 1024 * 1024;
+/** 一次解包的全部成员解压后总量上限 */
+const MAX_ARCHIVE_TOTAL_BYTES = 1024 * 1024 * 1024;
+/** 单次解包的成员数量上限 */
+const MAX_ARCHIVE_ENTRIES = 200;
+
+/** 压缩包内允许加载的成员扩展名 */
+const ARCHIVE_MEMBER_EXTENSIONS = new Set([
+  ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".parquet", ".xlsx", ".xls",
+]);
+
+/** JSON flatten 的源文件大小上限 */
+const MAX_JSON_FLATTEN_BYTES = 200 * 1024 * 1024;
+/** JSON flatten 展开后的行数上限（防止数组展开爆内存） */
+const MAX_JSON_FLATTEN_ROWS = 1_000_000;
+/** flatten 结果里回显的预览行数 */
+const JSON_FLATTEN_PREVIEW_ROWS = 5;
+
+/** read_csv_auto 逃生参数（F2，仅 csv/tsv 生效）：类型推断或日期解析不符合预期时使用 */export interface ReadCsvOptions {
   /** 首行是否为表头 */
   header?: boolean;
   /** 日期解析格式，如 "%m/%d/%Y"（混合日期格式整表拒绝时的逃生口） */
@@ -65,15 +93,30 @@ export interface ReadCsvOptions {
 
 /** load-data 参数 */
 const LoadDataParams = Type.Object({
-  file_path: Type.String({ description: "数据文件路径（CSV/TSV/Parquet/JSON/Excel）" }),
+  file_path: Type.Union([
+    Type.String({ description: "数据文件路径（CSV/TSV/Parquet/JSON/Excel），支持 glob（如 data/*.csv）" }),
+    Type.Array(Type.String(), { description: "多个文件路径（按同一结构加载到一张表）" }),
+  ], { description: "数据文件路径；支持单文件、glob、或路径数组" }),
   format: Type.Optional(Type.String({
     description: "文件格式（csv/tsv/parquet/json/xlsx），省略时自动检测",
+  })),
+  mode: Type.Optional(Type.Union([Type.Literal("replace"), Type.Literal("append")], {
+    description: "多文件/重复加载模式：replace 重建表（默认）| append 追加到已有表（列结构必须一致）",
   })),
   table_name: Type.Optional(Type.String({
     description: "目标表名，省略时用文件名（去扩展名）",
   })),
-  sheet_name: Type.Optional(Type.String({
-    description: "Excel 工作表名（仅 .xlsx/.xls），省略时取第一个 sheet",
+  sheet_name: Type.Optional(Type.Union([
+    Type.String({ description: "Excel 工作表名；传 \"all\" 加载全部 sheet" }),
+    Type.Array(Type.String(), { description: "要加载的 sheet 名列表（每个 sheet 建一张 <table>__<sheet>）" }),
+  ], {
+    description: "Excel 工作表名（仅 .xlsx/.xls）；省略取第一个 sheet；支持数组或 \"all\" 加载多个 sheet",
+  })),
+  encoding: Type.Optional(Type.String({
+    description: "CSV/TSV 文本编码（utf-8 / gb18030 / gbk / latin1 / utf-16le / utf-16be）；省略时自动探测",
+  })),
+  flatten: Type.Optional(Type.Boolean({
+    description: "JSON 展开：嵌套对象压成 a.b 列，单层标量数组逐元素展开成多行；更深嵌套会被拒绝",
   })),
   read_options: Type.Optional(Type.Object({
     header: Type.Optional(Type.Boolean({ description: "首行是否为表头（默认自动检测）" })),
@@ -97,15 +140,48 @@ export function deriveTableName(filePath: string): string {
   return basename(filePath).replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_]/g, "_");
 }
 
+/** v0.23 W-7：把单文件/数组/glob 展开为去重后的文件列表 */
+function expandFilePaths(input: string | string[]): string[] {
+  const raw = Array.isArray(input) ? input : [input];
+  const result: string[] = [];
+  for (const item of raw) {
+    const value = String(item ?? "").trim();
+    if (!value) continue;
+    if (/[*?[\]{}]/.test(value)) {
+      const matches = globSync(value).map(String).sort();
+      result.push(...matches);
+    } else {
+      result.push(value);
+    }
+  }
+  return [...new Set(result)];
+}
+
+/** 多 sheet 表名：<base>__<sanitized sheet>，并处理 sanitize 后的重名 */
+function sheetTableName(base: string, sheet: string, used: Set<string>): string {
+  // 保留 Unicode 字母/数字（中文 sheet 名不应被压成下划线）
+  const safe = sheet.trim().replace(/[^\p{L}\p{N}_]/gu, "_") || "sheet";
+  let candidate = `${base}__${safe}`;
+  let suffix = 2;
+  while (used.has(candidate)) {
+    candidate = `${base}__${safe}_${suffix++}`;
+  }
+  used.add(candidate);
+  return candidate;
+}
+
 function detectFormat(filePath: string, format?: string): string {
-  if (format) return format.toLowerCase();
-  const ext = extname(filePath).toLowerCase().replace(".", "");
-  const map: Record<string, string> = {
+  const aliases: Record<string, string> = {
     csv: "csv", tsv: "tsv", parquet: "parquet", pq: "parquet",
     json: "json", jsonl: "json", ndjson: "json",
-    xlsx: "excel", xls: "excel",
+    xlsx: "excel", xls: "excel", excel: "excel",
   };
-  return map[ext] ?? "csv";
+  if (format) {
+    const key = format.toLowerCase().replace(/^\./, "");
+    return aliases[key] ?? key;
+  }
+  const ext = extname(filePath).toLowerCase().replace(".", "");
+  return aliases[ext] ?? "csv";
 }
 
 /** magic bytes 兜底：内容以 PK\x03\x04 开头（zip 容器，xlsx 的底层格式） */
@@ -126,6 +202,116 @@ function readMagicBytes(filePath: string, bytes = 4): Buffer | null {
     }
   } catch {
     return null;
+  }
+}
+
+/** 编码探测上限：非 UTF-8 需要整文件转码，超过 200MB 直接拒绝 */
+const MAX_TRANSCODE_BYTES = 200 * 1024 * 1024;
+
+function hasPrefix(buffer: Buffer, prefix: number[]): boolean {
+  return prefix.every((byte, index) => buffer[index] === byte);
+}
+
+function normalizeEncodingLabel(raw: string): string {
+  const value = raw.trim().toLowerCase().replace(/_/g, "-");
+  if (value === "utf8" || value === "utf-8") return "utf-8";
+  if (value === "utf16le" || value === "utf-16le") return "utf-16le";
+  if (value === "utf16be" || value === "utf-16be") return "utf-16be";
+  if (value === "gbk" || value === "gb2312" || value === "gb18030") return "gb18030";
+  if (value === "latin1" || value === "windows-1252") return "windows-1252";
+  throw new LoadSourceError(`不支持的 encoding: ${raw}（可用 utf-8 / gb18030 / gbk / latin1 / utf-16le / utf-16be）`);
+}
+
+/**
+ * 探测文本编码（BOM 优先；UTF-8 严格校验失败回退 GB18030）。
+ *
+ * 只解码前 64KB 做判断；为避免多字节字符跨界误判，失败时逐步回退尾部字节。
+ */
+function detectTextEncoding(buffer: Buffer): string {
+  if (hasPrefix(buffer, [0xef, 0xbb, 0xbf])) return "utf-8";
+  if (hasPrefix(buffer, [0xff, 0xfe])) return "utf-16le";
+  if (hasPrefix(buffer, [0xfe, 0xff])) return "utf-16be";
+
+  const sample = buffer.subarray(0, Math.min(buffer.length, 64 * 1024));
+  for (let trim = 0; trim <= 3 && sample.length - trim > 0; trim++) {
+    try {
+      new TextDecoder("utf-8", { fatal: true }).decode(sample.subarray(0, sample.length - trim));
+      return "utf-8";
+    } catch {
+      // 继续回退尾部再试
+    }
+  }
+  return "gb18030";
+}
+
+/**
+ * 非 UTF-8 / 带 BOM 的文本文件转码为临时 UTF-8 CSV。
+ * 返回 null 表示原文件可直接交给 DuckDB。
+ */
+function prepareTextEncoding(
+  filePath: string,
+  explicitEncoding?: string,
+): { path: string; cleanup: () => void; encodingUsed: string } | null {
+  const buffer = readFileSync(filePath);
+  if (buffer.length > MAX_TRANSCODE_BYTES) {
+    if (explicitEncoding) {
+      throw new LoadSourceError(`文件超过 ${formatFileSize(MAX_TRANSCODE_BYTES)}，无法转码，请先自行转为 UTF-8`);
+    }
+    return null;
+  }
+
+  const label = explicitEncoding ? normalizeEncodingLabel(explicitEncoding) : detectTextEncoding(buffer);
+  const hasBom =
+    hasPrefix(buffer, [0xef, 0xbb, 0xbf]) ||
+    hasPrefix(buffer, [0xff, 0xfe]) ||
+    hasPrefix(buffer, [0xfe, 0xff]);
+
+  if (label === "utf-8" && !hasBom && !explicitEncoding) {
+    return null;
+  }
+
+  let text: string;
+  try {
+    text = new TextDecoder(label, { fatal: true }).decode(buffer);
+  } catch (err) {
+    throw new LoadSourceError(
+      `按 ${label} 解码失败：${err instanceof Error ? err.message : String(err)}。` +
+        "请用 encoding 参数显式指定正确编码。",
+    );
+  }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+
+  const outPath = join(tmpdir(), `pi-data-agent_utf8_${Date.now()}_${randomUUID().slice(0, 8)}.csv`);
+  writeFileSync(outPath, text, "utf-8");
+  return {
+    path: outPath,
+    encodingUsed: label,
+    cleanup: () => {
+      try {
+        unlinkSync(outPath);
+      } catch {
+        // 清理失败不影响主流程
+      }
+    },
+  };
+}
+
+/** 列出 Excel 内全部 sheet 名（只读 sheet 元数据，避免加载数据本身） */
+export function listExcelSheets(filePath: string): string[] {
+  if (!existsSync(filePath)) throw new LoadSourceError(`文件不存在: ${filePath}`);
+  const magic = readMagicBytes(filePath, 8);
+  const isZip = !!magic && magic[0] === 0x50 && magic[1] === 0x4b;
+  const isOle2 = !!magic && magic[0] === 0xd0 && magic[1] === 0xcf && magic[2] === 0x11 && magic[3] === 0xe0;
+  if (!isZip && !isOle2) {
+    throw new LoadSourceError("文件不是有效的 Excel 文件（文件头校验失败）");
+  }
+  try {
+    const workbook = XLSX.read(readFileSync(filePath), { type: "buffer", bookSheets: true });
+    return workbook.SheetNames;
+  } catch (err) {
+    throw new LoadSourceError(
+      `读取 Excel sheet 列表失败：${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 }
 
@@ -191,12 +377,535 @@ interface DirectSource {
   kind: "direct";
   readSql: string;
   cleanup?: () => void;
+  /** v0.23：实际使用的文本编码（仅 csv/tsv） */
+  encodingUsed?: string;
+  /** v0.23 W-8：JSON flatten 摘要（仅 flatten=true） */
+  flatten?: JsonFlattenSummary;
 }
 
 /** 源准备失败（人话 reason） */
 export class LoadSourceError extends Error {
   /** Excel 场景下的可用 sheet 列表（便于用户换 sheet 重试） */
   availableSheets?: string[];
+}
+
+// ============================================================================
+// v0.23 W-8：zip / gz 解包
+// ============================================================================
+
+/** 解包出来的单个成员 */
+export interface ArchiveMember {
+  /** 临时文件绝对路径（文件名保留原始 basename，表名推导依赖它） */
+  path: string;
+  /** 压缩包内原始路径 */
+  innerName: string;
+}
+
+export interface ArchiveExtraction {
+  members: ArchiveMember[];
+  /** 跳过的成员（目录、隐藏文件、不支持的格式） */
+  skipped: string[];
+  /** 删除整个临时目录 */
+  cleanup: () => void;
+}
+
+interface ZipEntry {
+  name: string;
+  flags: number;
+  method: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localOffset: number;
+}
+
+/** 是否为支持的压缩包（只看扩展名，避免把 .xlsx 当成 zip 容器） */
+function isArchivePath(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return lower.endsWith(".zip") || lower.endsWith(".gz");
+}
+
+function makeArchiveDir(): string {
+  return mkdtempSync(join(tmpdir(), "pi-data-agent_unpack_"));
+}
+
+function removeArchiveDir(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // 清理失败不影响加载结果
+  }
+}
+
+function decodeZipEntryName(raw: Buffer, flags: number): string {
+  if (flags & 0x800) return raw.toString("utf8");
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    // macOS/Windows 打包工具常用本地编码写文件名，中文场景按 GB18030 兜底
+    return new TextDecoder("gb18030").decode(raw);
+  }
+}
+
+function isSupportedMemberName(name: string): boolean {
+  return ARCHIVE_MEMBER_EXTENSIONS.has(extname(name).toLowerCase());
+}
+
+/**
+ * 校验 zip 成员路径并返回可安全落盘的 basename。
+ *
+ * 拒绝绝对路径、盘符、`..` 穿越；目录条目返回 null。
+ */
+function safeMemberBaseName(name: string): string | null {
+  const normalized = name.replace(/\\/g, "/");
+  if (!normalized || normalized.endsWith("/")) return null;
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    throw new LoadSourceError(`压缩包内含绝对路径条目，已拒绝: ${name}`);
+  }
+  const segments = normalized.split("/").filter((segment) => segment !== "" && segment !== ".");
+  if (segments.some((segment) => segment === "..")) {
+    throw new LoadSourceError(`压缩包含路径穿越条目（../），已拒绝: ${name}`);
+  }
+  const base = segments[segments.length - 1];
+  if (!base || base.includes("\0")) {
+    throw new LoadSourceError(`压缩包内条目名非法，已拒绝: ${name}`);
+  }
+  return base;
+}
+
+function readZipEntries(buffer: Buffer): ZipEntry[] {
+  const EOCD_SIGNATURE = 0x06054b50;
+  const CENTRAL_SIGNATURE = 0x02014b50;
+  const minOffset = Math.max(0, buffer.length - 65_557);
+  let eocd = -1;
+  for (let index = buffer.length - 22; index >= minOffset; index--) {
+    if (buffer.readUInt32LE(index) === EOCD_SIGNATURE) {
+      eocd = index;
+      break;
+    }
+  }
+  if (eocd < 0) {
+    throw new LoadSourceError("不是有效的 zip 文件（找不到中央目录，可能文件已损坏或被截断）");
+  }
+
+  const entryCount = buffer.readUInt16LE(eocd + 10);
+  const centralOffset = buffer.readUInt32LE(eocd + 16);
+  if (entryCount === 0xffff || centralOffset === 0xffffffff) {
+    throw new LoadSourceError("暂不支持 zip64 压缩包，请先解压后加载其中的文件");
+  }
+
+  const entries: ZipEntry[] = [];
+  let offset = centralOffset;
+  for (let index = 0; index < entryCount; index++) {
+    if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== CENTRAL_SIGNATURE) {
+      throw new LoadSourceError("zip 中央目录损坏，无法解包");
+    }
+    const flags = buffer.readUInt16LE(offset + 8);
+    const method = buffer.readUInt16LE(offset + 10);
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const uncompressedSize = buffer.readUInt32LE(offset + 24);
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const localOffset = buffer.readUInt32LE(offset + 42);
+    if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff) {
+      throw new LoadSourceError("暂不支持 zip64 条目，请先解压后加载其中的文件");
+    }
+    const name = decodeZipEntryName(
+      buffer.subarray(offset + 46, offset + 46 + nameLength),
+      flags,
+    );
+    entries.push({ name, flags, method, compressedSize, uncompressedSize, localOffset });
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  return entries;
+}
+
+function extractZip(filePath: string, dir: string): ArchiveExtraction {
+  if (statSync(filePath).size > MAX_ARCHIVE_COMPRESSED_BYTES) {
+    throw new LoadSourceError(
+      `zip 文件超过 ${formatFileSize(MAX_ARCHIVE_COMPRESSED_BYTES)}，请先解压后加载其中的文件`,
+    );
+  }
+
+  const buffer = readFileSync(filePath);
+  const entries = readZipEntries(buffer);
+  if (entries.length > MAX_ARCHIVE_ENTRIES) {
+    throw new LoadSourceError(`zip 内含 ${entries.length} 个条目，超过上限 ${MAX_ARCHIVE_ENTRIES}，请先解压后按需加载`);
+  }
+
+  const members: ArchiveMember[] = [];
+  const skipped: string[] = [];
+  let totalBytes = 0;
+
+  for (const entry of entries) {
+    const base = safeMemberBaseName(entry.name);
+    if (base === null) continue; // 目录
+    if (entry.name.split("/").some((part) => part === "__MACOSX") || base.startsWith(".")) {
+      skipped.push(entry.name);
+      continue;
+    }
+    if (!isSupportedMemberName(base)) {
+      skipped.push(entry.name);
+      continue;
+    }
+    if (entry.flags & 0x1) {
+      throw new LoadSourceError(`zip 条目已加密，无法解包: ${entry.name}`);
+    }
+    if (entry.uncompressedSize > MAX_ARCHIVE_MEMBER_BYTES) {
+      throw new LoadSourceError(
+        `zip 条目 ${entry.name} 解压后约 ${formatFileSize(entry.uncompressedSize)}，超过单文件上限 ${formatFileSize(MAX_ARCHIVE_MEMBER_BYTES)}`,
+      );
+    }
+    totalBytes += entry.uncompressedSize;
+    if (totalBytes > MAX_ARCHIVE_TOTAL_BYTES) {
+      throw new LoadSourceError(
+        `zip 解压后总量超过 ${formatFileSize(MAX_ARCHIVE_TOTAL_BYTES)}，请先解压后按需加载`,
+      );
+    }
+
+    if (entry.localOffset + 30 > buffer.length || buffer.readUInt32LE(entry.localOffset) !== 0x04034b50) {
+      throw new LoadSourceError(`zip 条目头损坏: ${entry.name}`);
+    }
+    const localNameLength = buffer.readUInt16LE(entry.localOffset + 26);
+    const localExtraLength = buffer.readUInt16LE(entry.localOffset + 28);
+    const dataStart = entry.localOffset + 30 + localNameLength + localExtraLength;
+    const dataEnd = dataStart + entry.compressedSize;
+    if (dataEnd > buffer.length) {
+      throw new LoadSourceError(`zip 条目数据被截断: ${entry.name}`);
+    }
+
+    let data: Buffer;
+    if (entry.method === 0) {
+      data = buffer.subarray(dataStart, dataEnd);
+    } else if (entry.method === 8) {
+      try {
+        data = inflateRawSync(buffer.subarray(dataStart, dataEnd), {
+          maxOutputLength: MAX_ARCHIVE_MEMBER_BYTES,
+        });
+      } catch (err) {
+        throw new LoadSourceError(
+          `zip 条目 ${entry.name} 解压失败：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } else {
+      throw new LoadSourceError(`zip 条目 ${entry.name} 使用不支持的压缩方式 ${entry.method}`);
+    }
+
+    // 每个成员放进独立子目录：文件名保持原样（表名推导依赖它），目录结构由我们控制
+    const memberDir = join(dir, `member-${members.length}`);
+    mkdirSync(memberDir, { recursive: true, mode: 0o700 });
+    const target = join(memberDir, base);
+    writeFileSync(target, data);
+    members.push({ path: target, innerName: entry.name });
+  }
+
+  if (members.length === 0) {
+    const hint = skipped.length > 0 ? `（跳过：${skipped.slice(0, 5).join(", ")}）` : "";
+    throw new LoadSourceError(
+      `zip 内没有可加载的数据文件（支持 csv/tsv/json/parquet/xlsx）${hint}`,
+    );
+  }
+
+  return { members, skipped, cleanup: () => removeArchiveDir(dir) };
+}
+
+function extractGz(filePath: string, dir: string): ArchiveExtraction {
+  if (statSync(filePath).size > MAX_ARCHIVE_COMPRESSED_BYTES) {
+    throw new LoadSourceError(
+      `.gz 文件超过 ${formatFileSize(MAX_ARCHIVE_COMPRESSED_BYTES)}，请先解压后加载`,
+    );
+  }
+
+  const innerName = basename(filePath).replace(/\.gz$/i, "");
+  if (/\.tar$/i.test(innerName)) {
+    throw new LoadSourceError("不支持 .tar.gz：请先解开 tar 归档，再加载其中的数据文件");
+  }
+  if (!isSupportedMemberName(innerName)) {
+    throw new LoadSourceError(
+      `.gz 解压后是 ${innerName}，不是可加载的数据文件（支持 csv/tsv/json/parquet/xlsx）`,
+    );
+  }
+
+  let data: Buffer;
+  try {
+    data = gunzipSync(readFileSync(filePath), { maxOutputLength: MAX_ARCHIVE_MEMBER_BYTES });
+  } catch (err) {
+    throw new LoadSourceError(
+      `.gz 解压失败：${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const target = join(dir, innerName);
+  writeFileSync(target, data);
+  return { members: [{ path: target, innerName }], skipped: [], cleanup: () => removeArchiveDir(dir) };
+}
+
+/** 解包单个压缩包到临时目录 */
+export function extractArchive(filePath: string): ArchiveExtraction {
+  if (!existsSync(filePath)) throw new LoadSourceError(`文件不存在: ${filePath}`);
+  const dir = makeArchiveDir();
+  try {
+    return filePath.toLowerCase().endsWith(".zip")
+      ? extractZip(filePath, dir)
+      : extractGz(filePath, dir);
+  } catch (err) {
+    removeArchiveDir(dir);
+    throw err;
+  }
+}
+
+/** 解包后的输入文件（普通文件原样保留） */
+export interface ResolvedInputFile {
+  filePath: string;
+  format: string;
+  /** 压缩包内路径（用于回显，如 data.zip!a.csv） */
+  origin?: string;
+}
+
+export interface ResolvedInputs {
+  files: ResolvedInputFile[];
+  cleanup: () => void;
+}
+
+/** 把输入路径里的 zip/gz 解包成普通文件；其余路径原样返回 */
+export function resolveArchiveInputs(paths: string[], formatOverride?: string): ResolvedInputs {
+  const cleanups: Array<() => void> = [];
+  const files: ResolvedInputFile[] = [];
+  for (const filePath of paths) {
+    if (!isArchivePath(filePath)) {
+      files.push({ filePath, format: detectFormat(filePath, formatOverride) });
+      continue;
+    }
+    const extracted = extractArchive(filePath);
+    cleanups.push(extracted.cleanup);
+    for (const member of extracted.members) {
+      files.push({
+        filePath: member.path,
+        format: detectFormat(member.path, formatOverride),
+        origin: `${filePath}!${member.innerName}`,
+      });
+    }
+  }
+  return {
+    files,
+    cleanup: () => {
+      for (const fn of cleanups) fn();
+    },
+  };
+}
+
+// ============================================================================
+// v0.23 W-8：JSON flatten（单层对象 + 单层标量数组）
+// ============================================================================
+
+/** flatten 结果摘要（回显给用户） */
+export interface JsonFlattenSummary {
+  columns: string[];
+  sourceRecords: number;
+  outputRows: number;
+  /** 被展开成多行的数组字段 */
+  explodedColumn?: string;
+  /** 空数组导致整条记录被丢弃的数量 */
+  skippedEmptyArrays: number;
+}
+
+export interface JsonFlattenOutput {
+  path: string;
+  summary: JsonFlattenSummary;
+  preview: Array<Record<string, unknown>>;
+  cleanup: () => void;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isJsonScalar(value: unknown): boolean {
+  return value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+}
+
+function parseJsonRecords(text: string, filePath: string): unknown[] {
+  const ext = extname(filePath).toLowerCase();
+  if (ext === ".jsonl" || ext === ".ndjson") {
+    return text
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+      .map((line, index) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          throw new LoadSourceError(`JSON Lines 第 ${index + 1} 行不是合法 JSON`);
+        }
+      });
+  }
+  try {
+    return [JSON.parse(text)];
+  } catch (err) {
+    throw new LoadSourceError(
+      `JSON 解析失败：${err instanceof Error ? err.message : String(err)}（flatten 需要标准 JSON 文件）`,
+    );
+  }
+}
+
+/**
+ * 把 JSON 展开成扁平 NDJSON 临时文件。
+ *
+ * 支持：
+ * - 顶层对象或对象数组
+ * - 一层嵌套对象 → `a.b` 列
+ * - 单个标量数组字段 → 逐元素展开成多行
+ *
+ * 拒绝：更深层嵌套、数组元素是对象、同一条记录含多个数组字段。
+ */
+export function flattenJsonToNdjson(filePath: string): JsonFlattenOutput {
+  const size = statSync(filePath).size;
+  if (size > MAX_JSON_FLATTEN_BYTES) {
+    throw new LoadSourceError(
+      `JSON 文件超过 ${formatFileSize(MAX_JSON_FLATTEN_BYTES)}，无法 flatten，请先切分文件`,
+    );
+  }
+
+  const parsed = parseJsonRecords(readFileSync(filePath, "utf-8"), filePath);
+  const root = parsed.length === 1 ? parsed[0] : parsed;
+  const records = Array.isArray(root) ? root : [root];
+  if (records.length === 0) {
+    throw new LoadSourceError("JSON 数组为空，没有可加载的记录");
+  }
+  if (!records.every((record) => isPlainObject(record))) {
+    throw new LoadSourceError("flatten 要求 JSON 是对象或对象数组（发现标量或数组元素）");
+  }
+
+  // 第一遍：校验结构、收集列与数组字段
+  const columns: string[] = [];
+  const seen = new Set<string>();
+  const addColumn = (name: string) => {
+    if (!seen.has(name)) {
+      seen.add(name);
+      columns.push(name);
+    }
+  };
+  let explodedColumn: string | undefined;
+
+  for (const record of records as Array<Record<string, unknown>>) {
+    const localArrays: string[] = [];
+    for (const [key, value] of Object.entries(record)) {
+      if (Array.isArray(value)) {
+        if (value.some((item) => !isJsonScalar(item))) {
+          throw new LoadSourceError(
+            `字段 ${key} 的数组元素是对象/数组（复杂嵌套），暂不支持 flatten；请先拍平数据`,
+          );
+        }
+        localArrays.push(key);
+        addColumn(key);
+        continue;
+      }
+      if (isPlainObject(value)) {
+        for (const [subKey, subValue] of Object.entries(value)) {
+          const path = `${key}.${subKey}`;
+          if (!isJsonScalar(subValue)) {
+            throw new LoadSourceError(
+              `JSON 嵌套过深：${path} 仍是对象/数组；flatten 只展开一层对象和单层标量数组`,
+            );
+          }
+          if (path === key) {
+            throw new LoadSourceError(`JSON 字段名冲突：${path}`);
+          }
+          addColumn(path);
+        }
+        continue;
+      }
+      addColumn(key);
+    }
+
+    if (localArrays.length > 1) {
+      throw new LoadSourceError(
+        `记录同时含多个数组字段（${localArrays.join("、")}），展开会产生笛卡尔积；请先拆分数据`,
+      );
+    }
+    const arrayKey = localArrays[0];
+    if (arrayKey !== undefined) {
+      if (explodedColumn === undefined) explodedColumn = arrayKey;
+      else if (explodedColumn !== arrayKey) {
+        throw new LoadSourceError(
+          `数组字段不一致（${explodedColumn} vs ${arrayKey}），flatten 要求所有记录的数组字段同名`,
+        );
+      }
+    }
+  }
+
+  // 第二遍：展开写 NDJSON
+  const lines: string[] = [];
+  const preview: Array<Record<string, unknown>> = [];
+  let outputRows = 0;
+  let skippedEmptyArrays = 0;
+
+  for (const record of records as Array<Record<string, unknown>>) {
+    const flat: Record<string, unknown> = {};
+    let items: unknown[] | undefined;
+    for (const [key, value] of Object.entries(record)) {
+      if (Array.isArray(value)) {
+        if (key === explodedColumn) items = value;
+        continue;
+      }
+      if (isPlainObject(value)) {
+        for (const [subKey, subValue] of Object.entries(value)) {
+          flat[`${key}.${subKey}`] = subValue;
+        }
+        continue;
+      }
+      flat[key] = value ?? null;
+    }
+
+    if (explodedColumn !== undefined && items !== undefined) {
+      if (items.length === 0) {
+        skippedEmptyArrays++;
+        continue;
+      }
+      for (const item of items) {
+        const row = { ...flat, [explodedColumn]: item };
+        outputRows++;
+        if (outputRows > MAX_JSON_FLATTEN_ROWS) {
+          throw new LoadSourceError(
+            `flatten 展开后超过 ${MAX_JSON_FLATTEN_ROWS} 行，请先聚合或切分数据`,
+          );
+        }
+        lines.push(JSON.stringify(row));
+        if (preview.length < JSON_FLATTEN_PREVIEW_ROWS) preview.push(row);
+      }
+      continue;
+    }
+
+    outputRows++;
+    if (outputRows > MAX_JSON_FLATTEN_ROWS) {
+      throw new LoadSourceError(
+        `flatten 展开后超过 ${MAX_JSON_FLATTEN_ROWS} 行，请先聚合或切分数据`,
+      );
+    }
+    lines.push(JSON.stringify(flat));
+    if (preview.length < JSON_FLATTEN_PREVIEW_ROWS) preview.push(flat);
+  }
+
+  const outPath = join(tmpdir(), `pi-data-agent_flatten_${Date.now()}_${randomUUID().slice(0, 8)}.jsonl`);
+  writeFileSync(outPath, lines.join("\n"), "utf-8");
+
+  return {
+    path: outPath,
+    preview,
+    summary: {
+      columns,
+      sourceRecords: records.length,
+      outputRows,
+      explodedColumn,
+      skippedEmptyArrays,
+    },
+    cleanup: () => {
+      try {
+        unlinkSync(outPath);
+      } catch {
+        // 清理失败不影响主流程
+      }
+    },
+  };
 }
 
 /**
@@ -296,8 +1005,45 @@ function prepareLoadSource(
   filePath: string,
   format: string,
   sheetName?: string,
-  readOptions?: ReadCsvOptions
+  readOptions?: ReadCsvOptions,
+  encoding?: string,
+  flatten?: boolean,
 ): ExcelSource | DirectSource {
+  // v0.23 W-8：压缩包（共享入口只支持恰好一个可加载成员；多成员走 load_data 批量加载）
+  if (isArchivePath(filePath)) {
+    const extracted = extractArchive(filePath);
+    try {
+      if (extracted.members.length !== 1) {
+        throw new LoadSourceError(
+          `压缩包内有 ${extracted.members.length} 个可加载文件（支持一次加载一个）。` +
+            "请用 load_data 的 file_path 传压缩包路径批量加载到同一张表。",
+        );
+      }
+      const member = extracted.members[0];
+      const inner = prepareLoadSource(
+        member.path,
+        detectFormat(member.path),
+        sheetName,
+        readOptions,
+        encoding,
+        flatten,
+      );
+      if (inner.kind === "excel") {
+        return { ...inner, cleanup: () => { inner.cleanup(); extracted.cleanup(); } };
+      }
+      return {
+        ...inner,
+        cleanup: () => {
+          inner.cleanup?.();
+          extracted.cleanup();
+        },
+      };
+    } catch (err) {
+      extracted.cleanup();
+      throw err;
+    }
+  }
+
   let effectiveFormat = format;
 
   // magic bytes 兜底：扩展名识别为 csv（含未知扩展名回退）但内容像 xlsx
@@ -311,7 +1057,36 @@ function prepareLoadSource(
   if (effectiveFormat === "excel") {
     return prepareExcelSource(filePath, sheetName);
   }
-  return { kind: "direct", readSql: buildDuckDBReadSql(filePath, effectiveFormat, readOptions) };
+
+  // v0.23 W-8：JSON flatten（嵌套对象压平 + 单层标量数组展开）
+  if (effectiveFormat === "json" && flatten) {
+    const flattened = flattenJsonToNdjson(filePath);
+    return {
+      kind: "direct",
+      readSql: buildDuckDBReadSql(flattened.path, "json"),
+      cleanup: flattened.cleanup,
+      flatten: flattened.summary,
+    };
+  }
+
+  // v0.23 W-6：CSV/TSV 编码探测与转码（BOM / GB18030 回退 / encoding 参数）
+  if (effectiveFormat === "csv" || effectiveFormat === "tsv") {
+    const encoded = prepareTextEncoding(filePath, encoding);
+    if (encoded) {
+      return {
+        kind: "direct",
+        readSql: buildDuckDBReadSql(encoded.path, effectiveFormat, readOptions),
+        cleanup: encoded.cleanup,
+        encodingUsed: encoded.encodingUsed,
+      };
+    }
+  }
+
+  return {
+    kind: "direct",
+    readSql: buildDuckDBReadSql(filePath, effectiveFormat, readOptions),
+    encodingUsed: encoding ? normalizeEncodingLabel(encoding) : undefined,
+  };
 }
 
 // ============================================================================
@@ -328,6 +1103,10 @@ export interface LoadFileOptions {
   format?: string;
   /** Excel 工作表名（仅 Excel），省略时取第一个 sheet */
   sheetName?: string;
+  /** v0.23：文本编码（csv/tsv），省略时自动探测（BOM / UTF-8 / GB18030） */
+  encoding?: string;
+  /** v0.23 W-8：JSON 文件展开（一层嵌套对象 + 单层标量数组） */
+  flatten?: boolean;
   /** read_csv_auto 逃生参数（仅 csv/tsv/Excel 临时 CSV 生效） */
   readOptions?: ReadCsvOptions;
   /** 建表执行的超时（毫秒）；省略时不设超时 */
@@ -367,6 +1146,10 @@ export interface LoadFileSuccess {
   availableSheets?: string[];
   /** Excel：实际加载的 sheet 名 */
   selectedSheet?: string;
+  /** v0.23：文本编码（csv/tsv；自动探测或显式指定） */
+  encodingUsed?: string;
+  /** v0.23 W-8：JSON flatten 摘要 */
+  flatten?: JsonFlattenSummary;
   /** 同名表已存在并被覆盖 */
   replaced: boolean;
   loadDurationMs: number;
@@ -400,7 +1183,14 @@ export async function loadFileIntoTable(
   // 1. 准备源（Excel 解析失败 → 人话 reason，不抛异常）
   let source: ExcelSource | DirectSource;
   try {
-    source = prepareLoadSource(options.filePath, format, options.sheetName, options.readOptions);
+    source = prepareLoadSource(
+      options.filePath,
+      format,
+      options.sheetName,
+      options.readOptions,
+      options.encoding,
+      options.flatten,
+    );
   } catch (err) {
     if (err instanceof LoadSourceError) {
       return { ok: false, reason: err.message, availableSheets: err.availableSheets };
@@ -460,12 +1250,225 @@ export async function loadFileIntoTable(
       format: source.kind === "excel" ? "excel" : format,
       availableSheets: source.kind === "excel" ? source.availableSheets : undefined,
       selectedSheet: source.kind === "excel" ? source.selectedSheet : undefined,
+      encodingUsed: source.kind === "direct" ? source.encodingUsed : undefined,
+      flatten: source.kind === "direct" ? source.flatten : undefined,
       replaced,
       loadDurationMs: Date.now() - startTime,
       dictionaryGenerated: dictGenerated,
     };
   } finally {
     source.cleanup?.();
+  }
+}
+
+// ============================================================================
+// v0.23 W-7：多文件 / append（列漂移拒绝）
+// ============================================================================
+
+export interface MultiFileLoadOptions {
+  tableName: string;
+  mode: "replace" | "append";
+  timeoutMs?: number;
+}
+
+export interface MultiFileTableInfo {
+  filePath: string;
+  rowCount: number;
+  columnCount: number;
+}
+
+export interface MultiFileLoadSuccess {
+  ok: true;
+  tableName: string;
+  overview: FastTableOverview;
+  mode: "replace" | "append";
+  files: MultiFileTableInfo[];
+  appendedRows: number;
+  replaced: boolean;
+  loadDurationMs: number;
+  dictionaryGenerated: boolean;
+  columns: Array<{ name: string; type: string }>;
+  /** v0.23 W-8：JSON flatten 汇总（仅 flatten=true 时提供） */
+  flatten?: JsonFlattenSummary;
+}
+
+export interface MultiFileLoadFailure {
+  ok: false;
+  reason: string;
+  filePath?: string;
+  diff?: string[];
+}
+
+export type MultiFileLoadOutcome = MultiFileLoadSuccess | MultiFileLoadFailure;
+
+function schemaDiff(
+  expected: Array<{ name: string; type: string }>,
+  actual: Array<{ name: string; type: string }>,
+): string[] {
+  const exp = new Map(expected.map((c) => [c.name, c.type]));
+  const act = new Map(actual.map((c) => [c.name, c.type]));
+  const diff: string[] = [];
+  for (const [name, type] of exp) {
+    if (!act.has(name)) diff.push(`缺少列 ${name}`);
+    else if (act.get(name) !== type) diff.push(`列 ${name} 类型 ${act.get(name)} ≠ ${type}`);
+  }
+  for (const name of act.keys()) {
+    if (!exp.has(name)) diff.push(`多出列 ${name}`);
+  }
+  return diff;
+}
+
+/**
+ * 把多个同构文件加载进同一张表。
+ *
+ * - 先全部加载到唯一临时表并校验列集合/类型，全部一致后才写目标表，避免部分写入。
+ * - mode=append 且目标已存在 → `INSERT ... BY NAME` 追加；否则重建目标表。
+ * - 列漂移返回 ok:false + diff，不落目标表。
+ */
+export async function loadFilesIntoTable(
+  engine: DuckDBEngine,
+  files: Array<{ filePath: string; format?: string; sheetName?: string; encoding?: string; flatten?: boolean; readOptions?: ReadCsvOptions }>,
+  options: MultiFileLoadOptions,
+  hooks?: LoadFileHooks,
+): Promise<MultiFileLoadOutcome> {
+  if (files.length === 0) return { ok: false, reason: "没有可加载的文件" };
+
+  const start = Date.now();
+  const staging: string[] = [];
+  const infos: MultiFileTableInfo[] = [];
+  const schemas: Array<Array<{ name: string; type: string }>> = [];
+  const flattenSummaries: JsonFlattenSummary[] = [];
+
+  try {
+    // 1) 全部先落到临时表并收集 schema
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index];
+      const stagingName = `__pda_ingest_${randomUUID().replace(/-/g, "").slice(0, 10)}_${index}`;
+      staging.push(stagingName);
+      const outcome = await loadFileIntoTable(
+        engine,
+        {
+          filePath: file.filePath,
+          tableName: stagingName,
+          format: file.format,
+          sheetName: file.sheetName,
+          encoding: file.encoding,
+          flatten: file.flatten,
+          readOptions: file.readOptions,
+          timeoutMs: options.timeoutMs,
+        },
+        // 临时表不生成字典/卡片
+        {},
+      );
+      if (!outcome.ok) {
+        return { ok: false, reason: outcome.reason, filePath: file.filePath };
+      }
+      if (outcome.flatten) flattenSummaries.push(outcome.flatten);
+      infos.push({
+        filePath: file.filePath,
+        rowCount: outcome.overview.rowCount,
+        columnCount: outcome.overview.columnCount,
+      });
+      schemas.push(outcome.overview.columns.map((c) => ({ name: c.name, type: c.type })));
+    }
+
+    // 2) 文件之间必须同构
+    const expected = schemas[0];
+    for (let index = 1; index < schemas.length; index++) {
+      const diff = schemaDiff(expected, schemas[index]);
+      if (diff.length > 0) {
+        return {
+          ok: false,
+          reason: `列漂移：文件 ${files[index].filePath} 与 ${files[0].filePath} 结构不一致`,
+          filePath: files[index].filePath,
+          diff,
+        };
+      }
+    }
+
+    // 3) append 时还要与目标表同构
+    const existingTables = await engine.getTables();
+    const targetExists = existingTables.includes(options.tableName);
+    if (targetExists && options.mode === "append") {
+      const targetSchema = await engine.getSchema(options.tableName);
+      const diff = schemaDiff(
+        expected,
+        targetSchema.map((c) => ({ name: c.name, type: c.type })),
+      );
+      if (diff.length > 0) {
+        return {
+          ok: false,
+          reason: `列漂移：目标表 ${options.tableName} 与输入文件结构不一致`,
+          diff,
+        };
+      }
+    }
+
+    // 4) 写目标表
+    const target = engine.quoteIdentifier(options.tableName);
+    let appendedRows = 0;
+
+    if (targetExists && options.mode === "append") {
+      for (let index = 0; index < staging.length; index++) {
+        const stagingRef = engine.quoteIdentifier(staging[index]);
+        await engine.exec(`INSERT INTO ${target} BY NAME SELECT * FROM ${stagingRef}`, options.timeoutMs);
+        appendedRows += infos[index].rowCount;
+      }
+    } else {
+      const first = engine.quoteIdentifier(staging[0]);
+      await engine.exec(`CREATE OR REPLACE TABLE ${target} AS SELECT * FROM ${first}`, options.timeoutMs);
+      for (let index = 1; index < staging.length; index++) {
+        const stagingRef = engine.quoteIdentifier(staging[index]);
+        await engine.exec(`INSERT INTO ${target} BY NAME SELECT * FROM ${stagingRef}`, options.timeoutMs);
+      }
+      appendedRows = infos.slice(1).reduce((sum, info) => sum + Math.max(0, info.rowCount), 0);
+    }
+
+    const overview = await engine.loadTableFast(options.tableName);
+
+    // 5) 字典（best-effort）
+    let dictionaryGenerated = false;
+    if (hooks?.dataDictionary) {
+      try {
+        if (!hooks.dataDictionary.hasDictionary(options.tableName)) {
+          await hooks.dataDictionary.ensureDictionary(options.tableName, engine);
+          dictionaryGenerated = true;
+        }
+        await hooks.dataDictionary.refreshFingerprint(options.tableName, engine);
+      } catch (err) {
+        logger.warn(`Auto dictionary generation failed for ${options.tableName}:`, err);
+      }
+    }
+
+    return {
+      ok: true,
+      tableName: options.tableName,
+      overview,
+      mode: options.mode,
+      files: infos,
+      appendedRows,
+      replaced: targetExists && options.mode === "replace",
+      loadDurationMs: Date.now() - start,
+      dictionaryGenerated,
+      columns: expected,
+      flatten: flattenSummaries.length > 0
+        ? {
+            columns: flattenSummaries[0].columns,
+            sourceRecords: flattenSummaries.reduce((sum, item) => sum + item.sourceRecords, 0),
+            outputRows: flattenSummaries.reduce((sum, item) => sum + item.outputRows, 0),
+            explodedColumn: flattenSummaries[0].explodedColumn,
+            skippedEmptyArrays: flattenSummaries.reduce((sum, item) => sum + item.skippedEmptyArrays, 0),
+          }
+        : undefined,
+    };
+  } finally {
+    for (const name of staging) {
+      try {
+        await engine.exec(`DROP TABLE IF EXISTS ${engine.quoteIdentifier(name)}`);
+      } catch {
+        // 临时表清理失败不影响主结果
+      }
+    }
   }
 }
 
@@ -479,18 +1482,24 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
     label: "Load Data",
     description:
       "Load a data file (CSV/TSV/Parquet/JSON/Excel) into DuckDB as a queryable table. " +
-      "For Excel (.xlsx/.xls), optionally specify sheet_name (defaults to the first sheet). " +
-      "For CSV/TSV, read_options passes DuckDB read_csv_auto escape hatches (dateformat, types, ignore_errors, all_varchar, etc.) " +
-      "when auto-detection misreads header, date format, or column types. " +
-      "Returns table overview with row count and column info, plus a data profile card with suggested questions.",
+      "file_path accepts a single path, a glob (data/*.csv), an array, or a .zip/.gz archive (unsafe ../ paths are rejected). " +
+      "Multiple files must share the same schema. " +
+      "mode=append inserts into an existing table (schema drift is rejected with a diff), default replace rebuilds it. " +
+      "For Excel (.xlsx/.xls), sheet_name accepts a name, an array, or \"all\" (each sheet becomes <table>__<sheet>). " +
+      "For CSV/TSV, encoding auto-detects BOM/UTF-8/GB18030; read_options passes read_csv_auto escape hatches. " +
+      "For nested JSON, flatten=true expands one object level into a.b columns and explodes a single scalar array field. " +
+      "Returns table overview with row count and column info.",
     parameters: LoadDataParams,
     execute: async (
       toolCallId: string,
       args: {
-        file_path: string;
+        file_path: string | string[];
         format?: string;
+        mode?: "replace" | "append";
         table_name?: string;
-        sheet_name?: string;
+        sheet_name?: string | string[];
+        encoding?: string;
+        flatten?: boolean;
         read_options?: ReadCsvOptions;
       },
       signal: AbortSignal | undefined,
@@ -505,14 +1514,50 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
         };
       }
 
-      // 1. 解析参数
-      const format = detectFormat(args.file_path, args.format);
-      const tableName = args.table_name || deriveTableName(args.file_path);
+      // 1. 解析参数（v0.23 W-7：单文件 / 数组 / glob；W-8：zip/gz 解包）
+      const rawFiles = expandFilePaths(args.file_path);
+      if (rawFiles.length === 0) {
+        return {
+          content: [{ type: "text", text: "Error: 没有匹配到可加载的文件（请检查路径或 glob）。" }],
+          details: { toolName: "load_data", error: "no_files", input: args.file_path },
+        };
+      }
 
-      // 2. 安全检查（路径 + SQL）。SQL 预览用原始路径，仅做模式匹配；
-      //    Excel 实际读取的是我们生成的临时 CSV，原始文件路径已在此处过白名单。
-      const sql = `CREATE OR REPLACE TABLE ${tableName} AS SELECT * FROM ${buildDuckDBReadSql(args.file_path, format === "excel" ? "csv" : format, args.read_options)}`;
-      const check = rt.security.checkOperation({ filePath: args.file_path, sql });
+      let resolved: ResolvedInputs;
+      try {
+        resolved = resolveArchiveInputs(rawFiles, args.format);
+      } catch (err) {
+        if (err instanceof LoadSourceError) {
+          return {
+            content: [{ type: "text", text: `Load failed: ${err.message}` }],
+            details: { toolName: "load_data", error: err.message, input: args.file_path },
+          };
+        }
+        throw err;
+      }
+
+      try {
+      const files = resolved.files.map((item) => item.filePath);
+      const formatByPath = new Map(resolved.files.map((item) => [item.filePath, item.format]));
+      const originByPath = new Map(
+        resolved.files
+          .filter((item) => item.origin !== undefined)
+          .map((item) => [item.filePath, item.origin as string]),
+      );
+      const displaySources = files.map((file) => originByPath.get(file) ?? file);
+      const formatFor = (filePath: string) =>
+        args.format ? detectFormat(filePath, args.format) : (formatByPath.get(filePath) ?? detectFormat(filePath));
+      const primaryFile = files[0];
+      const format = formatFor(primaryFile);
+      const tableName = args.table_name || deriveTableName(primaryFile);
+      const mode = args.mode ?? "replace";
+      const singleSheetName = Array.isArray(args.sheet_name) ? args.sheet_name[0] : args.sheet_name;
+
+      // 2. 安全检查（路径 + SQL）。安全路径必须用原始输入（压缩包路径在用户白名单内，
+      //    解包出的临时文件在 tmpdir 里，不应拿来做白名单判定）。
+      //    SQL 预览用原始路径，仅做模式匹配。
+      const sql = `CREATE OR REPLACE TABLE ${tableName} AS SELECT * FROM ${buildDuckDBReadSql(rawFiles[0], format === "excel" ? "csv" : format, args.read_options)}`;
+      const check = rt.security.checkOperation({ filePath: rawFiles[0], sql });
       if (check.action === "block") {
         return {
           content: [{ type: "text", text: `Security blocked: ${check.reason}` }],
@@ -545,8 +1590,8 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
       let fileSize: number | undefined;
       let fileSizeFormatted: string | undefined;
       try {
-        if (existsSync(args.file_path)) {
-          const stats = statSync(args.file_path);
+        if (existsSync(rawFiles[0])) {
+          const stats = statSync(rawFiles[0]);
           fileSize = stats.size;
           fileSizeFormatted = formatFileSize(fileSize);
 
@@ -590,7 +1635,299 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
         // 文件状态检查失败不影响加载流程
       }
 
-      // 3. 加载数据（带错误恢复，共享实现）
+      // 2.5 多文件 / append（v0.23 W-7）
+      const asksMultipleSheets =
+        args.sheet_name === "all" ||
+        (Array.isArray(args.sheet_name) && args.sheet_name.length > 1);
+      if (asksMultipleSheets && files.length > 1) {
+        return {
+          content: [{ type: "text", text: "Error: 多文件与多 sheet 组合暂不支持。请先按 sheet 分别加载，或合并文件后重试。" }],
+          details: { toolName: "load_data", error: "unsupported_combo", files },
+        };
+      }
+
+      if (files.length > 1 || mode === "append") {
+        // 安全：逐个原始输入过路径/SQL 检查
+        let securityConfirm: string | null = null;
+        for (const file of rawFiles) {
+          const previewFormat = args.format ? detectFormat(file, args.format) : detectFormat(file);
+          const previewSql = `CREATE OR REPLACE TABLE ${tableName} AS SELECT * FROM ${buildDuckDBReadSql(file, previewFormat === "excel" ? "csv" : previewFormat, args.read_options)}`;
+          const check = rt.security.checkOperation({ filePath: file, sql: previewSql });
+          if (check.action === "block") {
+            return {
+              content: [{ type: "text", text: `Security blocked: ${check.reason}` }],
+              details: { toolName: "load_data", blocked: true, reason: check.reason, file },
+            };
+          }
+          if (check.action === "confirm" && !securityConfirm) {
+            securityConfirm = check.confirmMessage ?? "需要确认写操作";
+          }
+        }
+        if (securityConfirm) {
+          const gate = resolveConfirmGate(securityConfirm, {
+            autoConfirmWrite: rt.config.autoConfirmWrite,
+            hasUi: Boolean(ctx.ui),
+          });
+          if (gate.action === "block") {
+            return {
+              content: [{ type: "text", text: `Security blocked: ${gate.reason}` }],
+              details: { toolName: "load_data", blocked: true, reason: gate.reason },
+            };
+          }
+          if (gate.action === "confirm") {
+            const confirmed = await ctx.ui.confirm("Load Data", gate.confirmMessage, { timeout: 30000 });
+            if (!confirmed) {
+              return {
+                content: [{ type: "text", text: "Operation cancelled by user." }],
+                details: { toolName: "load_data", cancelled: true },
+              };
+            }
+          }
+        }
+
+        // 大文件确认（取最大原始输入）
+        let largestSize = 0;
+        let largestPath = "";
+        for (const file of rawFiles) {
+          try {
+            const size = statSync(file).size;
+            if (size > largestSize) {
+              largestSize = size;
+              largestPath = file;
+            }
+          } catch {
+            // 文件状态失败由加载阶段报错
+          }
+        }
+        if (largestSize > LARGE_FILE_THRESHOLD) {
+          const message =
+            `最大文件 ${largestPath} 约 ${formatFileSize(largestSize)}，批量加载可能消耗大量内存/磁盘，是否继续？`;
+          const gate = resolveConfirmGate(message, {
+            autoConfirmWrite: rt.config.autoConfirmWrite,
+            hasUi: Boolean(ctx.ui),
+          });
+          if (gate.action === "block") {
+            return {
+              content: [{ type: "text", text: `Security blocked: ${gate.reason}` }],
+              details: { toolName: "load_data", blocked: true, reason: gate.reason, fileSize: largestSize },
+            };
+          }
+          if (gate.action === "confirm") {
+            const confirmed = await ctx.ui.confirm("Large File Warning", gate.confirmMessage, { timeout: 60000 });
+            if (!confirmed) {
+              return {
+                content: [{ type: "text", text: "Operation cancelled by user (large file)." }],
+                details: { toolName: "load_data", cancelled: true, fileSize: largestSize },
+              };
+            }
+          }
+        }
+
+        const outcome = await loadFilesIntoTable(
+          rt.engine!,
+          files.map((file) => ({
+            filePath: file,
+            format: formatFor(file),
+            sheetName: singleSheetName,
+            encoding: args.encoding,
+            flatten: args.flatten,
+            readOptions: args.read_options,
+          })),
+          { tableName, mode, timeoutMs: rt.config.localQueryTimeoutMs },
+          { dataDictionary: rt.dataDictionary },
+        );
+
+        if (!outcome.ok) {
+          const diffText = outcome.diff && outcome.diff.length > 0
+            ? `\n列差异：\n${outcome.diff.map((line) => `  - ${line}`).join("\n")}`
+            : "";
+          return {
+            content: [{ type: "text", text: `Load failed: ${outcome.reason}${diffText}` }],
+            details: {
+              toolName: "load_data",
+              error: outcome.reason,
+              filePath: outcome.filePath,
+              diff: outcome.diff,
+            },
+          };
+        }
+
+        if (rt.explore) void rt.explore.maybeGenerate(rt.engine, "load_data");
+
+        const rows = outcome.overview.rowCount;
+        const rowDisplay = outcome.overview.rowCountEstimated ? `~${rows}` : String(rows);
+        const action = mode === "append" ? `append（新增 ${outcome.appendedRows} 行）` : "replace";
+        const fileLines = outcome.files
+          .map((item) => `- ${originByPath.get(item.filePath) ?? item.filePath}：${item.rowCount} 行`)
+          .join("\n");
+        const flattenNote = outcome.flatten
+          ? `\nFlattened ${outcome.flatten.sourceRecords} JSON 记录 → ${outcome.flatten.outputRows} 行` +
+            (outcome.flatten.explodedColumn ? `（数组字段 ${outcome.flatten.explodedColumn} 已展开）` : "") +
+            (outcome.flatten.skippedEmptyArrays > 0 ? `，跳过 ${outcome.flatten.skippedEmptyArrays} 条空数组记录` : "") +
+            `\n列：${outcome.flatten.columns.join(", ")}`
+          : "";
+        return {
+          content: [{
+            type: "text",
+            text:
+              `Loaded ${outcome.files.length} file(s) into "${tableName}" (${action}): ` +
+              `${rowDisplay} rows, ${outcome.overview.columnCount} columns\n\n${fileLines}${flattenNote}`,
+          }],
+          details: {
+            toolName: "load_data",
+            tableName: outcome.tableName,
+            rowCount: outcome.overview.rowCount,
+            rowCountEstimated: outcome.overview.rowCountEstimated,
+            columnCount: outcome.overview.columnCount,
+            columns: outcome.overview.columns,
+            source: displaySources,
+            files: outcome.files,
+            mode,
+            appendedRows: outcome.appendedRows,
+            replaced: outcome.replaced,
+            dictionaryGenerated: outcome.dictionaryGenerated,
+            loadDurationMs: outcome.loadDurationMs,
+            flatten: outcome.flatten,
+          },
+        };
+      }
+
+      // 3. 多 Sheet Excel（v0.23 W-6）：sheet_name 为数组或 "all" 时逐 sheet 建表
+      const wantsMultipleSheets =
+        format === "excel" &&
+        args.sheet_name !== undefined &&
+        (args.sheet_name === "all" || (Array.isArray(args.sheet_name) && args.sheet_name.length > 1));
+
+      if (wantsMultipleSheets) {
+        try {
+          const sheets = args.sheet_name === "all"
+            ? listExcelSheets(primaryFile)
+            : [...new Set((args.sheet_name as string[]).map((name) => name.trim()).filter(Boolean))];
+
+          if (sheets.length === 0) {
+            return {
+              content: [{ type: "text", text: "Error: 没有可加载的 sheet。" }],
+              details: { toolName: "load_data", error: "no_sheets", source: primaryFile },
+            };
+          }
+          if (sheets.length > 20) {
+            return {
+              content: [{ type: "text", text: `Error: 请求加载 ${sheets.length} 个 sheet，超过上限 20。请缩小范围。` }],
+              details: { toolName: "load_data", error: "too_many_sheets", sheets },
+            };
+          }
+          if (sheets.length > 5) {
+            const message = `将加载 ${sheets.length} 个 sheet 为独立表：${sheets.join("、")}。sheet 较多会建多张表并生成字典，是否继续？`;
+            const gate = resolveConfirmGate(message, {
+              autoConfirmWrite: rt.config.autoConfirmWrite,
+              hasUi: Boolean(ctx.ui),
+            });
+            if (gate.action === "block") {
+              return {
+                content: [{ type: "text", text: `Security blocked: ${gate.reason}` }],
+                details: { toolName: "load_data", blocked: true, reason: gate.reason, sheets },
+              };
+            }
+            if (gate.action === "confirm") {
+              const confirmed = await ctx.ui.confirm("Multi-sheet Load", gate.confirmMessage, { timeout: 30000 });
+              if (!confirmed) {
+                return {
+                  content: [{ type: "text", text: "Operation cancelled by user (multi-sheet)." }],
+                  details: { toolName: "load_data", cancelled: true, sheets },
+                };
+              }
+            }
+          }
+
+          const used = new Set<string>();
+          const tables: Array<{
+            tableName: string;
+            sheetName: string;
+            rowCount: number;
+            columnCount: number;
+            replaced: boolean;
+          }> = [];
+
+          for (const sheet of sheets) {
+            const target = sheetTableName(tableName, sheet, used);
+            const outcome = await loadFileIntoTable(
+              rt.engine!,
+              {
+                filePath: primaryFile,
+                tableName: target,
+                format: args.format,
+                sheetName: sheet,
+                encoding: args.encoding,
+                readOptions: args.read_options,
+                timeoutMs: rt.config.localQueryTimeoutMs,
+              },
+              { dataDictionary: rt.dataDictionary },
+            );
+            if (!outcome.ok) {
+              return {
+                content: [{
+                  type: "text",
+                  text: `Load failed on sheet "${sheet}": ${outcome.reason}` +
+                    (outcome.availableSheets ? `\nAvailable sheets: ${outcome.availableSheets.join(", ")}` : ""),
+                }],
+                details: {
+                  toolName: "load_data",
+                  error: outcome.reason,
+                  sheet,
+                  availableSheets: outcome.availableSheets,
+                  loadedTables: tables,
+                },
+              };
+            }
+            tables.push({
+              tableName: outcome.tableName,
+              sheetName: outcome.selectedSheet ?? sheet,
+              rowCount: outcome.overview.rowCount,
+              columnCount: outcome.overview.columnCount,
+              replaced: outcome.replaced,
+            });
+          }
+
+          if (rt.explore) void rt.explore.maybeGenerate(rt.engine, "load_data");
+
+          const lines = tables
+            .map((t) => `- ${t.tableName}（sheet "${t.sheetName}"）：${t.rowCount} 行，${t.columnCount} 列`)
+            .join("\n");
+          return {
+            content: [{
+              type: "text",
+              text: `Loaded ${tables.length} sheets from ${primaryFile}:\n${lines}`,
+            }],
+            details: {
+              toolName: "load_data",
+              multiSheet: true,
+              tables,
+              availableSheets: sheets,
+              source: displaySources,
+              format: "excel",
+              fileSize,
+              fileSizeFormatted,
+            },
+          };
+        } catch (err) {
+          if (err instanceof LoadSourceError) {
+            return {
+              content: [{ type: "text", text: `Load failed: ${err.message}` }],
+              details: {
+                toolName: "load_data",
+                error: err.message,
+                availableSheets: err.availableSheets,
+              },
+            };
+          }
+          return {
+            content: [{ type: "text", text: `Load failed: ${err instanceof Error ? err.message : String(err)}` }],
+            details: { toolName: "load_data", error: String(err) },
+          };
+        }
+      }
+
+      // 4. 加载数据（带错误恢复，共享实现）
       const loadStartTime = Date.now();
 
       const recovery = await executeWithRecovery(
@@ -598,10 +1935,12 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
           const outcome = await loadFileIntoTable(
             rt.engine!,
             {
-              filePath: args.file_path,
+              filePath: primaryFile,
               tableName,
               format: args.format,
-              sheetName: args.sheet_name,
+              sheetName: singleSheetName,
+              encoding: args.encoding,
+              flatten: args.flatten,
               readOptions: args.read_options,
               timeoutMs: rt.config.localQueryTimeoutMs,
             },
@@ -638,6 +1977,12 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
             ? (overview.rowCount >= 0 ? `~${overview.rowCount}` : "unknown")
             : String(overview.rowCount);
 
+          const flattenNote = outcome.flatten
+            ? `\nFlattened ${outcome.flatten.sourceRecords} JSON 记录 → ${outcome.flatten.outputRows} 行` +
+              (outcome.flatten.explodedColumn ? `（数组字段 ${outcome.flatten.explodedColumn} 已展开）` : "") +
+              (outcome.flatten.skippedEmptyArrays > 0 ? `，跳过 ${outcome.flatten.skippedEmptyArrays} 条空数组记录` : "")
+            : "";
+
           // sheet 信息（仅 Excel）
           const sheetNote = outcome.availableSheets && outcome.availableSheets.length > 1
             ? `\nSheets: ${outcome.availableSheets.join(", ")}（当前: ${outcome.selectedSheet}，可用 sheet_name 参数换表重载）`
@@ -661,7 +2006,7 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
             outcome,
             content: [{
               type: "text",
-              text: `Loaded "${tableName}": ${rowCountDisplay} rows, ${overview.columnCount} columns${sizeInfo}${durationInfo}\n\nColumns: ${colList}${sheetNote}${dictNote}${profileCard}`,
+              text: `Loaded "${tableName}": ${rowCountDisplay} rows, ${overview.columnCount} columns${sizeInfo}${durationInfo}\n\nColumns: ${colList}${sheetNote}${flattenNote}${dictNote}${profileCard}`,
             }],
             details: {
               toolName: "load_data",
@@ -670,10 +2015,12 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
               rowCountEstimated: overview.rowCountEstimated,
               columnCount: overview.columnCount,
               columns: overview.columns,
-              source: args.file_path,
+              source: displaySources,
               format: outcome.format,
               selectedSheet: outcome.selectedSheet,
               availableSheets: outcome.availableSheets,
+              encodingUsed: outcome.encodingUsed,
+              flatten: outcome.flatten,
               replaced: outcome.replaced,
               dictionaryGenerated: outcome.dictionaryGenerated,
               dataProfile,
@@ -710,6 +2057,10 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
       if (rt.explore) void rt.explore.maybeGenerate(rt.engine, "load_data");
 
       return recoveryResultToToolResult(recovery, "load_data");
+      } finally {
+        // v0.23 W-8：解包出的临时文件无论成败都在这里清理
+        resolved.cleanup();
+      }
     },
   };
 }

@@ -20,6 +20,8 @@ interface ChartManifest {
   sourceReportId: string;
   sourceReportFile: string;
   thumbnailUrl?: string;
+  /** v0.21：图表对应的分析 provenance id */
+  provenanceId?: string;
 }
 
 /**
@@ -118,6 +120,7 @@ export class ChartIndexService {
             sourceReportId: chart.sourceReportId || report.id,
             dataset: chart.dataset,
             thumbnailUrl: chart.thumbnailUrl,
+            provenanceId: chart.provenanceId,
           });
         }
       }

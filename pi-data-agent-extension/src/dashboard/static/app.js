@@ -356,8 +356,8 @@
   // v0.17: last-tab key 升级为 v4；v1~v3 旧 key 读到即丢弃（不迁移不报错）
   const LAST_TAB_KEY = "dashboard-last-tab-v4";
   const LEGACY_LAST_TAB_KEYS = ["dashboard-last-tab", "dashboard-last-tab-v2", "dashboard-last-tab-v3"];
-  // 顺序与侧栏 nav 一致，Alt+1~8 对应
-  const VALID_TABS = ["chat", "board", "overview", "data", "knowledge", "assets", "automation", "sql-history"];
+  // 顺序与侧栏 nav 一致，Alt+1~9 对应
+  const VALID_TABS = ["chat", "board", "overview", "data", "query", "knowledge", "assets", "automation", "sql-history"];
 
   // 二级子 Tab 状态（一级 Tab → 当前子 Tab）
   const activeSubTabs = {
@@ -400,6 +400,7 @@
       case "board": BoardsModule.load(); break;
       case "overview": OverviewModule.load(); break;
       case "data": loadWorkbench(); break;
+      case "query": QueryModule.init(); break;
       case "knowledge": loadKnowledge(); break;
       case "assets": loadAssets(); break;
       case "automation": AutomationModule.load(); break;
@@ -729,7 +730,9 @@
   }
 
   // ========================================================================
-  // Module: 自动化（v0.17，GET /api/scheduled-tasks 只读）
+  // ========================================================================
+  // Module: 自动化（v0.23 W-5 UI / R-7：定时任务与告警 CRUD）
+  // GET/POST/PATCH/DELETE /api/scheduled-tasks + run/pause/resume/events
   // ========================================================================
 
   const TASK_STATE_BADGES = {
@@ -738,8 +741,26 @@
     failed: { label: "自暂停", cls: "status-uncertain" },
   };
 
+  const ALERT_TYPE_LABELS = {
+    threshold: "阈值",
+    empty: "空结果（数据断流）",
+    failure: "执行失败",
+  };
+
+  const COMPARATOR_LABELS = {
+    gt: ">",
+    gte: "≥",
+    lt: "<",
+    lte: "≤",
+    abs_change_pct: "变化超过 %",
+  };
+
   const AutomationModule = {
     tasks: [],
+    alertEvents: new Map(),
+    editingId: null,
+    formVisible: false,
+    running: new Set(),
 
     async load() {
       const panel = document.getElementById("scheduled-tasks-panel");
@@ -749,32 +770,51 @@
       try {
         const res = await api.fetch("/scheduled-tasks");
         this.tasks = res.data?.tasks || [];
+        await this.loadEvents();
         this.render();
+        this.renderAlerts();
       } catch (err) {
         showError("scheduled-tasks-panel", `加载失败: ${err.message}`);
       }
+    },
+
+    async loadEvents() {
+      this.alertEvents = new Map();
+      const alerts = this.tasks.filter((task) => task.kind === "alert");
+      await Promise.all(alerts.map(async (task) => {
+        try {
+          const res = await api.fetch(`/scheduled-tasks/${encodeURIComponent(task.id)}/events?limit=20`);
+          this.alertEvents.set(task.id, res.data?.events || []);
+        } catch {
+          this.alertEvents.set(task.id, []);
+        }
+      }));
     },
 
     render() {
       const panel = document.getElementById("scheduled-tasks-panel");
       if (!panel) return;
 
-      const intro = `<p class="panel-note">定时任务由对话中的 <code>schedule_report</code> 创建与管理（写操作需确认门）；此处为只读视图，显示运行状态与最近结果。</p>`;
+      const intro = `<div class="auto-toolbar">
+        <p class="panel-note">定时任务与告警由本页管理（也可在对话里用 <code>schedule_report</code> 创建）。运行依赖系统 crontab 或 headless 入口。</p>
+        <button class="btn btn-primary btn-sm" type="button" onclick="AutomationModule.openForm()">新建任务</button>
+      </div>`;
+
+      const form = this.formVisible ? this.renderForm() : "";
 
       if (this.tasks.length === 0) {
-        panel.innerHTML = intro + buildGuideEmptyStateHtml(
+        panel.innerHTML = intro + form + buildGuideEmptyStateHtml(
           "clock",
           "暂无定时任务",
-          "在对话里说「每天早上 9 点把 GMV 和订单量跑一份报告」，Agent 会创建任务并给出 crontab 安装指引。",
-          '<button class="btn btn-sm" onclick="AutomationModule.copyToolHint()">复制工具名</button>'
+          "创建一个每日报告，或一个阈值告警来盯住关键指标。也可以直接在对话里说「每天早上 9 点把 GMV 和订单量跑一份报告」。",
+          ""
         );
         return;
       }
 
       const enabled = this.tasks.filter((t) => t.enabled).length;
       const cards = this.tasks.map((t) => this.renderCard(t)).join("");
-
-      panel.innerHTML = `${intro}
+      panel.innerHTML = `${intro}${form}
         <div class="charts-toolbar">
           <span class="charts-count">共 <span class="num">${this.tasks.length}</span> 个任务 · 启用 <span class="num">${enabled}</span></span>
         </div>
@@ -786,17 +826,24 @@
         ? (t.consecutiveFailures >= t.maxConsecutiveFailures ? "failed" : "paused")
         : "enabled";
       const badge = TASK_STATE_BADGES[state];
+      const kindLabel = t.kind === "alert" ? "告警" : "报告";
 
-      const lastRun = t.lastRun;
-      const lastRunLine = lastRun
-        ? `${formatDate(lastRun.ranAt)} · ${lastRun.queries.filter((q) => q.ok).length}/${lastRun.queries.length} 条查询成功`
+      const lastRunLine = t.lastRun
+        ? `${formatDate(t.lastRun.ranAt)} · ${t.lastRun.queries.filter((q) => q.ok).length}/${t.lastRun.queries.length} 条查询成功`
         : (t.lastRunAt ? `${formatDate(t.lastRunAt)}（无运行明细）` : "尚未运行");
 
       const errLine = t.lastError
         ? `<div class="task-error">${escapeHtml(t.lastError)}</div>`
         : "";
 
-      const queryRows = (lastRun?.queries || []).slice(0, 5).map((q) => `
+      const queryRows = (t.queries || []).map((q) => `
+        <div class="task-query-row auto-query-row">
+          <span class="task-query-title">${escapeHtml(q.title)}</span>
+          <code class="task-query-sql" title="${escapeHtml(q.sql)}">${escapeHtml(q.sql.length > 120 ? `${q.sql.slice(0, 120)}…` : q.sql)}</code>
+        </div>
+      `).join("");
+
+      const lastRunQueries = (t.lastRun?.queries || []).map((q) => `
         <div class="task-query-row">
           <span class="recent-status ${q.ok ? "ok" : "fail"}"></span>
           <span class="task-query-title">${escapeHtml(q.title)}</span>
@@ -804,12 +851,16 @@
         </div>
       `).join("");
 
+      const alertBlock = t.kind === "alert" ? this.renderAlertSummary(t) : "";
+
+      const isRunning = this.running.has(t.id);
       return `
         <div class="card task-card">
           <div class="task-head">
             <div class="task-head-main">
               <span class="card-title" style="margin:0">${escapeHtml(t.name)}</span>
               <span class="tag ${badge.cls}">${badge.label}</span>
+              <span class="tag task-kind-badge">${kindLabel}</span>
             </div>
             <span class="task-cron num" title="cron 表达式">${escapeHtml(t.cron)}</span>
           </div>
@@ -821,35 +872,345 @@
           </div>
           ${t.note ? `<div class="task-note">口径：${escapeHtml(t.note)}</div>` : ""}
           ${errLine}
+          ${alertBlock}
           ${queryRows ? `<div class="task-queries">${queryRows}</div>` : ""}
-          <div class="task-foot">
-            <button class="btn btn-sm btn-ghost" onclick="AutomationModule.copyTaskHint('${escapeHtml(t.id)}')">复制任务指令</button>
+          ${lastRunQueries ? `<div class="task-queries task-last-run">${lastRunQueries}</div>` : ""}
+          <div class="task-foot auto-actions">
+            <button class="btn btn-sm" type="button" ${isRunning ? "disabled" : ""} onclick="AutomationModule.runTask('${escapeHtml(t.id)}')">${isRunning ? "运行中…" : "立即运行"}</button>
+            <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.toggleTask('${escapeHtml(t.id)}', ${t.enabled ? "false" : "true"})">${t.enabled ? "暂停" : "恢复"}</button>
+            <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.editTask('${escapeHtml(t.id)}')">编辑</button>
+            <button class="btn btn-sm btn-ghost btn-danger-ghost" type="button" onclick="AutomationModule.deleteTask('${escapeHtml(t.id)}')">删除</button>
             ${t.lastReportPath ? `<span class="task-report-path num" title="${escapeHtml(t.lastReportPath)}">产物：${escapeHtml(basenameLike(t.lastReportPath))}</span>` : ""}
           </div>
-        </div>
-      `;
+        </div>`;
     },
 
-    /** 告警子 Tab：目前未实现，给明确说明而非假按钮 */
+    renderAlertSummary(t) {
+      const alert = t.alert || {};
+      const parts = [`类型：${ALERT_TYPE_LABELS[alert.type] || alert.type || "未配置"}`];
+      if (alert.type === "threshold") {
+        parts.push(`条件：${COMPARATOR_LABELS[alert.comparator] || alert.comparator || "?"} ${alert.threshold}`);
+      }
+      parts.push(`最小间隔：${t.minIntervalMinutes || alert.minIntervalMinutes || 10} 分钟`);
+      if (alert.muteWindows?.length) parts.push(`静默期 ${alert.muteWindows.length} 段`);
+
+      const state = t.alertState || {};
+      const stateLine = [
+        state.lastValue !== undefined && state.lastValue !== null ? `最近值 ${state.lastValue}` : "",
+        state.lastFiredAt ? `上次触发 ${formatDate(state.lastFiredAt)}` : "尚未触发",
+        state.lastRunAt ? `最近检查 ${formatDate(state.lastRunAt)}` : "",
+      ].filter(Boolean).join(" · ");
+
+      const events = (this.alertEvents.get(t.id) || []).slice(0, 5);
+      const eventRows = events.map((event) => `
+        <div class="alert-event-row">
+          <span class="num alert-event-time">${escapeHtml(formatDate(event.firedAt))}</span>
+          <span class="alert-event-msg">${escapeHtml(event.message || "")}</span>
+          ${event.suppressed ? `<span class="tag status-ai-guessed">已抑制 ${escapeHtml(event.suppressed)}</span>` : ""}
+        </div>
+      `).join("");
+
+      return `<div class="task-alert">
+        <div class="task-alert-config">${parts.map((part) => `<span>${escapeHtml(part)}</span>`).join('<span class="task-meta-sep">·</span>')}</div>
+        <div class="task-alert-state">${escapeHtml(stateLine || "尚未检查")}</div>
+        ${eventRows ? `<div class="alert-events">${eventRows}</div>` : ""}
+      </div>`;
+    },
+
+    renderForm() {
+      const editing = this.editingId
+        ? this.tasks.find((task) => task.id === this.editingId)
+        : null;
+      const kind = editing?.kind || "report";
+      const alert = editing?.alert || {};
+      const queries = editing?.queries?.length ? editing.queries : [{ title: "", sql: "" }];
+      return `<div class="card auto-form" id="auto-form">
+        <div class="auto-form-head">
+          <span class="card-title" style="margin:0">${editing ? "编辑任务" : "新建任务"}</span>
+          <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.closeForm()">取消</button>
+        </div>
+        <div class="auto-form-grid">
+          <label class="auto-field">名称
+            <input class="inline-edit" id="auto-name" maxlength="80" placeholder="每日销售报告" value="${escapeHtml(editing?.name || "")}">
+          </label>
+          <label class="auto-field">cron（5 段）
+            <input class="inline-edit num" id="auto-cron" placeholder="0 9 * * *" value="${escapeHtml(editing?.cron || "")}">
+          </label>
+          <label class="auto-field">类型
+            <select class="inline-edit" id="auto-kind" onchange="AutomationModule.onKindChange()">
+              <option value="report" ${kind === "report" ? "selected" : ""}>定时报告</option>
+              <option value="alert" ${kind === "alert" ? "selected" : ""}>异常告警</option>
+            </select>
+          </label>
+          <label class="auto-field">口径备注
+            <input class="inline-edit" id="auto-note" placeholder="如：GMV 不含退款" value="${escapeHtml(editing?.note || "")}">
+          </label>
+        </div>
+
+        <div class="auto-section">
+          <div class="auto-section-head">
+            <span>查询（SQL 必须只读）</span>
+            <button class="btn btn-sm btn-ghost" type="button" id="auto-add-query" onclick="AutomationModule.addQueryRow()">添加查询</button>
+          </div>
+          <div id="auto-queries">${queries.map((q) => this.renderQueryRow(q)).join("")}</div>
+          <p class="panel-note">告警任务只允许 1 条查询；报告可配置 1~10 条。</p>
+        </div>
+
+        <div class="auto-section" id="auto-alert-section" style="display:${kind === "alert" ? "block" : "none"}">
+          <div class="auto-section-head"><span>告警条件</span></div>
+          <div class="auto-form-grid">
+            <label class="auto-field">检测类型
+              <select class="inline-edit" id="auto-alert-type" onchange="AutomationModule.onAlertTypeChange()">
+                <option value="threshold" ${alert.type === "threshold" || !alert.type ? "selected" : ""}>阈值</option>
+                <option value="empty" ${alert.type === "empty" ? "selected" : ""}>空结果</option>
+                <option value="failure" ${alert.type === "failure" ? "selected" : ""}>执行失败</option>
+              </select>
+            </label>
+            <label class="auto-field" id="auto-comparator-field">比较
+              <select class="inline-edit" id="auto-alert-comparator">
+                ${Object.entries(COMPARATOR_LABELS).map(([value, label]) => `<option value="${value}" ${alert.comparator === value || (!alert.comparator && value === "gt") ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}
+              </select>
+            </label>
+            <label class="auto-field" id="auto-threshold-field">阈值
+              <input class="inline-edit num" id="auto-alert-threshold" type="number" step="any" value="${alert.threshold ?? ""}">
+            </label>
+            <label class="auto-field">最小间隔（分钟）
+              <input class="inline-edit num" id="auto-alert-interval" type="number" min="1" value="${alert.minIntervalMinutes ?? editing?.minIntervalMinutes ?? 10}">
+            </label>
+          </div>
+          <p class="panel-note">静默期与生效窗口需要更细配置时，用对话里的 <code>schedule_report</code>（alert 参数）创建。</p>
+        </div>
+
+        <div class="auto-form-foot">
+          <button class="btn btn-primary btn-sm" type="button" onclick="AutomationModule.submitForm()">${editing ? "保存" : "创建"}</button>
+          <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.closeForm()">取消</button>
+        </div>
+      </div>`;
+    },
+
+    renderQueryRow(q = { title: "", sql: "" }) {
+      return `<div class="query-row">
+        <div class="query-row-head">
+          <input class="inline-edit" data-field="title" placeholder="查询标题" maxlength="80" value="${escapeHtml(q.title || "")}">
+          <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.removeQueryRow(this)">移除</button>
+        </div>
+        <textarea class="inline-edit auto-sql" data-field="sql" rows="3" spellcheck="false" placeholder="SELECT ...">${escapeHtml(q.sql || "")}</textarea>
+      </div>`;
+    },
+
+    openForm() {
+      this.editingId = null;
+      this.formVisible = true;
+      this.render();
+    },
+
+    editTask(id) {
+      this.editingId = id;
+      this.formVisible = true;
+      this.render();
+      document.getElementById("auto-form")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    },
+
+    closeForm() {
+      this.editingId = null;
+      this.formVisible = false;
+      this.render();
+    },
+
+    onKindChange() {
+      const kind = document.getElementById("auto-kind")?.value;
+      const section = document.getElementById("auto-alert-section");
+      if (section) section.style.display = kind === "alert" ? "block" : "none";
+      if (kind === "alert") {
+        // 告警只允许 1 条查询
+        const rows = document.querySelectorAll("#auto-queries .query-row");
+        rows.forEach((row, index) => { if (index > 0) row.remove(); });
+      }
+      this.onAlertTypeChange();
+    },
+
+    onAlertTypeChange() {
+      const type = document.getElementById("auto-alert-type")?.value;
+      const showThreshold = type === "threshold";
+      const comparator = document.getElementById("auto-comparator-field");
+      const threshold = document.getElementById("auto-threshold-field");
+      if (comparator) comparator.style.display = showThreshold ? "" : "none";
+      if (threshold) threshold.style.display = showThreshold ? "" : "none";
+    },
+
+    addQueryRow() {
+      const container = document.getElementById("auto-queries");
+      if (!container) return;
+      const kind = document.getElementById("auto-kind")?.value;
+      if (kind === "alert") {
+        showToast("告警任务只允许 1 条查询", "info");
+        return;
+      }
+      if (container.querySelectorAll(".query-row").length >= 10) {
+        showToast("最多 10 条查询", "info");
+        return;
+      }
+      container.insertAdjacentHTML("beforeend", this.renderQueryRow());
+    },
+
+    removeQueryRow(button) {
+      const row = button.closest(".query-row");
+      const container = document.getElementById("auto-queries");
+      if (!row || !container) return;
+      if (container.querySelectorAll(".query-row").length <= 1) {
+        showToast("至少保留 1 条查询", "info");
+        return;
+      }
+      row.remove();
+    },
+
+    collectForm() {
+      const name = document.getElementById("auto-name")?.value.trim() || "";
+      const cron = document.getElementById("auto-cron")?.value.trim() || "";
+      const kind = document.getElementById("auto-kind")?.value || "report";
+      const note = document.getElementById("auto-note")?.value.trim() || "";
+      const queries = Array.from(document.querySelectorAll("#auto-queries .query-row"))
+        .map((row) => ({
+          title: row.querySelector('[data-field="title"]')?.value.trim() || "",
+          sql: row.querySelector('[data-field="sql"]')?.value.trim() || "",
+        }))
+        .filter((q) => q.title || q.sql);
+
+      const body = { name, cron, kind, note, queries };
+      if (kind === "alert") {
+        const type = document.getElementById("auto-alert-type")?.value || "threshold";
+        const alert = { type };
+        if (type === "threshold") {
+          alert.comparator = document.getElementById("auto-alert-comparator")?.value || "gt";
+          alert.threshold = Number(document.getElementById("auto-alert-threshold")?.value);
+        }
+        const interval = Number(document.getElementById("auto-alert-interval")?.value);
+        if (Number.isFinite(interval) && interval > 0) alert.minIntervalMinutes = interval;
+        body.alert = alert;
+      }
+      return body;
+    },
+
+    async submitForm() {
+      const body = this.collectForm();
+      if (!body.name) { showToast("请填写名称", "error"); return; }
+      if (!body.cron) { showToast("请填写 cron", "error"); return; }
+      if (body.queries.length === 0) { showToast("至少需要 1 条查询", "error"); return; }
+      if (body.kind === "alert") {
+        if (body.queries.length !== 1) { showToast("告警任务只允许 1 条查询", "error"); return; }
+        if (body.alert.type === "threshold" && !Number.isFinite(body.alert.threshold)) {
+          showToast("阈值告警需要填写数值阈值", "error");
+          return;
+        }
+      }
+
+      const editingId = this.editingId;
+      try {
+        if (editingId) {
+          await api.fetch(`/scheduled-tasks/${encodeURIComponent(editingId)}`, {
+            method: "PATCH",
+            body: JSON.stringify(body),
+          });
+          showToast("任务已更新", "success");
+        } else {
+          await api.fetch("/scheduled-tasks", {
+            method: "POST",
+            body: JSON.stringify(body),
+          });
+          showToast("任务已创建", "success");
+        }
+        this.formVisible = false;
+        this.editingId = null;
+        await this.load();
+      } catch (err) {
+        showToast(err.message, "error", 5000);
+      }
+    },
+
+    async toggleTask(id, enable) {
+      try {
+        await api.fetch(`/scheduled-tasks/${encodeURIComponent(id)}/${enable ? "resume" : "pause"}`, {
+          method: "POST",
+        });
+        showToast(enable ? "任务已恢复" : "任务已暂停", "success");
+        await this.load();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    async runTask(id) {
+      if (this.running.has(id)) return;
+      this.running.add(id);
+      this.render();
+      try {
+        const res = await api.fetch(`/scheduled-tasks/${encodeURIComponent(id)}/run`, { method: "POST" });
+        const data = res.data || {};
+        if (data.kind === "alert") {
+          const parts = [data.ok ? "检查完成" : "检查失败"];
+          if (data.fired) parts.push("已触发");
+          else if (data.suppressed) parts.push(`已抑制（${data.suppressed}）`);
+          else parts.push("未触发");
+          if (data.value !== undefined && data.value !== null) parts.push(`值 ${data.value}`);
+          if (data.error) parts.push(data.error);
+          showToast(parts.join(" · "), data.ok ? "success" : "error", 6000);
+        } else {
+          showToast(
+            data.ok ? "运行完成" : `运行失败：${data.error || "未知错误"}`,
+            data.ok ? "success" : "error",
+            6000,
+          );
+        }
+      } catch (err) {
+        showToast(err.message, "error", 6000);
+      } finally {
+        this.running.delete(id);
+        await this.load();
+      }
+    },
+
+    async deleteTask(id) {
+      const task = this.tasks.find((item) => item.id === id);
+      const confirmed = await showConfirm(`将删除任务「${task?.name || id}」，该操作不可撤销。`, {
+        title: "删除任务",
+        confirmText: "删除",
+        detail: "已生成的历史报告文件不会被删除。",
+      });
+      if (!confirmed) return;
+      try {
+        await api.fetch(`/scheduled-tasks/${encodeURIComponent(id)}`, { method: "DELETE" });
+        showToast("任务已删除", "success");
+        await this.load();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    /** 告警子 Tab（v0.22 R-7）：只显示 kind=alert 的任务 + 最近事件 */
     renderAlerts() {
       const panel = document.getElementById("alerts-panel");
       if (!panel) return;
-      panel.innerHTML = buildGuideEmptyStateHtml(
-        "bell",
-        "告警尚未接入",
-        "规划中的三类检测：指标阈值越界、查询返回空结果（数据断流）、SQL 执行失败。会复用定时任务的运行内核，目前请先用定时报告 + 人工复核的方式盯盘。",
-        ""
-      );
+      const alerts = this.tasks.filter((task) => task.kind === "alert");
+      if (alerts.length === 0) {
+        panel.innerHTML = buildGuideEmptyStateHtml(
+          "bell",
+          "暂无告警任务",
+          "在「定时任务」里新建一个类型为「异常告警」的任务：指标阈值越界、查询返回空结果（数据断流）或 SQL 执行失败时记录事件。",
+          '<button class="btn btn-sm" onclick="Dashboard.switchSubTab(\'automation\',\'schedules\');AutomationModule.openForm()">新建告警</button>'
+        );
+        return;
+      }
+      const cards = alerts.map((task) => this.renderCard(task)).join("");
+      panel.innerHTML = `<p class="panel-note">告警事件保存在 <code>alerts/events.jsonl</code>；触发与否取决于最小间隔、静默期与有效期设置。</p>
+        <div class="task-list">${cards}</div>`;
     },
 
     copyToolHint() {
       copyToClipboard("schedule_report");
     },
-
-    copyTaskHint(taskId) {
-      copyToClipboard(`schedule_report(action="run_now", task_id="${taskId}")`);
-    },
   };
+
+  window.AutomationModule = AutomationModule;
 
   /** 从路径取文件名（用于展示产物名，不暴露完整本地路径） */
   function basenameLike(p) {
@@ -3523,6 +3884,301 @@
   window.MetricsModule = MetricsModule;
   window.ChartsModule = ChartsModule;
   window.MaterializationsModule = MaterializationsModule;
+
+  // ========================================================================
+  // Module: 查询 Tab（v0.23 W-2）
+  // 只读 SQL Runner（POST /api/sql/run）→ 结果分页/复制/导出 CSV →
+  // 存为已验证口径（POST /api/verified-queries）或固定到看板（POST /api/dashboard/cards）。
+  // ========================================================================
+
+  const QUERY_DRAFT_KEY = "dashboard-query-draft";
+  const QUERY_PAGE_SIZE = 50;
+
+  const QueryModule = {
+    result: null,
+    page: 1,
+    lastSql: "",
+    inited: false,
+
+    init() {
+      if (this.inited) return;
+      this.inited = true;
+
+      const input = document.getElementById("query-input");
+      const gutter = document.getElementById("query-gutter");
+      const runBtn = document.getElementById("query-run-btn");
+      const clearBtn = document.getElementById("query-clear-btn");
+      const panel = document.getElementById("query-result-panel");
+      if (!input || !gutter || !runBtn || !panel) return;
+
+      const syncGutter = () => {
+        const lines = input.value.split("\n").length;
+        let text = "";
+        for (let i = 1; i <= lines; i++) text += (i === 1 ? "" : "\n") + i;
+        gutter.textContent = text;
+        gutter.scrollTop = input.scrollTop;
+      };
+
+      try {
+        const draft = localStorage.getItem(QUERY_DRAFT_KEY);
+        if (draft) input.value = draft;
+      } catch { /* localStorage 不可用时忽略 */ }
+
+      input.addEventListener("input", () => {
+        syncGutter();
+        try { localStorage.setItem(QUERY_DRAFT_KEY, input.value); } catch { /* 忽略 */ }
+      });
+      input.addEventListener("scroll", () => { gutter.scrollTop = input.scrollTop; });
+      input.addEventListener("keydown", (event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+          event.preventDefault();
+          this.run();
+        }
+      });
+
+      runBtn.addEventListener("click", () => this.run());
+      clearBtn?.addEventListener("click", () => {
+        input.value = "";
+        syncGutter();
+        try { localStorage.removeItem(QUERY_DRAFT_KEY); } catch { /* 忽略 */ }
+        this.result = null;
+        this.renderEmpty("输入只读 SQL 后按 Ctrl / Cmd + Enter 运行。");
+        const status = document.getElementById("query-status");
+        if (status) status.textContent = "";
+      });
+
+      panel.addEventListener("click", (event) => {
+        const target = event.target.closest("[data-query-action]");
+        if (!target) return;
+        const action = target.getAttribute("data-query-action");
+        if (action === "prev") this.changePage(-1);
+        else if (action === "next") this.changePage(1);
+        else if (action === "copy") this.copyAll();
+        else if (action === "csv") this.exportCsv();
+        else if (action === "verified") this.saveVerified();
+        else if (action === "pin") this.pinToBoard();
+      });
+
+      syncGutter();
+    },
+
+    currentSql() {
+      const input = document.getElementById("query-input");
+      return (input?.value || "").trim();
+    },
+
+    async run() {
+      const sql = this.currentSql();
+      const status = document.getElementById("query-status");
+      if (!sql) {
+        showToast("请输入 SQL", "info");
+        return;
+      }
+
+      const runBtn = document.getElementById("query-run-btn");
+      if (runBtn) runBtn.disabled = true;
+      if (status) status.textContent = "运行中…";
+      try {
+        const res = await api.fetch("/sql/run", {
+          method: "POST",
+          body: JSON.stringify({ sql }),
+        });
+        this.result = res.data;
+        this.lastSql = sql;
+        this.page = 1;
+        this.renderResult();
+        if (status) {
+          status.textContent =
+            `完成：${res.data.rowCount} 行 · ${res.data.durationMs} ms` +
+            (res.data.truncated ? " · 已达行数上限，结果被截断" : "");
+        }
+      } catch (err) {
+        this.result = null;
+        this.renderEmpty(`运行失败：${err.message}`, true);
+        if (status) status.textContent = "失败";
+      } finally {
+        if (runBtn) runBtn.disabled = false;
+      }
+    },
+
+    renderEmpty(message, isError = false) {
+      const panel = document.getElementById("query-result-panel");
+      if (!panel) return;
+      panel.innerHTML = `<p class="empty-state${isError ? " query-error-text" : ""}">${escapeHtml(message)}</p>`;
+    },
+
+    renderResult() {
+      const panel = document.getElementById("query-result-panel");
+      const result = this.result;
+      if (!panel || !result) return;
+
+      const totalPages = Math.max(1, Math.ceil(result.rowCount / QUERY_PAGE_SIZE));
+      const page = Math.min(this.page, totalPages);
+      this.page = page;
+      const start = (page - 1) * QUERY_PAGE_SIZE;
+      const rows = result.rows.slice(start, start + QUERY_PAGE_SIZE);
+
+      const header = result.columns
+        .map((column) => `<th>${escapeHtml(column.name)}<span class="query-col-type">${escapeHtml(column.type || "")}</span></th>`)
+        .join("");
+      const body = rows
+        .map((row) => `<tr>${row.map((value) => `<td>${this.formatCell(value)}</td>`).join("")}</tr>`)
+        .join("");
+
+      const pagination = totalPages > 1
+        ? `<div class="query-pagination">
+            <button class="btn btn-sm btn-ghost" data-query-action="prev" ${page <= 1 ? "disabled" : ""}>上一页</button>
+            <span class="num">第 ${page} / ${totalPages} 页</span>
+            <button class="btn btn-sm btn-ghost" data-query-action="next" ${page >= totalPages ? "disabled" : ""}>下一页</button>
+          </div>`
+        : "";
+
+      panel.innerHTML = `
+        <div class="query-result-head">
+          <span class="charts-count">共 <span class="num">${result.rowCount.toLocaleString()}</span> 行 · <span class="num">${result.columns.length}</span> 列${result.truncated ? " · 已截断" : ""}</span>
+          <div class="query-result-actions">
+            <button class="btn btn-sm btn-ghost" data-query-action="copy" type="button">复制</button>
+            <button class="btn btn-sm btn-ghost" data-query-action="csv" type="button">导出 CSV</button>
+            <button class="btn btn-sm btn-ghost" data-query-action="verified" type="button">存为口径</button>
+            <button class="btn btn-sm btn-ghost" data-query-action="pin" type="button">固定到看板</button>
+          </div>
+        </div>
+        <div class="table-container query-table-wrap">
+          <table class="data-table">
+            <thead><tr>${header}</tr></thead>
+            <tbody>${body}</tbody>
+          </table>
+        </div>
+        ${pagination}`;
+    },
+
+    formatCell(value) {
+      if (value === null || value === undefined) return '<span class="cell-null">NULL</span>';
+      if (typeof value === "object") return escapeHtml(JSON.stringify(value));
+      return escapeHtml(String(value));
+    },
+
+    changePage(delta) {
+      if (!this.result) return;
+      const totalPages = Math.max(1, Math.ceil(this.result.rowCount / QUERY_PAGE_SIZE));
+      const next = this.page + delta;
+      if (next < 1 || next > totalPages) return;
+      this.page = next;
+      this.renderResult();
+    },
+
+    toTsv() {
+      if (!this.result) return "";
+      const lines = [this.result.columns.map((column) => column.name).join("\t")];
+      for (const row of this.result.rows) {
+        lines.push(row.map((value) => (value === null || value === undefined ? "" : String(value))).join("\t"));
+      }
+      return lines.join("\n");
+    },
+
+    copyAll() {
+      if (!this.result) return;
+      copyToClipboard(this.toTsv());
+    },
+
+    exportCsv() {
+      if (!this.result) return;
+      const quote = (value) => `"${String(value === null || value === undefined ? "" : value).replace(/"/g, '""')}"`;
+      const lines = [this.result.columns.map((column) => quote(column.name)).join(",")];
+      for (const row of this.result.rows) lines.push(row.map(quote).join(","));
+      // BOM 让 Excel 正确识别 UTF-8
+      const blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `query_${Date.now()}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      showToast("已导出 CSV", "success");
+    },
+
+    defaultQuestion() {
+      const sql = this.lastSql || this.currentSql();
+      const comment = sql.split("\n").find((line) => line.trim().startsWith("--"));
+      if (comment) return comment.replace(/^\s*--\s*/, "").trim().slice(0, 120);
+      const tables = Array.from(sql.matchAll(/(?:from|join)\s+("?[\w.]+"?)/gi))
+        .map((match) => match[1].replace(/"/g, ""));
+      const unique = [...new Set(tables)].slice(0, 3);
+      return unique.length > 0 ? `查询 ${unique.join("、")} 的口径` : "查询 Tab 口径";
+    },
+
+    async saveVerified() {
+      if (!this.result) return;
+      const question = await showPrompt("这条 SQL 对应的问法（后续同类问题会复用该口径）", this.defaultQuestion());
+      if (!question || !question.trim()) return;
+      try {
+        const res = await api.fetch("/verified-queries", {
+          method: "POST",
+          body: JSON.stringify({ question: question.trim(), sql: this.lastSql }),
+        });
+        showToast(
+          res.data?.updated ? "已更新已验证口径" : "已存入知识层（已验证口径）",
+          "success",
+        );
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    async pinToBoard() {
+      if (!this.result) return;
+      const title = await showPrompt("卡片标题", this.defaultQuestion());
+      if (!title || !title.trim()) return;
+
+      const columnNames = this.result.columns.map((column) => column.name);
+      let type = "table";
+      if (this.result.rowCount === 1 && columnNames.length === 1) {
+        type = "kpi";
+      } else {
+        const chosen = await showPrompt(
+          "卡片类型：table / kpi / bar / line / pie / scatter（默认 table）",
+          "table",
+        );
+        if (chosen === null) return;
+        const normalized = chosen.trim().toLowerCase();
+        const allowed = ["table", "kpi", "bar", "line", "pie", "scatter"];
+        if (!allowed.includes(normalized)) {
+          showToast(`不支持的卡片类型：${chosen}`, "error");
+          return;
+        }
+        type = normalized;
+      }
+
+      const body = { title: title.trim(), type, sql: this.lastSql, rationale: "从查询 Tab 固定" };
+      if (["bar", "line", "pie", "scatter"].includes(type)) {
+        const x = await showPrompt("维度/时间列（x 轴）", columnNames[0] || "");
+        if (x === null) return;
+        const y = await showPrompt("指标列（y 轴）", columnNames[1] || columnNames[0] || "");
+        if (y === null) return;
+        body.x = x.trim();
+        body.y = y.trim();
+      } else if (type === "kpi" && columnNames.length > 1) {
+        const y = await showPrompt("指标列", columnNames[0] || "");
+        if (y === null) return;
+        body.y = y.trim();
+      }
+
+      try {
+        await api.fetch("/dashboard/cards", { method: "POST", body: JSON.stringify(body) });
+        showToast("已固定到看板", "success");
+      } catch (err) {
+        if (err.code === "DASHBOARD_NOT_FOUND") {
+          showToast("看板尚未生成：先在看板页点「重新生成」，再回来固定", "error", 5000);
+          return;
+        }
+        showToast(err.message, "error", 5000);
+      }
+    },
+  };
+
+  window.QueryModule = QueryModule;
   // v0.17: 概览 / 自动化（子 Tab 与复制按钮依赖 window 全局）
   window.OverviewModule = OverviewModule;
   window.AutomationModule = AutomationModule;
@@ -3625,6 +4281,7 @@
 
     streaming: false,
     leaseHolder: null,
+    connectionState: "connecting",
     contextPercent: null,
     queueTotal: 0,
     modelLabel: "",
@@ -3670,14 +4327,23 @@
     connect() {
       if (this.es) return;
       this.es = new EventSource(`${API_BASE}/chat/stream?clientId=${encodeURIComponent(this.clientId)}`);
+      this.es.onopen = () => {
+        this.connectionState = "connected";
+        this.updateStatus();
+      };
       this.es.onmessage = (event) => {
+        this.connectionState = "connected";
         try {
           this.handleEvent(JSON.parse(event.data));
         } catch (err) {
           console.warn("[Chat] 事件解析失败:", err.message);
         }
       };
-      this.es.onerror = () => { /* EventSource 自动重连；服务端按 Last-Event-ID 续传 */ };
+      this.es.onerror = () => {
+        // EventSource 自动重连；给用户可见状态，不要只停在“正在连接…”
+        this.connectionState = "reconnecting";
+        this.updateStatus();
+      };
     },
 
     bindInteractions() {
@@ -3923,13 +4589,22 @@
           ? `<pre class="chat-pre">${escapeHtml(JSON.stringify(tool.args, null, 2))}</pre>`
           : "";
         const result = tool.resultText ? `<pre class="chat-pre">${escapeHtml(tool.resultText)}</pre>` : "";
+        const toolImages = (tool.images || []).map((attachment, index) => {
+          const src = attachment.id
+            ? `${API_BASE}/chat/attachment/${encodeURIComponent(attachment.id)}`
+            : "";
+          return src
+            ? `<a class="chat-thumb-link" href="${escapeHtml(src)}" target="_blank" rel="noopener noreferrer"><img class="chat-thumb chat-thumb-tool" src="${escapeHtml(src)}" alt="工具图片 ${index + 1}" title="${escapeHtml(attachment.name || "点击放大")}"></a>`
+            : "";
+        }).join("");
+        const imagesBlock = toolImages ? `<div class="chat-thumbs">${toolImages}</div>` : "";
         return `<div class="chat-msg chat-msg-tool" data-id="${id}">
           <details class="chat-tool">
             <summary>
               <span class="chat-tool-name">${escapeHtml(tool.name || "工具")}</span>
               <span class="chat-tool-status ${statusClass}">${status}</span>
             </summary>
-            ${args}${result}
+            ${args}${result}${imagesBlock}
           </details>
         </div>`;
       }
@@ -3994,9 +4669,25 @@
     // ---------------------------------------------------------------- 状态 / 输入区
 
     isWritable() {
-      // 必须等 SSE 建连后服务端把租约记到自己名下（snapshot/state 里 leaseHolder === clientId），
-      // 否则新标签页会在建连前抢在服务端 claim 之前发送，被 409 LEASE_REQUIRED 拒绝
+      // v0.23 W-4：租约只能通过「接管编辑」显式获取，SSE 连接不再自动抢占
       return !!this.leaseHolder && this.leaseHolder === this.clientId;
+    },
+
+    async takeoverLease() {
+      try {
+        const res = await api.fetch("/chat/lease", {
+          method: "POST",
+          body: JSON.stringify({ clientId: this.clientId }),
+        });
+        this.leaseHolder = (res.data && res.data.leaseHolder) || null;
+        this.updateComposer();
+        showToast(
+          this.isWritable() ? "已接管编辑" : "接管失败：请刷新后重试",
+          this.isWritable() ? "info" : "error",
+        );
+      } catch (err) {
+        showToast(err.message, "error");
+      }
     },
 
     updateStatus() {
@@ -4004,6 +4695,7 @@
       const parts = [];
       if (this.modelLabel) parts.push(this.modelLabel);
       if (typeof this.contextPercent === "number") parts.push(`上下文 ${this.contextPercent}%`);
+      if (this.connectionState === "reconnecting") parts.push("连接断开，正在重连…");
       if (this.streaming) parts.push("执行中…");
       else if (this.queueTotal > 0) parts.push(`队列 ${this.queueTotal}`);
       if (el) el.textContent = parts.join(" · ");
@@ -4022,18 +4714,19 @@
       if (composer) composer.hidden = !this.available;
 
       const leaseHint = document.getElementById("chat-lease-hint");
+      const leaseBtn = document.getElementById("chat-lease-btn");
       if (leaseHint) {
-        if (!this.available) {
+        if (!this.available || writable) {
           leaseHint.hidden = true;
-        } else if (this.leaseHolder && this.leaseHolder !== this.clientId) {
-          leaseHint.hidden = false;
-          leaseHint.textContent = "另一个标签页正在编辑";
-        } else if (!this.leaseHolder) {
-          leaseHint.hidden = false;
-          leaseHint.textContent = "正在连接…";
         } else {
-          leaseHint.hidden = true;
+          leaseHint.hidden = false;
+          leaseHint.textContent = this.leaseHolder
+            ? "另一个标签页正在编辑"
+            : "只读（未接管编辑）";
         }
+      }
+      if (leaseBtn) {
+        leaseBtn.hidden = !(this.available && !writable);
       }
 
       const sendBtn = document.getElementById("chat-send-btn");

@@ -18,9 +18,11 @@ import { writeTokenGuard } from "../middleware/write-token.js";
 import { ProjectRegistry, makeProjectId, type ProjectKind, type ProjectSource } from "../services/project-registry.js";
 import { ConnectionConfigStore, passwordStorageEnabled } from "../services/connection-config-store.js";
 import type { ProjectEnginePool } from "../services/project-scope.js";
+import { withProjectEngine } from "../services/project-scope.js";
 import { sanitizeMessage } from "../middleware/error-handler.js";
 import { resolveRealPath } from "../../security.js";
 import type { DuckDBEngine } from "../../engine/duckdb.js";
+import { DASHBOARD_QUERY_TIMEOUT_MS } from "../config.js";
 
 export interface ProjectRouterDeps {
   registry: ProjectRegistry;
@@ -96,15 +98,17 @@ export function createProjectsRouter(deps: ProjectRouterDeps): Router {
     // 资产计数（读 JSON，不需要 engine）
     const assets = countAssets(project.projectDir);
 
-    // 表数与连接状态需要 engine
-    const acquired = await pool.acquire(project);
+    // 表数与连接状态需要 engine；withProjectEngine 保证请求结束归还池引用
     let tableCount: number | null = null;
-    if (acquired.engine) {
-      try {
-        const tables = await acquired.engine.getTables();
-        tableCount = tables.length;
-      } catch { /* 降级 */ }
-    }
+    const acquired = await withProjectEngine(pool, project, async (acq) => {
+      if (acq.engine) {
+        try {
+          const tables = await acq.engine.getTables();
+          tableCount = tables.length;
+        } catch { /* 降级 */ }
+      }
+      return acq;
+    });
 
     res.json({
       data: {
@@ -135,22 +139,35 @@ export function createProjectsRouter(deps: ProjectRouterDeps): Router {
       return;
     }
 
-    const acquired = await pool.acquire(project);
-    if (!acquired.engine) {
-      res.status(503).json({
-        error: {
-          code: "PROJECT_ENGINE_UNAVAILABLE",
-          message: acquired.degradedMessage ?? "该项目数据库暂不可用",
-          degraded: acquired.degraded,
-        },
-        meta: { requestId: randomUUID() },
-      });
-      return;
-    }
-
+    // v0.21 P0-2：结构树读路径必须在 finally 归还池引用，否则 engine 永不关闭
     try {
-      const schemas = await buildStructure(acquired.engine, project.id === activeProjectId);
-      res.json({ data: { schemas }, meta: { requestId: randomUUID() } });
+      const outcome = await withProjectEngine(pool, project, async (acquired) => {
+        if (!acquired.engine) {
+          return {
+            ok: false as const,
+            degraded: acquired.degraded,
+            degradedMessage: acquired.degradedMessage,
+          };
+        }
+        return {
+          ok: true as const,
+          schemas: await buildStructure(acquired.engine, project.id === activeProjectId),
+        };
+      });
+
+      if (!outcome.ok) {
+        res.status(503).json({
+          error: {
+            code: "PROJECT_ENGINE_UNAVAILABLE",
+            message: outcome.degradedMessage ?? "该项目数据库暂不可用",
+            degraded: outcome.degraded,
+          },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+
+      res.json({ data: { schemas: outcome.schemas }, meta: { requestId: randomUUID() } });
     } catch (err) {
       res.status(500).json({
         error: { code: "PROJECT_STRUCTURE_ERROR", message: errMsg(err, "获取结构失败") },
@@ -284,7 +301,7 @@ async function buildStructure(engine: DuckDBEngine, isActive: boolean): Promise<
   // 0. 当前连接自身的库名（DuckDB 用文件名作 database_name，不是 'main'）
   let ownDatabase = "main";
   try {
-    const own = await engine.query("SELECT current_database()");
+    const own = await engine.query("SELECT current_database()", DASHBOARD_QUERY_TIMEOUT_MS);
     ownDatabase = String(own.rows[0]?.[0] ?? "main");
   } catch { /* 降级用 main */ }
 
@@ -292,7 +309,8 @@ async function buildStructure(engine: DuckDBEngine, isActive: boolean): Promise<
   const dbRow = await engine.query(
     `SELECT database_name, type FROM duckdb_databases() ` +
     `WHERE NOT internal AND database_name <> 'system' AND database_name <> 'temp' ` +
-    `ORDER BY database_name`
+    `ORDER BY database_name`,
+    DASHBOARD_QUERY_TIMEOUT_MS,
   );
   const databases = dbRow.rows.map((r) => ({
     schema: String(r[0]),
@@ -309,7 +327,8 @@ async function buildStructure(engine: DuckDBEngine, isActive: boolean): Promise<
       const t = await engine.query(
         `SELECT table_name FROM information_schema.tables ` +
         `WHERE table_catalog = '${escaped}' AND table_schema NOT IN ('information_schema','pg_catalog') ` +
-        `ORDER BY table_name`
+        `ORDER BY table_name`,
+        DASHBOARD_QUERY_TIMEOUT_MS,
       );
       tableNames = t.rows.map((r) => String(r[0]));
     } catch {
@@ -327,7 +346,8 @@ async function buildStructure(engine: DuckDBEngine, isActive: boolean): Promise<
         const cols = await engine.query(
           `SELECT column_name, data_type FROM information_schema.columns ` +
           `WHERE table_catalog = '${escaped}' AND table_name = '${name.replace(/'/g, "''")}' ` +
-          `ORDER BY ordinal_position`
+          `ORDER BY ordinal_position`,
+          DASHBOARD_QUERY_TIMEOUT_MS,
         );
         columns = cols.rows.map((r) => ({ name: String(r[0]), type: String(r[1]) }));
         columnCount = columns.length;
@@ -338,7 +358,7 @@ async function buildStructure(engine: DuckDBEngine, isActive: boolean): Promise<
         counted++;
         try {
           const ref = kind === "local" ? `"${name.replace(/"/g, '""')}"` : `"${db.schema.replace(/"/g, '""')}"."${name.replace(/"/g, '""')}"`;
-          const c = await engine.query(`SELECT COUNT(*) FROM ${ref}`);
+          const c = await engine.query(`SELECT COUNT(*) FROM ${ref}`, DASHBOARD_QUERY_TIMEOUT_MS);
           rowCount = Number(c.rows[0]?.[0] ?? -1);
         } catch { /* 降级 */ }
       }

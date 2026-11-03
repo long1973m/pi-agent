@@ -21,6 +21,16 @@ import type { ToolContext, ToolRegisterParams } from "./tool-context.js";
 import { PythonStatelessEngine, type ChartConfig } from "../engine/python-stateless.js";
 import { generateEChartsHtml } from "../utils/echarts-template.js";
 import { withPythonInstallHint } from "../utils/env-check.js";
+import { extractSqlTableNames } from "../hooks/l2-injection.js";
+import { computeVerifiedFingerprint } from "../hooks/verified-queries.js";
+import { listDefaultCalibers } from "../metrics/default-calibers.js";
+import {
+  resolveAnalysisContext,
+  runDeterministicChecks,
+  ProvenanceStore,
+  isTrustPipelineEnabled,
+  CALIBER_KIND_LABELS,
+} from "../trust/index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -55,6 +65,11 @@ const VisualizeParams = Type.Object({
   interactive: Type.Optional(Type.Boolean({
     description: "如果为 true，生成交互式 HTML 图表（ECharts），支持缩放、悬停、导出。默认 false（生成 PNG）",
   })),
+  user_intent: Type.Optional(Type.String({
+    description:
+      "用户原始问题（可选）。用于命中已验证/默认口径，保证图表与对话里的数一致；" +
+      "不传时回退用 title 或 SQL 文本做口径匹配。",
+  })),
 });
 
 export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition {
@@ -81,6 +96,7 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
         output_path?: string;
         options?: Record<string, unknown>;
         interactive?: boolean;
+        user_intent?: string;
       },
       signal: AbortSignal | undefined,
       onUpdate: ((partialResult: AgentToolResult<unknown>) => void) | undefined,
@@ -97,13 +113,78 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
       const engine = rt.engine;
       const security = rt.security;
       const config = rt.config;
+      const startedAt = Date.now();
+
+      // ======================================================================
+      // 0. v0.21 Trust Pipeline：图表与 query_data 共用口径解析
+      // ======================================================================
+
+      const trustEnabled = isTrustPipelineEnabled();
+      let trust: Awaited<ReturnType<typeof resolveAnalysisContext>> | null = null;
+      let executedSql = args.sql.trim();
+      let caliberLine = "";
+      if (trustEnabled) {
+        try {
+          const dictionary =
+            typeof rt.dataDictionary?.getAllDictionaries === "function"
+              ? new Map(rt.dataDictionary.getAllDictionaries().map((e) => [e.tableName, e]))
+              : undefined;
+          trust = await resolveAnalysisContext(
+            {
+              intent: args.user_intent ?? args.title ?? args.sql,
+              sql: args.sql,
+              tables: extractSqlTableNames(args.sql),
+              executedBy: "visualize",
+            },
+            {
+              verifiedQueries: rt.verifiedQueries ?? null,
+              defaultCalibers: listDefaultCalibers(config.projectConfigDir),
+              dictionary,
+              computeFingerprint: (datasets) =>
+                computeVerifiedFingerprint((t) => engine.getSchema(t), datasets),
+            },
+          );
+          executedSql = trust.sql.trim();
+          const primary = trust.calibers[0];
+          if (primary) {
+            caliberLine = `Caliber: ${CALIBER_KIND_LABELS[primary.kind]}` +
+              (primary.name ? `（${primary.name}）` : "");
+          }
+        } catch {
+          trust = null;
+        }
+      }
+
+      let provenanceId: string | undefined;
+      const recordProvenance = async (rowCount: number): Promise<void> => {
+        if (!trustEnabled || !trust) return;
+        try {
+          const checks = await runDeterministicChecks({ context: trust });
+          const prov = new ProvenanceStore(config.projectConfigDir).record({
+            executedBy: "visualize",
+            intent: trust.input.intent,
+            sql: executedSql,
+            tables: trust.tables,
+            datasetFingerprint:
+              typeof rt.queryMemory?.getCurrentDatasetFingerprint === "function"
+                ? rt.queryMemory.getCurrentDatasetFingerprint() || undefined
+                : undefined,
+            calibers: trust.calibers,
+            checks,
+            rowCount,
+            durationMs: Date.now() - startedAt,
+          });
+          provenanceId = prov.id;
+        } catch {
+          // provenance 是审计增强，写入失败不影响图表
+        }
+      };
 
       // ======================================================================
       // 1. SQL 安全检查（仅允许 SELECT）
       // ======================================================================
 
-      const normalizedSql = args.sql.trim();
-      const sqlCheck = security.checkSql(normalizedSql);
+      const sqlCheck = security.checkSql(executedSql);
 
       if (sqlCheck.action === "block") {
         return {
@@ -112,7 +193,7 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
         };
       }
 
-      if (!security.isReadOnly(normalizedSql)) {
+      if (!security.isReadOnly(executedSql)) {
         return {
           content: [{ type: "text", text: "Error: visualize only supports read-only SELECT queries." }],
           details: { toolName: "visualize", error: "non_select_sql" },
@@ -125,14 +206,14 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
 
       const maxRows = config.visualizeMaxRows ?? 5000;
       const strategy = config.samplingStrategy ?? "random";
-      let effectiveSql = normalizedSql;
+      let effectiveSql = executedSql;
       let samplingInfo = "";
       let totalRowCount = 0;
       let sampled = false;
 
       try {
         // 先 COUNT 总行数
-        const countSql = `SELECT COUNT(*) FROM (${normalizedSql}) AS _viz_count`;
+        const countSql = `SELECT COUNT(*) FROM (${executedSql}) AS _viz_count`;
         const countResult = await engine.query(countSql);
         totalRowCount = Number(countResult.rows[0]?.[0] ?? 0);
 
@@ -140,11 +221,11 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
           sampled = true;
           if (strategy === "random") {
             // DuckDB USING SAMPLE 语法：随机采样
-            effectiveSql = `SELECT * FROM (${normalizedSql}) AS _viz_sample USING SAMPLE ${maxRows}`;
+            effectiveSql = `SELECT * FROM (${executedSql}) AS _viz_sample USING SAMPLE ${maxRows}`;
             samplingInfo = `\n⚠️ Sampling applied: random sampling ${maxRows} rows from ${totalRowCount} total rows.`;
           } else {
             // limit 策略：直接截断
-            effectiveSql = `${normalizedSql} LIMIT ${maxRows}`;
+            effectiveSql = `${executedSql} LIMIT ${maxRows}`;
             samplingInfo = `\n⚠️ Sampling applied: LIMIT ${maxRows} rows from ${totalRowCount} total rows (truncation).`;
           }
         }
@@ -242,6 +323,8 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
             };
           }
 
+          await recordProvenance(actualRowCount);
+          const provenanceLine = provenanceId ? `\n🔍 provenance: ${provenanceId}` : "";
           const successMsg =
             `Interactive chart generated successfully.\n` +
             `Type: ${args.chart_type} (interactive)\n` +
@@ -250,7 +333,9 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
             (totalRowCount > 0 ? ` / Total: ${totalRowCount}` : "") +
             samplingInfo + "\n" +
             `Columns used: ${availableColumns.join(", ")}\n` +
-            `Open the HTML file in a browser for interactive features (zoom, hover, export).`;
+            (caliberLine ? `${caliberLine}\n` : "") +
+            `Open the HTML file in a browser for interactive features (zoom, hover, export).` +
+            provenanceLine;
 
           return {
             content: [{ type: "text", text: successMsg }],
@@ -266,6 +351,10 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
               samplingStrategy: sampled ? strategy : undefined,
               columns: availableColumns,
               csvPath,
+              provenanceId,
+              caliber: trust?.calibers[0]
+                ? { kind: trust.calibers[0].kind, name: trust.calibers[0].name }
+                : undefined,
             },
           };
         }
@@ -320,6 +409,8 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
           ? (chartResult.fileSizeBytes / 1024).toFixed(1)
           : "unknown";
 
+        await recordProvenance(actualRowCount);
+        const provenanceLine = provenanceId ? `\n🔍 provenance: ${provenanceId}` : "";
         const successMsg =
           `Chart generated successfully.\n` +
           `Type: ${chartResult.chartType}\n` +
@@ -328,7 +419,9 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
           `Data rows used: ${actualRowCount}` +
           (totalRowCount > 0 ? ` / Total: ${totalRowCount}` : "") +
           samplingInfo + "\n" +
-          `Columns used: ${(chartResult.columns ?? []).join(", ")}`;
+          `Columns used: ${(chartResult.columns ?? []).join(", ")}` +
+          (caliberLine ? `\n${caliberLine}` : "") +
+          provenanceLine;
 
         return {
           content: [{ type: "text", text: successMsg }],
@@ -344,6 +437,10 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
             columns: chartResult.columns,
             fileSizeBytes: chartResult.fileSizeBytes,
             csvPath,
+            provenanceId,
+            caliber: trust?.calibers[0]
+              ? { kind: trust.calibers[0].kind, name: trust.calibers[0].name }
+              : undefined,
           },
         };
 

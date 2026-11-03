@@ -168,32 +168,76 @@ export class ProjectRegistry {
         // 文件被删除/不可读 → 走下面的重新加载路径
       }
     }
-    if (!existsSync(this.filePath)) {
-      this.cache = { revision: 0, projects: [] };
-      this.cacheMtimeMs = 0;
+
+    const main = this.parseFile(this.filePath);
+    if (main.ok) {
+      this.cache = main.value;
+      try { this.cacheMtimeMs = statSync(this.filePath).mtimeMs; } catch { this.cacheMtimeMs = 0; }
       return this.cache;
     }
+
+    if (main.reason === "corrupt") {
+      this.isolate(this.filePath);
+    }
+
+    // 主文件缺失/损坏：尝试 .bak，避免一次写操作就用“空 + 当前项目”覆盖旧注册表
+    const bak = this.parseFile(`${this.filePath}.bak`);
+    if (bak.ok) {
+      try {
+        writeFileSync(this.filePath, JSON.stringify(bak.value, null, 2), "utf-8");
+        this.cacheMtimeMs = statSync(this.filePath).mtimeMs;
+      } catch {
+        this.cacheMtimeMs = 0;
+      }
+      this.cache = bak.value;
+      console.warn(`[ProjectRegistry] 已从备份恢复注册表: ${this.filePath}`);
+      return this.cache;
+    }
+
+    if (!bak.ok && bak.reason === "corrupt") {
+      this.isolate(`${this.filePath}.bak`);
+    }
+
+    this.cache = { revision: 0, projects: [] };
+    this.cacheMtimeMs = 0;
+    return this.cache;
+  }
+
+  private parseFile(
+    path: string,
+  ): { ok: true; value: RegistryFile } | { ok: false; reason: "missing" | "corrupt" } {
+    if (!existsSync(path)) return { ok: false, reason: "missing" };
     try {
-      const parsed = JSON.parse(readFileSync(this.filePath, "utf-8")) as unknown;
+      const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
       if (
         parsed && typeof parsed === "object" &&
         Array.isArray((parsed as RegistryFile).projects)
       ) {
         const f = parsed as RegistryFile;
-        this.cache = {
-          revision: typeof f.revision === "number" ? f.revision : 0,
-          projects: f.projects.filter(isValidRecord),
+        return {
+          ok: true,
+          value: {
+            revision: typeof f.revision === "number" ? f.revision : 0,
+            projects: f.projects.filter(isValidRecord),
+          },
         };
-      } else {
-        this.cache = { revision: 0, projects: [] };
       }
-      this.cacheMtimeMs = statSync(this.filePath).mtimeMs;
+      return { ok: false, reason: "corrupt" };
     } catch (err) {
-      console.warn(`[ProjectRegistry] 注册表解析失败，降级为空列表: ${this.filePath}`, err);
-      this.cache = { revision: 0, projects: [] };
-      this.cacheMtimeMs = 0;
+      console.warn(`[ProjectRegistry] 注册表解析失败: ${path}`, err);
+      return { ok: false, reason: "corrupt" };
     }
-    return this.cache;
+  }
+
+  /** 损坏文件隔离（重命名，不删除） */
+  private isolate(path: string): void {
+    try {
+      if (!existsSync(path)) return;
+      renameSync(path, `${path}.corrupt-${Date.now()}`);
+      console.warn(`[ProjectRegistry] 损坏的注册表已隔离: ${path}.corrupt-<ts>`);
+    } catch {
+      // 隔离失败不阻塞
+    }
   }
 
   private write(data: RegistryFile): void {
@@ -203,6 +247,10 @@ export class ProjectRegistry {
     const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
     try {
       writeFileSync(tmp, JSON.stringify(next, null, 2), "utf-8");
+      // 保留上一版，供损坏时恢复
+      if (existsSync(this.filePath)) {
+        renameSync(this.filePath, `${this.filePath}.bak`);
+      }
       renameSync(tmp, this.filePath);
       this.cache = next;
       try { this.cacheMtimeMs = statSync(this.filePath).mtimeMs; } catch { this.cacheMtimeMs = 0; }

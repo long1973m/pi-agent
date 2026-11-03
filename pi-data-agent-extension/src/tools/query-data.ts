@@ -10,17 +10,21 @@ import { Type } from "@sinclair/typebox";
 import type { ToolContext, ToolRegisterParams } from "./tool-context.js";
 import { formatQueryResult } from "./tool-context.js";
 import { executeWithRecovery, recoveryResultToToolResult } from "../error-recovery.js";
-import { resolveConfirmGate } from "../security.js";
 import { buildSemanticNoteFromRuntime, extractSqlTableNames } from "../hooks/l2-injection.js";
 import { computeVerifiedFingerprint } from "../hooks/verified-queries.js";
 import { normalizeSql } from "../utils/sql-normalizer.js";
 import {
   listDefaultCalibers,
-  matchDefaultCalibers,
   formatDefaultCaliberNote,
-  hasExplicitCaliberOverride,
   checkGranularity,
 } from "../metrics/default-calibers.js";
+import {
+  resolveAnalysisContext,
+  runDeterministicChecks,
+  ProvenanceStore,
+  isTrustPipelineEnabled,
+  type DeterministicCheck,
+} from "../trust/index.js";
 
 const QueryDataParams = Type.Object({
   sql: Type.String({
@@ -80,62 +84,95 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
         };
       }
 
-      // 0.5 v0.15 VQ-2: 已验证口径命中（知识层优先，spec §3.1）
-      // 命中 + 未漂移 + use_verified != off → 按已验证 SQL 执行（口径不漂移的确定性保证）；
-      // 漂移 → 不复用、提示过期；use_verified=off → 纠错等变更口径场景的逃生口。
-      let executedSql = args.sql;
+      // 0.5 v0.21 Trust Pipeline：统一口径解析（user > verified > default > dictionary > model）
+      // 语义与旧 query_data 保持一致：命中 + 未漂移 + use_verified != off → 执行已验证 SQL；
+      // 用户显式口径 / 漂移 / off → 不复用。任何来源失败都降级为模型口径，不阻断查询。
+      const tableNames = args.table_name ? [args.table_name] : extractSqlTableNames(args.sql);
+      let defaultCalibers: ReturnType<typeof listDefaultCalibers> = [];
+      try {
+        defaultCalibers = listDefaultCalibers(rt.config.projectConfigDir);
+      } catch {
+        defaultCalibers = [];
+      }
+      const dictionary = (() => {
+        try {
+          return new Map(rt.dataDictionary.getAllDictionaries().map((e) => [e.tableName, e]));
+        } catch {
+          return undefined;
+        }
+      })();
+
+      const trust = await resolveAnalysisContext(
+        { intent: args.user_intent, sql: args.sql, tables: tableNames, executedBy: "query_data" },
+        {
+          verifiedQueries: rt.verifiedQueries ?? null,
+          defaultCalibers,
+          dictionary,
+          computeFingerprint: rt.engine
+            ? (datasets) => computeVerifiedFingerprint((t) => rt.engine!.getSchema(t), datasets)
+            : undefined,
+          useVerified: args.use_verified !== "off",
+        },
+      );
+
+      let executedSql = trust.sql;
       let verifiedNote = "";
       let verifiedHit: Record<string, unknown> | null = null;
-      const vq = rt.verifiedQueries;
-      if (vq) {
-        try {
-          const tableNames = args.table_name ? [args.table_name] : extractSqlTableNames(args.sql);
-          const match = vq.findMatch({ question: args.user_intent, datasets: tableNames });
-          if (match) {
-            const entry = match.entry;
-            let fingerprintOk = true;
-            if (entry.schemaFingerprint !== null && rt.engine) {
-              const current = await computeVerifiedFingerprint((t) => rt.engine!.getSchema(t), entry.datasets);
-              fingerprintOk = current === null || current === entry.schemaFingerprint;
-            }
-            const badgeBase = `「${entry.question}」（${entry.id}｜${entry.verifiedAt} 由 ${entry.verifiedBy} 确认）`;
 
-            if (!fingerprintOk) {
-              verifiedNote = `⚠ 已验证口径命中但疑似过期：${badgeBase} 入库后表结构已变更，本次未复用。请复核后 verify_query(action=update) 刷新口径。\n\n`;
-              verifiedHit = { id: entry.id, question: entry.question, score: match.score, reused: false, drift: true };
-            } else if (args.use_verified === "off") {
-              verifiedNote = `ℹ️ 命中已验证口径 ${badgeBase}，本次 use_verified=off 未沿用（变更口径场景）。若口径已变更，请 verify_query(action=update) 更新。\n\n`;
-              verifiedHit = { id: entry.id, question: entry.question, score: match.score, reused: false, skipped: true };
-            } else {
-              vq.recordHit(entry.id);
-              const sameSql = normalizeSql(args.sql) === normalizeSql(entry.sql);
-              // 复用前过安全层（安全红线 3：命中资产不豁免检查）；
-              // 归一化相同也执行已验证 SQL 规范形式，保证逐字节口径稳定（spec §3.3）
-              const reuseCheck = rt.security.checkSql(entry.sql);
-              if (reuseCheck.action !== "block") {
-                executedSql = entry.sql;
-                verifiedNote = sameSql
-                  ? `✅ 已验证口径：${badgeBase}，命中 ${entry.hitCount} 次。\n\n`
-                  : `✅ 已验证口径：${badgeBase}，命中 ${entry.hitCount} 次。` +
-                    `本次提交 SQL 与已验证口径不一致，已按已验证口径 SQL 执行。` +
-                    `若用户本意是变更口径，请先 verify_query(action=update) 更新口径，或本次 query_data 传 use_verified:"off"。\n\n`;
-                verifiedHit = {
-                  id: entry.id,
-                  question: entry.question,
-                  score: match.score,
-                  reused: true,
-                  substituted: !sameSql,
-                };
-              } else {
-                verifiedNote = `⚠ 已验证口径 ${entry.id} 的 SQL 未通过安全检查（${reuseCheck.reason}），本次未复用。\n\n`;
-                verifiedHit = { id: entry.id, question: entry.question, score: match.score, reused: false };
-              }
-            }
+      if (trust.verifiedMatch) {
+        const entry = trust.verifiedMatch.entry;
+        const badgeBase = `「${entry.question}」（${entry.id}｜${entry.verifiedAt} 由 ${entry.verifiedBy} 确认）`;
+
+        if (trust.verifiedDecision === "drift") {
+          verifiedNote = `⚠ 已验证口径命中但疑似过期：${badgeBase} 入库后表结构已变更，本次未复用。请复核后 verify_query(action=update) 刷新口径。\n\n`;
+          verifiedHit = { id: entry.id, question: entry.question, score: trust.verifiedMatch.score, reused: false, drift: true };
+        } else if (trust.verifiedDecision === "skipped") {
+          verifiedNote = args.use_verified === "off"
+            ? `ℹ️ 命中已验证口径 ${badgeBase}，本次 use_verified=off 未沿用（变更口径场景）。若口径已变更，请 verify_query(action=update) 更新。\n\n`
+            : `ℹ️ 命中已验证口径 ${badgeBase}，用户已显式指定口径，本次未沿用。若口径已变更，请 verify_query(action=update) 更新。\n\n`;
+          verifiedHit = {
+            id: entry.id,
+            question: entry.question,
+            score: trust.verifiedMatch.score,
+            reused: false,
+            skipped: true,
+            reason: args.use_verified === "off" ? "use_verified_off" : "explicit_override",
+          };
+        } else if (trust.verifiedDecision === "reused") {
+          // 复用前过安全层（安全红线 3：命中资产不豁免检查）；
+          // 归一化相同也执行已验证 SQL 规范形式，保证逐字节口径稳定（spec §3.3）
+          const reuseCheck = rt.security.checkSql(entry.sql);
+          if (reuseCheck.action !== "block") {
+            rt.verifiedQueries?.recordHit(entry.id);
+            const sameSql = normalizeSql(args.sql) === normalizeSql(entry.sql);
+            executedSql = entry.sql;
+            verifiedNote = sameSql
+              ? `✅ 已验证口径：${badgeBase}，命中 ${entry.hitCount} 次。\n\n`
+              : `✅ 已验证口径：${badgeBase}，命中 ${entry.hitCount} 次。` +
+                `本次提交 SQL 与已验证口径不一致，已按已验证口径 SQL 执行。` +
+                `若用户本意是变更口径，请先 verify_query(action=update) 更新口径，或本次 query_data 传 use_verified:"off"。\n\n`;
+            verifiedHit = {
+              id: entry.id,
+              question: entry.question,
+              score: trust.verifiedMatch.score,
+              reused: true,
+              substituted: !sameSql,
+            };
+          } else {
+            executedSql = args.sql;
+            trust.verifiedDecision = "blocked";
+            trust.calibers = trust.calibers.map((c) =>
+              c.kind === "verified" ? { ...c, stale: true } : c,
+            );
+            verifiedNote = `⚠ 已验证口径 ${entry.id} 的 SQL 未通过安全检查（${reuseCheck.reason}），本次未复用。\n\n`;
+            verifiedHit = { id: entry.id, question: entry.question, score: trust.verifiedMatch.score, reused: false };
           }
-        } catch {
-          // 命中注入失败不阻断查询主流程
         }
       }
+
+      const trustEnabled = isTrustPipelineEnabled();
+      let provenanceId: string | undefined;
+      let deterministicChecks: DeterministicCheck[] = [];
 
       // 1. SQL 安全检查（对实际执行的 SQL）
       const sqlCheck = rt.security.checkSql(executedSql);
@@ -146,33 +183,26 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
         };
       }
 
-      // 2. 写操作确认门（fail-closed：无 UI 且未显式配置 autoConfirmWrite 时直接拒绝）
-      let autoConfirmedWrite = false;
-      if (sqlCheck.action === "confirm") {
-        const gate = resolveConfirmGate(sqlCheck.confirmMessage!, {
-          autoConfirmWrite: rt.config.autoConfirmWrite,
-          hasUi: Boolean(ctx.ui),
-        });
-        if (gate.action === "block") {
-          return {
-            content: [{ type: "text", text: `Security blocked: ${gate.reason}` }],
-            details: { toolName: "query_data", blocked: true, reason: gate.reason },
-          };
-        }
-        if (gate.action === "confirm") {
-          const confirmed = await ctx.ui.confirm("Query Data", gate.confirmMessage, { timeout: 30000 });
-          if (!confirmed) {
-            return {
-              content: [{ type: "text", text: "Operation cancelled by user." }],
-              details: { toolName: "query_data", cancelled: true },
-            };
-          }
-        } else {
-          autoConfirmedWrite = true;
-        }
+      // 2. v0.21 P0-6：强制只读。写操作统一走 transform_data，
+      //    query_data 不再承担“可确认的写通道”，避免模型把临时表/DDL 塞进分析查询。
+      if (!rt.security.isReadOnly(executedSql)) {
+        return {
+          content: [{
+            type: "text",
+            text:
+              "Security blocked: query_data is read-only. " +
+              "Use transform_data for INSERT/UPDATE/DELETE/DDL.",
+          }],
+          details: {
+            toolName: "query_data",
+            blocked: true,
+            reason: "write_sql_in_query_data",
+          },
+        };
       }
 
       // 3. 执行查询（带错误恢复）
+      const autoConfirmedWrite = false;
       const recovery = await executeWithRecovery(
         async () => {
           const result = await rt.engine!.executeQueryWithLimit(executedSql, rt.config.localQueryTimeoutMs);
@@ -263,41 +293,69 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
             }
           }
 
-          // 5.6 v0.16 DC-2/DC-3: 默认口径标注 + 粒度校验
+          // 5.6 v0.16 DC-2/DC-3: 默认口径标注 + 粒度校验（来自 Trust 解析结果）
           // 优先级链（D-4）：用户显式口径 > 已验证口径 > 默认口径 > 模型自定；
           // 命中已验证口径并复用时不叠加默认口径标注；粒度警示只提示不拦截
           let caliberNote = "";
           let granularityWarningText = "";
           let defaultCaliberHits: Array<{ id: string; name: string; granularity: string }> | undefined;
           let granularityWarning: string | undefined;
-          if (!verifiedHit?.reused) {
+          if (!verifiedHit?.reused && trust.defaultMatches.length > 0) {
             try {
-              const matched = matchDefaultCalibers(
-                args.user_intent,
-                executedSql,
-                listDefaultCalibers(rt.config.projectConfigDir)
-              );
-              if (matched.length > 0) {
-                defaultCaliberHits = matched.map((m) => ({
-                  id: m.id,
-                  name: m.name,
-                  granularity: m.granularity ?? "per-row",
-                }));
-                caliberNote = formatDefaultCaliberNote(matched, {
-                  userOverride: hasExplicitCaliberOverride(args.user_intent),
-                });
-                const warn = checkGranularity(matched[0], args.user_intent, executedSql);
-                if (warn) {
-                  granularityWarning = warn.message;
-                  granularityWarningText = `\n\n${warn.message}`;
-                }
+              const matched = trust.defaultMatches;
+              defaultCaliberHits = matched.map((m) => ({
+                id: m.id,
+                name: m.name,
+                granularity: m.granularity ?? "per-row",
+              }));
+              caliberNote = formatDefaultCaliberNote(matched, {
+                userOverride: trust.explicitOverride,
+              });
+              const warn = checkGranularity(matched[0], args.user_intent, executedSql);
+              if (warn) {
+                granularityWarning = warn.message;
+                granularityWarningText = `\n\n${warn.message}`;
               }
             } catch {
               // 默认口径标注是尽力而为的提示，失败不阻断查询
             }
           }
 
-          // 6. 组装不确定性警告文本
+          // 6. Trust Pipeline：确定性检查 + provenance（失败不影响查询结果）
+          if (trustEnabled) {
+            try {
+              deterministicChecks = await runDeterministicChecks({
+                context: trust,
+                result,
+                lookupMaxTime: async (table, column) => {
+                  const quotePart = (name: string) => `"${name.replace(/"/g, '""')}"`;
+                  const tableRef = table.split(".").map(quotePart).join(".");
+                  const r = await rt.engine!.query(
+                    `SELECT MAX(${quotePart(column)}) FROM ${tableRef}`,
+                    5_000,
+                  );
+                  const value = r.rows[0]?.[0];
+                  return value == null ? null : String(value);
+                },
+              });
+              const provenance = new ProvenanceStore(rt.config.projectConfigDir).record({
+                executedBy: "query_data",
+                intent: args.user_intent,
+                sql: executedSql,
+                tables: trust.tables,
+                datasetFingerprint: rt.queryMemory?.getCurrentDatasetFingerprint() || undefined,
+                calibers: trust.calibers,
+                checks: deterministicChecks,
+                rowCount: result.totalRowCount,
+                durationMs: result.executionTimeMs,
+              });
+              provenanceId = provenance.id;
+            } catch {
+              // provenance 是审计增强，写入失败不得让成功的查询变成失败
+            }
+          }
+
+          // 7. 组装不确定性警告文本
           let uncertaintyText = "";
           if (uncertaintyWarnings.length > 0) {
             uncertaintyText =
@@ -306,7 +364,9 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
               `\n\n建议：运行 describe_data("${args.table_name}") 确认字段含义后再分析。`;
           }
 
-          const resultText = verifiedNote + caliberNote + granularityWarningText + text + dictWarning + uncertaintyText;
+          const provenanceLine = provenanceId ? `\n\n🔍 provenance: ${provenanceId}` : "";
+          const resultText =
+            verifiedNote + caliberNote + granularityWarningText + text + dictWarning + uncertaintyText + provenanceLine;
           return {
             content: [{ type: "text", text: l2Note ? `${l2Note}\n\n${resultText}` : resultText }],
             details: {
@@ -331,6 +391,8 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
               dictWarningProvided: dictWarning.length > 0,
               uncertaintyWarnings: uncertaintyWarnings.length > 0 ? uncertaintyWarnings : undefined,
               involvedColumns: involvedColumns.length > 0 ? involvedColumns : undefined,
+              provenanceId,
+              deterministicChecks: deterministicChecks.length > 0 ? deterministicChecks : undefined,
             },
           };
         },

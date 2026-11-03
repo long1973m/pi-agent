@@ -21,6 +21,7 @@ import { DictionaryStore } from "../services/dictionary-store.js";
 import type { DashboardDependencies } from "../server.js";
 import { RevisionConflictError } from "../services/atomic-store.js";
 import { inferDictionary } from "../../dictionary/inference/infer-dictionary.js";
+import { isDictionaryColumnRole } from "../../dictionary/roles.js";
 import type { DictionaryInferenceMode } from "../../types.js";
 import type { InferenceResult } from "../../dictionary/inference/types.js";
 import { scopeOf, fallbackScope } from "../middleware/project-context.js";
@@ -105,8 +106,19 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
       return;
     }
 
-    const { description, notes, status, userMeaning } = req.body;
+    const { description, notes, status, userMeaning, role } = req.body;
     const expectedRevision = req.body.expectedRevision ?? -1;
+
+    if (role !== undefined && !isDictionaryColumnRole(role)) {
+      res.status(400).json({
+        error: {
+          code: "INVALID_ROLE",
+          message: "role 只允许 dimension / measure / time / entity_key / unknown",
+        },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
 
     try {
       const result = store.updateColumn(table, column, {
@@ -114,6 +126,7 @@ export function createDictionariesRouter(deps: DashboardDependencies): Router {
         userMeaning,
         notes,
         status,
+        role,
       }, expectedRevision);
 
       res.json({

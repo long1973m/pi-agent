@@ -64,6 +64,8 @@ export interface QueryResult {
   returnedRowCount: number;
   /** 是否被截断 */
   truncated: boolean;
+  /** v0.21 P0-4: 用户 SQL 自带 LIMIT，未做全表 COUNT（totalRowCount 仅为返回行数） */
+  limitApplied?: boolean;
   /** 截断时落盘的 CSV 路径 */
   csvPath?: string;
   /** 执行时间（毫秒） */
@@ -137,6 +139,12 @@ export interface ColumnSemantic {
   status: ColumnSemanticStatus;
   /** 确认/修正时间（ISO 8601） */
   confirmedAt?: string;
+  /** v0.22 R-1: 字段语义角色（用于归因/图表/粒度校验） */
+  role?: "dimension" | "measure" | "time" | "entity_key" | "unknown";
+  /** v0.22: 角色来源——推断值可被重算，用户值不可被覆盖 */
+  roleSource?: "inferred" | "user";
+  /** v0.22: 推断置信度（0-1，仅 roleSource=inferred 时有意义） */
+  roleConfidence?: number;
   /** 是否经过用户确认（向后兼容） */
   validated?: boolean;
   /** AI 建议别名列表 */
@@ -187,6 +195,8 @@ export interface DataDictionaryEntry {
   validatedAt?: string;
   /** Schema fingerprint: MD5 of DESCRIBE result (column names + types + row count) */
   schemaFingerprint?: string;
+  /** v0.21：写入 global 层时的来源项目目录（用于跨项目追溯与冲突排查） */
+  sourceProject?: string;
 }
 
 /** 数据字典（按表名索引） */

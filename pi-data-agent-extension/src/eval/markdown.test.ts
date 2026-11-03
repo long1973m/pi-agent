@@ -68,9 +68,28 @@ describe("renderMarkdownSafe — 受限语法", () => {
 
   it("代码块内容不被二次解析，且已转义", () => {
     const html = md.render("```sql\nselect * from t where x < 3\n```");
-    expect(html).toContain('<pre class="chat-pre"><code>');
+    expect(html).toContain('<pre class="chat-pre"><code class="language-sql">');
     expect(html).toContain("x &lt; 3");
     expect(html).not.toContain("<strong>");
+  });
+
+  it("GFM 表格渲染表头/单元格/对齐，单元格内容仍转义", () => {
+    const html = md.render(
+      [
+        "| 指标 | 金额 | 说明 |",
+        "| --- | ---: | :---: |",
+        "| 销售额 | 1234 | <script>alert(1)</script> |",
+        "| **订单数** | 56 | `orders` |",
+      ].join("\n"),
+    );
+    expect(html).toContain('<table class="chat-table">');
+    expect(html).toContain('<th class="align-left">指标</th>');
+    expect(html).toContain('<th class="align-right">金额</th>');
+    expect(html).toContain('<th class="align-center">说明</th>');
+    expect(html).toContain("<strong>订单数</strong>");
+    expect(html).toContain("<code>orders</code>");
+    expect(html).not.toContain("<script");
+    expect(html).toContain("&lt;script&gt;");
   });
 
   it("空输入返回空串", () => {

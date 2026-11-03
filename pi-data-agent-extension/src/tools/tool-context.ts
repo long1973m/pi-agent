@@ -56,6 +56,7 @@ export function formatQueryResult(result: {
   truncated: boolean;
   csvPath?: string;
   executionTimeMs?: number;
+  limitApplied?: boolean;
 }): string {
   const parts: string[] = [];
 
@@ -75,6 +76,7 @@ export function formatQueryResult(result: {
   const stats: string[] = [];
   stats.push(`Rows: ${result.returnedRowCount}${result.totalRowCount !== result.returnedRowCount ? ` / ${result.totalRowCount}` : ""}`);
   if (result.truncated) stats.push("TRUNCATED");
+  if (result.limitApplied) stats.push("LIMIT applied (total not counted)");
   if (result.csvPath) stats.push(`Full result: ${result.csvPath}`);
   if (result.executionTimeMs) stats.push(`${result.executionTimeMs}ms`);
 

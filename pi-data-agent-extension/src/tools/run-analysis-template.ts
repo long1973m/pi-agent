@@ -39,10 +39,42 @@ import {
   type AbTestParams,
 } from "../analysis/pm-templates.js";
 import { executeWithRecovery, recoveryResultToToolResult } from "../error-recovery.js";
+import {
+  validateAttributionDimensionParams,
+  buildDimensionAttributionSqls,
+  computeDimensionAttribution,
+  formatDimensionAttribution,
+  validateAttributionTwoFactorParams,
+  buildTwoFactorSqls,
+  computeTwoFactorAttribution,
+  formatTwoFactorAttribution,
+  validateAttributionLmdiParams,
+  buildLmdiSqls,
+  computeLmdiAttribution,
+  formatLmdiAttribution,
+} from "../analysis/attribution.js";
+import {
+  validatePeriodCompareParams,
+  buildPeriodCompareSqls,
+  buildMaxTimeSql,
+  computePeriodCompare,
+  computePartialPeriod,
+  comparableWindows,
+  formatPeriodCompare,
+} from "../analysis/period-compare.js";
+import { listDefaultCalibers } from "../metrics/default-calibers.js";
+import { computeVerifiedFingerprint } from "../hooks/verified-queries.js";
+import {
+  resolveAnalysisContext,
+  runDeterministicChecks,
+  ProvenanceStore,
+  isTrustPipelineEnabled,
+  type DeterministicCheck,
+} from "../trust/index.js";
 
 const RunAnalysisTemplateParams = Type.Object({
   template: Type.String({
-    description: "分析模板：funnel（状态漏斗）| cohort（留存分群）。ab_test 将在后续版本提供。",
+    description: "分析模板：funnel（状态漏斗）| cohort（留存分群）| ab_test（双比例检验）| attribution_dimension（维度贡献度归因）| attribution_two_factor（双因素拆解）| attribution_lmdi（LMDI）| period_compare（周期对比）。",
   }),
   table: Type.String({ description: "已登记的数据集表名（见 list_datasets；远程 attached 表需先物化或导入本地）" }),
   params: Type.Object({
@@ -68,6 +100,33 @@ const RunAnalysisTemplateParams = Type.Object({
     unit: Type.Optional(Type.String({ description: "ab_test：去重粒度列（如 user_id，同一 unit 多行只计一次）" })),
     segment_columns: Type.Optional(Type.Array(Type.String(), { description: "ab_test 可选：辛普森扫描维度列（0~3 个）" })),
     alpha: Type.Optional(Type.Number({ description: "ab_test 可选：显著性水平 0~1（默认 0.05）" })),
+    // attribution_dimension
+    metric_sql: Type.Optional(Type.String({
+      description: "attribution_dimension：聚合指标表达式（如 SUM(amount)），必须是聚合函数",
+    })),
+    dimension: Type.Optional(Type.String({ description: "attribution_dimension：分组维度列" })),
+    current_start: Type.Optional(Type.String({ description: "attribution_dimension：当前期开始 YYYY-MM-DD" })),
+    current_end: Type.Optional(Type.String({ description: "attribution_dimension：当前期结束 YYYY-MM-DD（含当日）" })),
+    previous_start: Type.Optional(Type.String({ description: "attribution_dimension：对比期开始 YYYY-MM-DD" })),
+    previous_end: Type.Optional(Type.String({ description: "attribution_dimension：对比期结束 YYYY-MM-DD（含当日）" })),
+    where: Type.Optional(Type.String({ description: "attribution_dimension：可选共享过滤条件（如 status <> 'cancelled'）" })),
+    top_n: Type.Optional(Type.Number({ description: "attribution_dimension：输出 Top N（1~100，默认 10）" })),
+    // attribution_two_factor
+    numerator_sql: Type.Optional(Type.String({ description: "attribution_two_factor：分子聚合表达式（如 COUNT(*)、SUM(orders)）" })),
+    denominator_sql: Type.Optional(Type.String({ description: "attribution_two_factor：分母聚合表达式（如 COUNT(DISTINCT visitor_id)）" })),
+    // attribution_lmdi
+    factors: Type.Optional(Type.Array(
+      Type.Object({
+        name: Type.String({ description: "因子名（如 用户数 / 客单价 / 频次）" }),
+        sql: Type.String({ description: "因子聚合表达式（必须 >0）" }),
+      }),
+      { description: "attribution_lmdi：1~6 个乘法因子" },
+    )),
+    // period_compare
+    comparison: Type.Optional(Type.Union([
+      Type.Literal("previous_period"),
+      Type.Literal("same_period_last_year"),
+    ], { description: "period_compare：previous_period（等长上一窗口）| same_period_last_year（去年同期）" })),
   }),
   user_intent: Type.String({
     description: "用户原始自然语言问题，必填。用于审计与解释口径。",
@@ -278,10 +337,27 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
         };
       }
 
-      const kind = args.template.trim().toLowerCase() as TemplateKind;
-      if (kind !== "funnel" && kind !== "cohort" && kind !== "ab_test") {
+      type ExtendedKind =
+        | "attribution_dimension"
+        | "attribution_two_factor"
+        | "attribution_lmdi"
+        | "period_compare";
+      const kind = args.template.trim().toLowerCase() as TemplateKind | ExtendedKind;
+      const validKinds = new Set([
+        "funnel",
+        "cohort",
+        "ab_test",
+        "attribution_dimension",
+        "attribution_two_factor",
+        "attribution_lmdi",
+        "period_compare",
+      ]);
+      if (!validKinds.has(kind)) {
         return {
-          content: [{ type: "text", text: `Error: 未知模板 "${args.template}"。可用模板：funnel、cohort、ab_test。` }],
+          content: [{
+            type: "text",
+            text: `Error: 未知模板 "${args.template}"。可用模板：funnel、cohort、ab_test、attribution_dimension、attribution_two_factor、attribution_lmdi、period_compare。`,
+          }],
           details: { toolName: "run_analysis_template", error: "unknown_template", template: args.template },
         };
       }
@@ -311,14 +387,26 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
       let validated:
         | ReturnType<typeof validateFunnelParams>
         | ReturnType<typeof validateCohortParams>
-        | ReturnType<typeof validateAbTestParams>;
+        | ReturnType<typeof validateAbTestParams>
+        | ReturnType<typeof validateAttributionDimensionParams>
+        | ReturnType<typeof validateAttributionTwoFactorParams>
+        | ReturnType<typeof validateAttributionLmdiParams>
+        | ReturnType<typeof validatePeriodCompareParams>;
       try {
         validated =
           kind === "funnel"
             ? validateFunnelParams(args.params)
             : kind === "cohort"
               ? validateCohortParams(args.params)
-              : validateAbTestParams(args.params);
+              : kind === "ab_test"
+                ? validateAbTestParams(args.params)
+                : kind === "attribution_dimension"
+                  ? validateAttributionDimensionParams(args.params)
+                  : kind === "attribution_two_factor"
+                    ? validateAttributionTwoFactorParams(args.params)
+                    : kind === "attribution_lmdi"
+                      ? validateAttributionLmdiParams(args.params)
+                      : validatePeriodCompareParams(args.params);
       } catch (err) {
         if (err instanceof TemplateParamError) {
           return {
@@ -332,6 +420,22 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
       const funnelParams = kind === "funnel" ? (validated as ReturnType<typeof validateFunnelParams>) : null;
       const cohortParams = kind === "cohort" ? (validated as ReturnType<typeof validateCohortParams>) : null;
       const abParams = kind === "ab_test" ? (validated as ReturnType<typeof validateAbTestParams>) : null;
+      const attributionParams =
+        kind === "attribution_dimension"
+          ? (validated as ReturnType<typeof validateAttributionDimensionParams>)
+          : null;
+      const twoFactorParams =
+        kind === "attribution_two_factor"
+          ? (validated as ReturnType<typeof validateAttributionTwoFactorParams>)
+          : null;
+      const lmdiParams =
+        kind === "attribution_lmdi"
+          ? (validated as ReturnType<typeof validateAttributionLmdiParams>)
+          : null;
+      const periodParams =
+        kind === "period_compare"
+          ? (validated as ReturnType<typeof validatePeriodCompareParams>)
+          : null;
 
       // 2.5 映射列存在性预校验（spec §4.1 执行流第 1 步；比执行期 Binder Error 更早给出人话指引）
       const mappingColumns =
@@ -339,7 +443,18 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
           ? [funnelParams!.user_key, ...(funnelParams!.time_column ? [funnelParams!.time_column] : [])]
           : kind === "cohort"
             ? [cohortParams!.user_key, cohortParams!.activity_time]
-            : [abParams!.variant_column, abParams!.unit, ...abParams!.segment_columns];
+            : kind === "attribution_dimension"
+              ? [attributionParams!.dimension, attributionParams!.time_column]
+              : kind === "attribution_two_factor"
+                ? [twoFactorParams!.time_column]
+                : kind === "attribution_lmdi"
+                  ? [lmdiParams!.time_column]
+                  : kind === "period_compare"
+                    ? [
+                        periodParams!.time_column,
+                        ...(periodParams!.dimension ? [periodParams!.dimension] : []),
+                      ]
+                    : [abParams!.variant_column, abParams!.unit, ...abParams!.segment_columns];
       try {
         const schema = await rt.engine.getSchema(args.table);
         const columnNames = new Set(schema.map((c) => c.name));
@@ -365,17 +480,72 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
         };
       }
 
-      // 3. 生成 SQL（确定性；ab_test = 总体一条 + 每个分段列一条）
+      // 3. 生成 SQL（确定性；ab_test = 总体一条 + 每个分段列一条；归因 = 当前期 + 对比期）
       const sqls =
         kind === "funnel"
           ? [buildFunnelSql(args.table, funnelParams!)]
           : kind === "cohort"
             ? [buildCohortSql(args.table, cohortParams!)]
-            : [
-                buildAbTestOverallSql(args.table, abParams!),
-                ...abParams!.segment_columns.map((c) => buildAbTestSegmentSql(args.table, abParams!, c)),
-              ];
+            : kind === "attribution_dimension"
+              ? (() => {
+                  const built = buildDimensionAttributionSqls(args.table, attributionParams!);
+                  return [built.currentSql, built.previousSql];
+                })()
+              : kind === "attribution_two_factor"
+                ? (() => {
+                    const built = buildTwoFactorSqls(args.table, twoFactorParams!);
+                    return [built.currentSql, built.previousSql];
+                  })()
+                : kind === "attribution_lmdi"
+                  ? (() => {
+                      const built = buildLmdiSqls(args.table, lmdiParams!);
+                      return [built.currentSql, built.previousSql];
+                    })()
+                  : kind === "period_compare"
+                    ? (() => {
+                        const built = buildPeriodCompareSqls(args.table, periodParams!);
+                        const list = [built.currentSql, built.previousSql];
+                        if (built.currentDimensionSql && built.previousDimensionSql) {
+                          list.push(built.currentDimensionSql, built.previousDimensionSql);
+                        }
+                        list.push(buildMaxTimeSql(args.table, periodParams!.time_column));
+                        return list;
+                      })()
+                    : [
+                  buildAbTestOverallSql(args.table, abParams!),
+                  ...abParams!.segment_columns.map((c) => buildAbTestSegmentSql(args.table, abParams!, c)),
+                ];
       const sql = sqls[0];
+
+      // 3.5 v0.21 Trust Pipeline：模板结果也进入统一来源记录（不改写生成 SQL）
+      const startedAt = Date.now();
+      const trustEnabled = isTrustPipelineEnabled();
+      let trust: Awaited<ReturnType<typeof resolveAnalysisContext>> | null = null;
+      if (trustEnabled) {
+        try {
+          const dictionary =
+            typeof rt.dataDictionary?.getAllDictionaries === "function"
+              ? new Map(rt.dataDictionary.getAllDictionaries().map((e) => [e.tableName, e]))
+              : undefined;
+          trust = await resolveAnalysisContext(
+            {
+              intent: args.user_intent,
+              sql: sqls.join(";\n"),
+              tables: [args.table],
+              executedBy: "run_analysis_template",
+            },
+            {
+              verifiedQueries: rt.verifiedQueries ?? null,
+              defaultCalibers: listDefaultCalibers(rt.config.projectConfigDir),
+              dictionary,
+              computeFingerprint: (datasets) =>
+                computeVerifiedFingerprint((t) => rt.engine!.getSchema(t), datasets),
+            },
+          );
+        } catch {
+          trust = null;
+        }
+      }
 
       // 4. 字典联动（fail-closed：uncertain 列 → block；ai-guessed → 标记）
       const dictionaryFlags = { aiGuessedColumns: [] as string[], uncertainColumns: [] as string[] };
@@ -456,6 +626,215 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
           outcome = funnelOutcome(args.table, funnelParams!, sql, toRowObjects(result)[0] ?? {}, dictionaryFlags);
         } else if (kind === "cohort") {
           outcome = cohortOutcome(args.table, cohortParams!, sql, toRowObjects(result), dictionaryFlags);
+        } else if (kind === "attribution_dimension") {
+          const attribution = computeDimensionAttribution(
+            toRowObjects(results[0]).map((r) => ({ factor: r.factor, value: r.value })),
+            toRowObjects(results[1]).map((r) => ({ factor: r.factor, value: r.value })),
+            { topN: attributionParams!.top_n },
+          );
+          outcome = {
+            text: formatDimensionAttribution(args.table, attributionParams!, attribution),
+            details: {
+              toolName: "run_analysis_template",
+              template: "attribution_dimension",
+              table: args.table,
+              sql: sqls[0],
+              previousSql: sqls[1],
+              current: {
+                total: attribution.currentTotal,
+                start: attributionParams!.current_start,
+                end: attributionParams!.current_end,
+              },
+              previous: {
+                total: attribution.previousTotal,
+                start: attributionParams!.previous_start,
+                end: attributionParams!.previous_end,
+              },
+              delta: attribution.delta,
+              contributions: attribution.contributions,
+              other: attribution.other,
+              method: "ΔM_d = M1_d - M0_d（加和型指标）",
+              assumptions: [
+                "两期使用同一口径过滤条件（where）",
+                "维度值按字符串比较；类型漂移视为不同分类",
+              ],
+              limitations: [
+                "只做贡献分解，不做因果推断",
+                "维度值缺失/口径变化可能导致分类漂移",
+              ],
+              dictionaryFlags,
+            },
+          };
+        } else if (kind === "attribution_two_factor") {
+          const currentRow = toRowObjects(results[0])[0] ?? {};
+          const previousRow = toRowObjects(results[1])[0] ?? {};
+          const computed = computeTwoFactorAttribution(
+            { n: currentRow.n, d: currentRow.d },
+            { n: previousRow.n, d: previousRow.d },
+          );
+          if (!computed.ok) {
+            outcome = {
+              text: `⚠ 双因素拆解不可用：${computed.reason}`,
+              details: {
+                toolName: "run_analysis_template",
+                template: "attribution_two_factor",
+                table: args.table,
+                sql: sqls[0],
+                previousSql: sqls[1],
+                supported: false,
+                reason: computed.reason,
+                assumptions: ["R1-R0 = (N1-N0)/D1 + N0*(1/D1-1/D0)"],
+                limitations: ["分母为 0 时 fail-closed，不做 epsilon 近似"],
+                dictionaryFlags,
+              },
+            };
+          } else {
+            outcome = {
+              text: formatTwoFactorAttribution(twoFactorParams!, computed),
+              details: {
+                toolName: "run_analysis_template",
+                template: "attribution_two_factor",
+                table: args.table,
+                sql: sqls[0],
+                previousSql: sqls[1],
+                supported: true,
+                current: computed.current,
+                previous: computed.previous,
+                delta: computed.delta,
+                contributions: computed.contributions,
+                convention: computed.convention,
+                method: "R1-R0 = (N1-N0)/D1 + N0*(1/D1-1/D0)",
+                assumptions: ["采用当前期分母 D1 约定"],
+                limitations: ["只做确定性拆解，不做因果推断", "分母为 0 时 fail-closed"],
+                dictionaryFlags,
+              },
+            };
+          }
+        } else if (kind === "attribution_lmdi") {
+          const currentRow = toRowObjects(results[0])[0] ?? {};
+          const previousRow = toRowObjects(results[1])[0] ?? {};
+          const computed = computeLmdiAttribution(currentRow, previousRow, lmdiParams!.factors);
+          if (!computed.ok) {
+            outcome = {
+              text: `⚠ LMDI 不可用：${computed.reason}`,
+              details: {
+                toolName: "run_analysis_template",
+                template: "attribution_lmdi",
+                table: args.table,
+                sql: sqls[0],
+                previousSql: sqls[1],
+                supported: false,
+                reason: computed.reason,
+                assumptions: ["V = ∏ 因子"],
+                limitations: ["任一因子 ≤0 时 fail-closed，不做 epsilon 近似"],
+                dictionaryFlags,
+              },
+            };
+          } else {
+            outcome = {
+              text: formatLmdiAttribution(lmdiParams!, computed),
+              details: {
+                toolName: "run_analysis_template",
+                template: "attribution_lmdi",
+                table: args.table,
+                sql: sqls[0],
+                previousSql: sqls[1],
+                supported: true,
+                current: computed.current,
+                previous: computed.previous,
+                delta: computed.delta,
+                contributions: computed.contributions,
+                method: "LMDI-I：ΔV = Σ L(V1,V0)·ln(x1/x0)",
+                assumptions: ["V = ∏ 因子", "单总体（不分段）"],
+                limitations: ["只做确定性分解，不做因果推断", "因子 ≤0 时 fail-closed"],
+                dictionaryFlags,
+              },
+            };
+          }
+        } else if (kind === "period_compare") {
+          const hasDimension = Boolean(periodParams!.dimension);
+          const currentTotal = results[0].rows[0]?.[0];
+          const previousTotal = results[1].rows[0]?.[0];
+          const currentRows = hasDimension
+            ? toRowObjects(results[2]).map((r) => ({ factor: r.factor, value: r.value }))
+            : undefined;
+          const previousRows = hasDimension
+            ? toRowObjects(results[3]).map((r) => ({ factor: r.factor, value: r.value }))
+            : undefined;
+          const maxIndex = hasDimension ? 4 : 2;
+          const rawMax = results[maxIndex].rows[0]?.[0];
+          const maxIso = rawMax == null
+            ? null
+            : rawMax instanceof Date
+              ? rawMax.toISOString().slice(0, 10)
+              : (String(rawMax).match(/^(\d{4}-\d{2}-\d{2})/)?.[1] ?? null);
+
+          const compared = computePeriodCompare(currentTotal, previousTotal, currentRows, previousRows);
+
+          let partial: ReturnType<typeof computePartialPeriod> | undefined;
+          if (maxIso && maxIso < periodParams!.current_end) {
+            const windows = comparableWindows(periodParams!, maxIso);
+            const comparableParams = {
+              ...periodParams!,
+              current_end: windows.currentEnd,
+              previous_start: windows.previousStart,
+              previous_end: windows.previousEnd,
+            };
+            const built = buildPeriodCompareSqls(args.table, comparableParams);
+            try {
+              const currentCheck = rt.security.checkSql(built.currentSql);
+              const previousCheck = rt.security.checkSql(built.previousSql);
+              if (currentCheck.action !== "block" && previousCheck.action !== "block") {
+                const comparableCurrent = await rt.engine!.executeQueryWithLimit(
+                  built.currentSql,
+                  rt.config.localQueryTimeoutMs,
+                );
+                const comparablePrevious = await rt.engine!.executeQueryWithLimit(
+                  built.previousSql,
+                  rt.config.localQueryTimeoutMs,
+                );
+                partial = computePartialPeriod(
+                  maxIso,
+                  comparableCurrent.rows[0]?.[0],
+                  comparablePrevious.rows[0]?.[0],
+                );
+              }
+            } catch {
+              // 可比口径是护栏增强，计算失败不影响主结果
+            }
+          }
+
+          outcome = {
+            text: formatPeriodCompare(periodParams!, compared, partial),
+            details: {
+              toolName: "run_analysis_template",
+              template: "period_compare",
+              table: args.table,
+              sql: sqls[0],
+              previousSql: sqls[1],
+              current: {
+                value: compared.current,
+                start: periodParams!.current_start,
+                end: periodParams!.current_end,
+              },
+              previous: {
+                value: compared.previous,
+                start: periodParams!.previous_start,
+                end: periodParams!.previous_end,
+              },
+              delta: compared.delta,
+              deltaPct: compared.deltaPct,
+              breakdown: compared.breakdown,
+              partial,
+              method: "两期同口径；previous_period 等长上一窗口 / same_period_last_year 去年同期",
+              assumptions: ["两期使用同一过滤条件与同一指标表达式"],
+              limitations: [
+                "只做确定性对比，不做因果推断",
+                "当前期不完整时另给截至同一日期的可比口径",
+              ],
+              dictionaryFlags,
+            },
+          };
         } else {
           const armRows = toRowObjects(result);
           if (armRows.length !== 2) {
@@ -477,12 +856,37 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
           const segmentResults = abParams!.segment_columns.map((col, i) => ({ column: col, rows: toRowObjects(results[i + 1]) }));
           outcome = abTestOutcome(args.table, abParams!, sql, armRows, segmentResults, dictionaryFlags);
         }
+        let provenanceId: string | undefined;
+        let deterministicChecks: DeterministicCheck[] = [];
+        if (trustEnabled && trust) {
+          try {
+            deterministicChecks = await runDeterministicChecks({ context: trust, result });
+            provenanceId = new ProvenanceStore(rt.config.projectConfigDir).record({
+              executedBy: "run_analysis_template",
+              intent: args.user_intent,
+              sql,
+              tables: [args.table],
+              calibers: trust.calibers,
+              checks: deterministicChecks,
+              rowCount: result.totalRowCount,
+              durationMs: Date.now() - startedAt,
+            }).id;
+          } catch {
+            // provenance 是审计增强，失败不影响模板结果
+          }
+        }
+
         return {
           content: [{ type: "text", text: outcome.text }],
           details: {
             ...outcome.details,
             totalRowCount: result.totalRowCount,
             executionTimeMs: result.executionTimeMs,
+            provenanceId,
+            caliber: trust?.calibers[0]
+              ? { kind: trust.calibers[0].kind, name: trust.calibers[0].name }
+              : undefined,
+            deterministicChecks: deterministicChecks.length > 0 ? deterministicChecks : undefined,
           },
         };
       } catch (err) {

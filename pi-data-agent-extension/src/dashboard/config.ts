@@ -49,3 +49,9 @@ export const STATS_TIMEOUT_MS = 5000;
 
 /** 列统计最大列数 */
 export const STATS_MAX_COLUMNS = 100;
+
+/**
+ * v0.21 P0-5: Dashboard 读路径的 DuckDB 查询超时。
+ * 单连接队列被慢查询占住会同时卡住看板/探索/对话，读路径必须有上限。
+ */
+export const DASHBOARD_QUERY_TIMEOUT_MS = 30_000;

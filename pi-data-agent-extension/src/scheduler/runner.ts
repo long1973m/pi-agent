@@ -12,13 +12,19 @@
 
 import { join } from "node:path";
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
-import { isSelectOnlySql } from "../hooks/verified-queries.js";
+import { isSelectOnlySql, computeVerifiedFingerprint } from "../hooks/verified-queries.js";
+import { hashSql } from "../trust/provenance.js";
 import type { SecurityChecker } from "../security.js";
+import type { VerifiedQueryEntry, ColumnInfo } from "../types.js";
 import type { ScheduledTask } from "./task-store.js";
 
 /** 执行核心依赖（engine 结构子集；headless 与工具运行时都满足） */
 export interface SchedulerRunDeps {
-  engine: { executeQueryWithLimit(sql: string, timeoutMs?: number): Promise<SchedulerQueryResult> };
+  engine: {
+    executeQueryWithLimit(sql: string, timeoutMs?: number): Promise<SchedulerQueryResult>;
+    /** 结构漂移检查用；缺失时跳过指纹比对（仅测试场景） */
+    getSchema?(table: string): Promise<ColumnInfo[]>;
+  };
   reportsDir: string;
   runsDir: string;
   /**
@@ -32,6 +38,8 @@ export interface SchedulerRunDeps {
   queryTimeoutMs?: number;
   /** 可选 LLM 叙事（headless 由 env 配置；缺失时报告只含确定性汇总） */
   callLLM?: (prompt: string, systemPrompt?: string) => Promise<string>;
+  /** v0.21：读取当前已验证口径（运行前漂移检查；缺失时只查结构指纹） */
+  loadVerifiedQueries?: () => VerifiedQueryEntry[];
 }
 
 export interface SchedulerQueryResult {
@@ -91,6 +99,17 @@ export async function runScheduledTask(
     if (elapsedMs < task.minIntervalMinutes * 60_000) {
       return { taskId: task.id, ok: true, skipped: "quiet-period", queryResults: [], ranAt };
     }
+  }
+
+  // v0.21 Trust Step 3：运行前口径漂移检查（默认失败，不静默用旧口径跑新数据）
+  const drift = await detectCaliberDrift(task, deps);
+  if (drift) {
+    return await finishRun(
+      task,
+      deps,
+      { taskId: task.id, ok: false, error: drift, queryResults: [], ranAt },
+      null,
+    );
   }
 
   // 安全红线 1：执行前逐条校验（入库后文件可能被手改）
@@ -173,6 +192,52 @@ export async function runScheduledTask(
   }
 
   return finishRun(task, deps, runResult, reportPath);
+}
+
+/** 运行前口径漂移检查：已验证条目被撤销/停用/改 SQL，或依赖表结构变化 */
+async function detectCaliberDrift(
+  task: ScheduledTask,
+  deps: SchedulerRunDeps,
+): Promise<string | null> {
+  for (const snap of task.caliberSnapshot ?? []) {
+    if (snap.kind !== "verified") continue;
+
+    if (deps.loadVerifiedQueries) {
+      let entries: VerifiedQueryEntry[] = [];
+      try {
+        entries = deps.loadVerifiedQueries();
+      } catch {
+        entries = [];
+      }
+      const current = snap.caliberId
+        ? entries.find((entry) => entry.id === snap.caliberId)
+        : undefined;
+      if (!current) {
+        return `口径漂移：任务「${task.name}」依赖的已验证口径 ${snap.caliberId ?? "(未知)"} 已被撤销，已中止执行。请更新任务口径后 resume。`;
+      }
+      if (!current.enabled) {
+        return `口径漂移：任务「${task.name}」依赖的已验证口径 ${snap.caliberId} 已被停用，已中止执行。请更新任务口径后 resume。`;
+      }
+      if (hashSql(current.sql) !== snap.sqlHash) {
+        return `口径漂移：任务「${task.name}」依赖的已验证口径 ${snap.caliberId} 的 SQL 已更新，已中止执行。请复核后更新任务。`;
+      }
+    }
+
+    if (snap.schemaFingerprint && snap.datasets.length > 0 && deps.engine.getSchema) {
+      try {
+        const currentFingerprint = await computeVerifiedFingerprint(
+          (table) => deps.engine.getSchema!(table),
+          snap.datasets,
+        );
+        if (currentFingerprint !== null && currentFingerprint !== snap.schemaFingerprint) {
+          return `口径漂移：任务「${task.name}」依赖的表结构已变化（${snap.datasets.join("、")}），已中止执行。请复核后更新任务。`;
+        }
+      } catch {
+        // 指纹读取失败不阻断（无法判断时不误杀）
+      }
+    }
+  }
+  return null;
 }
 
 /** 更新任务状态：失败计数 + 自暂停（SR-2） */
@@ -284,6 +349,12 @@ function renderSchedulerReport(
 <div class="trust">
   <strong>口径来源</strong>
   <div class="meta">${esc(task.note ?? "（任务未填口径备注，结果解释请以 SQL 为准）")}</div>
+  ${task.caliberSnapshot && task.caliberSnapshot.length > 0
+    ? `<strong>口径快照</strong>
+  <div class="meta">${task.caliberSnapshot
+    .map((s) => `${esc(s.title)}：${esc(s.kind)}${s.caliberName ? `（${esc(s.caliberName)}）` : ""}`)
+    .join("<br>")}</div>`
+    : ""}
   <strong>局限</strong>
   <div class="meta">数据为任务定义时点的 SQL 直查结果；表结构/口径变化后请更新任务 SQL。LLM 未参与数字计算，仅可能参与叙述。</div>
 </div>

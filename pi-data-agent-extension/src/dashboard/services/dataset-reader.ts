@@ -10,7 +10,7 @@
 
 import type { DuckDBEngine } from "../../engine/duckdb.js";
 import type { DatasetItem, ColumnStatsInfo } from "../types.js";
-import { PREVIEW_DEFAULT_ROWS, PREVIEW_MAX_ROWS, STATS_TIMEOUT_MS, STATS_MAX_COLUMNS } from "../config.js";
+import { PREVIEW_DEFAULT_ROWS, PREVIEW_MAX_ROWS, STATS_TIMEOUT_MS, STATS_MAX_COLUMNS, DASHBOARD_QUERY_TIMEOUT_MS } from "../config.js";
 import { quoteSqlIdentifier } from "../../utils/sql.js";
 
 /**
@@ -76,20 +76,24 @@ export class DatasetReader {
     // 执行预览查询（使用安全引用）
     const escapedTable = this.escapeIdentifier(tableName);
     const result = await this.engine.query(
-      `SELECT * FROM ${escapedTable} LIMIT ${safeRows}`
+      `SELECT * FROM ${escapedTable} LIMIT ${safeRows}`,
+      DASHBOARD_QUERY_TIMEOUT_MS,
     );
 
-    // 获取总行数
-    let totalRowCount = -1;
-    try {
-      const countResult = await this.engine.query(
-        `SELECT COUNT(*) AS cnt FROM ${escapedTable}`
-      );
-      if (countResult.rows.length > 0) {
-        totalRowCount = Number(countResult.rows[0][0]) || 0;
+    // 获取总行数：返回行数少于请求行数时已知总数，不必再 COUNT（避免每次预览全表扫描）
+    let totalRowCount = result.rows.length;
+    if (result.rows.length >= safeRows) {
+      try {
+        const countResult = await this.engine.query(
+          `SELECT COUNT(*) AS cnt FROM ${escapedTable}`,
+          DASHBOARD_QUERY_TIMEOUT_MS,
+        );
+        if (countResult.rows.length > 0) {
+          totalRowCount = Number(countResult.rows[0][0]) || 0;
+        }
+      } catch {
+        // count 失败不阻塞
       }
-    } catch {
-      // count 失败不阻塞
     }
 
     return {
@@ -263,7 +267,8 @@ export class DatasetReader {
           }
         }
 
-        const result = await engine.query(sql);
+        // v0.21 P0-5：统计查询必须有 DuckDB 侧中断，而不是只在外层 Promise 赛跑
+        const result = await engine.query(sql, STATS_TIMEOUT_MS);
         if (result.rows.length > 0) {
           const row = result.rows[0];
           const total = Number(row[0]) || 0;
