@@ -2,7 +2,7 @@
 
 基于 [Pi Extension API](https://pi.dev) + DuckDB 的数据分析智能体扩展：让 Pi 具备加载数据、SQL 查询、可视化、生成报告的完整分析能力，并以数据字典、查询记忆、表卡片三层知识库沉淀分析资产。
 
-当前版本：**v0.23.0**（待发布；npm 上最新为 v0.19.1。v0.23 起 Dashboard 变成工作台：查询 Tab 直接跑只读 SQL 并可存口径/固定看板，定时任务与告警可在面板内管理；数据接入补齐多 Sheet / 编码 / 多文件 / zip·gz / JSON flatten。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)）。
+当前版本：**v0.23.0**（2026-11-04）。v0.23 起 Dashboard 变成工作台：查询 Tab 直接跑只读 SQL 并可存口径/固定看板，定时任务与告警可在面板内管理；数据接入补齐多 Sheet / 编码 / 多文件 / zip·gz / JSON flatten。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)。
 
 ## 功能概览
 
