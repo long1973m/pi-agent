@@ -70,8 +70,16 @@ describe("v0.23 自动化 UI（W-5 UI / R-7）", () => {
     expect(appJs).toContain("暂无告警任务");
   });
 
-  it("脚本缓存版本已升级", () => {
+  it("告警最近检查时间回退到 alertState，卡片可定位", () => {
+    expect(appJs).toContain("alertLastChecked");
+    expect(appJs).toContain("data-task-id");
+    expect(appJs).toContain("task-actions");
+  });
+
+  it("脚本缓存版本与侧栏版本号已升级", () => {
     expect(html).toContain("app.js?v=0.23.0");
     expect(html).toContain("markdown.js?v=0.23.0");
+    expect(html).toContain('class="version">v0.23<');
+    expect(html).not.toContain('class="version">v0.20<');
   });
 });

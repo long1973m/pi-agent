@@ -828,9 +828,13 @@
       const badge = TASK_STATE_BADGES[state];
       const kindLabel = t.kind === "alert" ? "告警" : "报告";
 
+      // 告警不写 scheduler/runs，最近一次检查时间在 alerts/state.json 里
+      const alertLastChecked = t.kind === "alert" ? t.alertState?.lastRunAt : undefined;
       const lastRunLine = t.lastRun
         ? `${formatDate(t.lastRun.ranAt)} · ${t.lastRun.queries.filter((q) => q.ok).length}/${t.lastRun.queries.length} 条查询成功`
-        : (t.lastRunAt ? `${formatDate(t.lastRunAt)}（无运行明细）` : "尚未运行");
+        : (t.lastRunAt
+          ? `${formatDate(t.lastRunAt)}（无运行明细）`
+          : (alertLastChecked ? `最近检查 ${formatDate(alertLastChecked)}` : "尚未运行"));
 
       const errLine = t.lastError
         ? `<div class="task-error">${escapeHtml(t.lastError)}</div>`
@@ -855,7 +859,7 @@
 
       const isRunning = this.running.has(t.id);
       return `
-        <div class="card task-card">
+        <div class="card task-card" data-task-id="${escapeHtml(t.id)}">
           <div class="task-head">
             <div class="task-head-main">
               <span class="card-title" style="margin:0">${escapeHtml(t.name)}</span>
@@ -876,10 +880,12 @@
           ${queryRows ? `<div class="task-queries">${queryRows}</div>` : ""}
           ${lastRunQueries ? `<div class="task-queries task-last-run">${lastRunQueries}</div>` : ""}
           <div class="task-foot auto-actions">
-            <button class="btn btn-sm" type="button" ${isRunning ? "disabled" : ""} onclick="AutomationModule.runTask('${escapeHtml(t.id)}')">${isRunning ? "运行中…" : "立即运行"}</button>
-            <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.toggleTask('${escapeHtml(t.id)}', ${t.enabled ? "false" : "true"})">${t.enabled ? "暂停" : "恢复"}</button>
-            <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.editTask('${escapeHtml(t.id)}')">编辑</button>
-            <button class="btn btn-sm btn-ghost btn-danger-ghost" type="button" onclick="AutomationModule.deleteTask('${escapeHtml(t.id)}')">删除</button>
+            <div class="task-actions">
+              <button class="btn btn-sm" type="button" ${isRunning ? "disabled" : ""} onclick="AutomationModule.runTask('${escapeHtml(t.id)}')">${isRunning ? "运行中…" : "立即运行"}</button>
+              <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.toggleTask('${escapeHtml(t.id)}', ${t.enabled ? "false" : "true"})">${t.enabled ? "暂停" : "恢复"}</button>
+              <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.editTask('${escapeHtml(t.id)}')">编辑</button>
+              <button class="btn btn-sm btn-ghost btn-danger-ghost" type="button" onclick="AutomationModule.deleteTask('${escapeHtml(t.id)}')">删除</button>
+            </div>
             ${t.lastReportPath ? `<span class="task-report-path num" title="${escapeHtml(t.lastReportPath)}">产物：${escapeHtml(basenameLike(t.lastReportPath))}</span>` : ""}
           </div>
         </div>`;
@@ -927,7 +933,6 @@
       return `<div class="card auto-form" id="auto-form">
         <div class="auto-form-head">
           <span class="card-title" style="margin:0">${editing ? "编辑任务" : "新建任务"}</span>
-          <button class="btn btn-sm btn-ghost" type="button" onclick="AutomationModule.closeForm()">取消</button>
         </div>
         <div class="auto-form-grid">
           <label class="auto-field">名称
