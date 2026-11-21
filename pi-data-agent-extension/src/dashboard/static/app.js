@@ -4174,7 +4174,7 @@
         meta.push(s.emptyReason || "未注入");
       } else {
         meta.push(`${this.fmt(s.chars)} 字`);
-        if (s.budget) meta.push(`/ ${this.fmt(s.budget)}`);
+        if (s.budget) meta.push(`预算 ${this.fmt(s.budget)}`);
         meta.push(`≈${this.fmt(s.tokens)}`);
         if (s.items) meta.push(`${this.fmt(s.items)} 条`);
         if (s.omitted) meta.push(`另有 ${this.fmt(s.omitted)} 条未列出`);
