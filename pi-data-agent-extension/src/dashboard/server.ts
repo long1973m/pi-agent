@@ -45,6 +45,7 @@ import { createUploadRouter } from "./routes/upload.js";
 import { createTableCardsRouter } from "./routes/table-cards.js";
 import { createConnectionsRouter } from "./routes/connections.js";
 import { createOverviewRouter } from "./routes/overview.js";
+import { createContextRouter } from "./routes/context.js";
 import { createScheduledTasksRouter } from "./routes/scheduled-tasks.js";
 import { createProjectsRouter } from "./routes/projects.js";
 import { createChatRouter } from "./routes/chat.js";
@@ -205,6 +206,8 @@ export async function createDashboardServer(
   app.use(createConnectionsRouter(deps.cwd));
   // v0.17: 概览聚合（首页一次拉齐全项目状态） + 定时任务只读清单
   app.use(createOverviewRouter(deps));
+  // v0.25: 上下文注入检查器（只读，GET 无需写令牌）
+  app.use(createContextRouter(deps));
   app.use(createScheduledTasksRouter(deps));
 
   // v0.10.1: 上传成功后不再自动触发表卡片 LLM 起草（前端 AI 入口已撤除）；
