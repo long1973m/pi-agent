@@ -74,6 +74,27 @@ describe("v0.26 P0 项目菜单", () => {
     expect(fn).toContain('localStorage.removeItem("dashboard-project-id")');
   });
 
+  it("移除当前浏览项目后重新加载当前 Tab（主区域不能停在已删项目）", () => {
+    const fn = projectsBlock.slice(projectsBlock.indexOf("async remove("), projectsBlock.indexOf("async pruneDead()"));
+    expect(fn).toContain("const wasCurrent = projectId === currentProjectId");
+    expect(fn).toContain("if (wasCurrent)");
+    // 顺序：先落回会话项目 → load() 重渲染菜单 → 再重载当前 Tab
+    expect(fn.indexOf("await this.load()")).toBeLessThan(fn.indexOf("loadTab(active)"));
+    expect(fn).toContain("tabInitialized[active] = false");
+  });
+
+  it("select() 不再有 keepTab：切换项目始终保留当前 Tab", () => {
+    // 仅约束结构：静态断言防的是「又冒出强制跳 overview / keepTab 分支」的回退，
+    // 真实点击行为仍靠浏览器验收。
+    const fn = appJs.slice(appJs.indexOf("async select("), appJs.indexOf("removeFromRow(btn"));
+    expect(fn).not.toContain("keepTab");
+    expect(fn).toContain('document.querySelector(".nav-item.active")?.dataset.tab || "overview"');
+    expect(fn).toContain("tabInitialized[active] = false");
+    expect(fn).toContain("loadTab(active)");
+    // 调用方也不再传第二参
+    expect(appJs).not.toContain("select(d.project.id, {");
+  });
+
   it("项目名不进内联 onclick 的字符串字面量（名字带引号不会截断 / 注入）", () => {
     // 名字走 data-project-name，按钮只传 this + id
     expect(projectsBlock).toContain('data-project-name="${escapeHtml(p.name)}"');

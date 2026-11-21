@@ -59,6 +59,24 @@ describe("v0.26 新建项目表单", () => {
     expect(block).toContain("submitBtn.disabled = true");
   });
 
+  it("所有关闭路径共用 closeOverlay，Esc 监听器不累积", () => {
+    // 静态断言只能防「又出现裸 overlay.remove() / 独立 Esc 分支」的结构回退，
+    // 监听器是否真正回收仍以浏览器验收为准。
+    expect(block).toContain("const closeOverlay = () =>");
+    expect(block).toContain('document.removeEventListener("keydown", escHandler)');
+    expect(block).toContain('document.addEventListener("keydown", escHandler)');
+    // 直接移除 DOM 只允许出现在 closeOverlay 内部一次
+    expect((block.match(/overlay\.remove\(\)/g) || []).length).toBe(1);
+    // 取消 / 点遮罩、Esc、提交成功三个可触发路径都走 closeOverlay
+    expect((block.match(/closeOverlay\(\)/g) || []).length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("错误详情从 error.details 读，兼容旧响应的摊平结构", () => {
+    const fn = appJs.slice(appJs.indexOf("renderCreateError(box, err) {"), end);
+    expect(fn).toContain("err.data?.error?.details");
+    expect(fn).toContain("|| err.data?.error");
+  });
+
   it("空项目入口保留终端说明并可复制命令", () => {
     expect(block).toContain('data-tab="empty"');
     expect(block).toContain("mkdir -p ~/work/my-project");

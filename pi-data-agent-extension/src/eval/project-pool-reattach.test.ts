@@ -200,6 +200,30 @@ describe("v0.26 ProjectEnginePool 重连远程库", () => {
     await pool.dispose();
   });
 
+  it("远程失败后同一项目改为本地打开失败 → 返回 locked，不复用旧的 remote-failed", async () => {
+    const { project, projectDir } = await makeProject();
+    const pool = new ProjectEnginePool("prj_active", null, 60_000, (async () => {
+      throw new Error("Access denied for user 'u'");
+    }) as never);
+
+    const first = await pool.acquire(project);
+    expect(first.degraded).toBe("remote-failed");
+    // 直接断言实现约束：第一次失败确实写入了缓存
+    expect((pool as unknown as { lastRemoteFailure: unknown }).lastRemoteFailure).not.toBeNull();
+
+    // 制造「本地打不开」：用目录占住 session.duckdb，DuckDBInstance.create 必然失败。
+    // 若 openEngine 不在每次打开前清空 lastRemoteFailure，这里会错误地返回 remote-failed。
+    rmSync(join(projectDir, "session.duckdb"));
+    mkdirSync(join(projectDir, "session.duckdb"));
+
+    const second = await pool.acquire(project);
+    expect(second.engine).toBeNull();
+    expect(second.degraded).toBe("locked");
+    expect(second.degradedMessage).not.toContain("重连失败");
+
+    await pool.dispose();
+  });
+
   it("本地项目（无 connection.json）不受影响，不调用 attach", async () => {
     const root = mkdtempSync(join(tmpdir(), "pi-pool-local-"));
     dirs.push(root);

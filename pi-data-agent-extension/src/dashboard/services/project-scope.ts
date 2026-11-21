@@ -295,6 +295,9 @@ export class ProjectEnginePool {
   }
 
   private async openEngine(project: ProjectRecord, dbPath: string): Promise<PoolEntry | null> {
+    // 每次新开都从干净状态开始：否则上一次远程重连失败的文案会被
+    // 后来的「文件锁 / 初始化失败」误读（同一项目先远程失败、后本地锁住）
+    this.lastRemoteFailure = null;
     let instance: DuckDBInstance | null = null;
     try {
       // 先用底层 API 探测锁，避免 DuckDBEngine.init 抛出难读的错误

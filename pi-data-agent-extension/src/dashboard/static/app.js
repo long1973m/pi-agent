@@ -1421,13 +1421,8 @@
      * 注意不改变 Pi 会话所在项目——写操作（字典确认、表卡片等）仍作用于对话项目，
      * 因此这里只做浏览态切换 + 错位提示（spec §9 红线 5）。
      */
-    /**
-     * 切换到某个项目。
-     *
-     * opts.keepTab（v0.26）：建项目后留在当前 Tab——用户刚在项目菜单里操作，
-     * 把他甩到「概览」是多余的跳转。
-     */
-    async select(projectId, opts = {}) {
+    /** 切换到某个项目。切换后保留当前可见 Tab，不强制跳回「概览」。 */
+    async select(projectId) {
       if (projectId === currentProjectId) {
         this.closeMenu();
         return;
@@ -1460,10 +1455,8 @@
       this.closeMenu();
       this.clearDegraded();
 
-      // 重载当前可见 Tab
-      const active = opts.keepTab
-        ? (document.querySelector(".nav-item.active")?.dataset.tab || "overview")
-        : "overview";
+      // 重载当前可见 Tab（保留用户正在看的位置）
+      const active = document.querySelector(".nav-item.active")?.dataset.tab || "overview";
       tabInitialized[active] = false;
       loadTab(active);
       // 侧栏连接指示器跟随项目
@@ -1494,14 +1487,22 @@
         { title: "移除项目", confirmText: "移除" }
       );
       if (!ok) return;
+      const wasCurrent = projectId === currentProjectId;
       try {
         await api.fetch(`/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
         // 被移除的可能正是当前浏览项目，回落到会话项目
-        if (projectId === currentProjectId) {
+        if (wasCurrent) {
           currentProjectId = this.sessionProjectId;
           localStorage.removeItem("dashboard-project-id");
         }
         await this.load();
+        // load() 只重渲染项目菜单，主区域还停在刚删掉的项目上——
+        // 重新加载当前可见 Tab，让它跟着菜单回落到会话项目
+        if (wasCurrent) {
+          const active = document.querySelector(".nav-item.active")?.dataset.tab || "overview";
+          tabInitialized[active] = false;
+          loadTab(active);
+        }
         showToast(`已移除「${name}」`, "success");
       } catch (err) {
         showToast(`移除失败：${err.message}`, "error");
@@ -1600,6 +1601,17 @@ pi
       `;
       document.body.appendChild(overlay);
 
+      // 统一关闭入口：取消 / 点遮罩 / Esc / 提交成功都必须走这里。
+      // 只在 Esc 分支 removeEventListener 会留下监听器，每次打开弹窗都累积一个。
+      const closeOverlay = () => {
+        document.removeEventListener("keydown", escHandler);
+        overlay.remove();
+      };
+      const escHandler = (e) => {
+        if (e.key === "Escape" && overlay.isConnected) closeOverlay();
+      };
+      document.addEventListener("keydown", escHandler);
+
       const form = overlay.querySelector("form");
       const errBox = overlay.querySelector(".project-create-error");
       const submitBtn = overlay.querySelector('[data-action="submit"]');
@@ -1616,16 +1628,9 @@ pi
         }
         const action = e.target.closest?.("[data-action]")?.dataset.action;
         if (action === "cancel" || e.target === overlay) {
-          overlay.remove();
+          closeOverlay();
         } else if (action === "copy") {
           copyToClipboard("mkdir -p ~/work/my-project && cd ~/work/my-project && pi");
-        }
-      });
-
-      document.addEventListener("keydown", function escHandler(e) {
-        if (e.key === "Escape" && overlay.isConnected) {
-          overlay.remove();
-          document.removeEventListener("keydown", escHandler);
         }
       });
 
@@ -1655,9 +1660,9 @@ pi
         try {
           const res = await api.fetch("/connections", { method: "POST", body: JSON.stringify(body) });
           const d = res.data || {};
-          overlay.remove();
+          closeOverlay();
           await this.load();
-          if (d.project?.id) await this.select(d.project.id, { keepTab: true });
+          if (d.project?.id) await this.select(d.project.id);
           const n = d.tables?.length ?? 0;
           showToast(`已连接「${body.name}」，共 ${n} 张表`, "success");
           for (const w of d.warnings || []) showToast(w, "info");
@@ -1675,7 +1680,8 @@ pi
     /** 建项目失败的分支文案（spec §5.5：按 error.code） */
     renderCreateError(box, err) {
       const code = err.code || "";
-      const errData = err.data?.error || {};
+      // 统一响应结构：error.details；旧服务端把 details 摊平在 error 顶层，保留回落
+      const errData = err.data?.error?.details || err.data?.error || {};
       let text = err.message || "建项目失败";
       if (code === "HOST_NOT_ALLOWED") {
         const allow = document.getElementById("project-create-allow");

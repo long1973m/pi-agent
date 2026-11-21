@@ -76,7 +76,12 @@ function pickProvisionInput(body: unknown): ProvisionMysqlInput {
   return {
     name: str(b.name),
     host: str(b.host),
-    port: typeof b.port === "number" ? b.port : Number(str(b.port) || "3306"),
+    // 缺省 / 空串 → undefined（由供给器取默认端口）；其余原样转 Number，
+    // 非数字得到 NaN，交给供给器报 INVALID_CONNECTION_INPUT，不再静默回落 3306
+    port:
+      b.port === undefined || b.port === null || (typeof b.port === "string" && b.port.trim() === "")
+        ? undefined
+        : Number(b.port),
     user: str(b.user),
     database: str(b.database),
     password: str(b.password),
@@ -162,7 +167,8 @@ export function createConnectionProvisionRouter(deps: {
           error: {
             code: err.code,
             message: redactCredentials(err.message),
-            ...redactDetails(err.details),
+            // 与 types.ts 的 ApiErrorResponse 一致：details 是 error 下的一层
+            details: redactDetails(err.details),
           },
           meta: { requestId: randomUUID() },
         });

@@ -175,6 +175,22 @@ describe("v0.26 DELETE /api/projects/:id", () => {
     expect(readdirSync(join(root, "other"))).toContain(".pi-data-agent");
   });
 
+  it("remaining 只统计目录仍存在的项目（死条目不计数）", async () => {
+    const { root, globalConfigDir } = sandbox;
+    const registry = new ProjectRegistry(globalConfigDir);
+    const live = registerLive(registry, root, "live");
+    const victim = registerLive(registry, root, "victim");
+    registerDead(registry, root, "dead");
+
+    const router = makeRouter(registry, live.id);
+    const { statusCode, body } = await invoke(router, "delete", "/api/projects/:id", { params: { id: victim.id } });
+
+    expect(statusCode).toBe(200);
+    // 注册表实际还剩 live + dead 两条，但可见项目只有 live
+    expect(registry.list()).toHaveLength(2);
+    expect(body.data.remaining).toBe(1);
+  });
+
   it("活跃项目 → 400 CANNOT_REMOVE_ACTIVE，且注册表不变", async () => {
     const { root, globalConfigDir } = sandbox;
     const registry = new ProjectRegistry(globalConfigDir);

@@ -255,6 +255,8 @@ describe("v0.26 provisionMysqlProject 失败回滚", () => {
     };
     await expect(provisionMysqlProject({ ...baseInput, name: "  " }, deps)).rejects.toMatchObject({ code: "INVALID_CONNECTION_INPUT" });
     await expect(provisionMysqlProject({ ...baseInput, port: 70000 }, deps)).rejects.toMatchObject({ code: "INVALID_CONNECTION_INPUT" });
+    // 非数字端口（Number("abc") → NaN）必须报错，不能静默用 3306
+    await expect(provisionMysqlProject({ ...baseInput, port: Number.NaN }, deps)).rejects.toMatchObject({ code: "INVALID_CONNECTION_INPUT" });
     await expect(provisionMysqlProject({ ...baseInput, dialect: "postgres" }, deps)).rejects.toMatchObject({ code: "INVALID_CONNECTION_INPUT" });
     await expect(provisionMysqlProject({ ...baseInput, password: "" }, deps)).rejects.toMatchObject({ code: "INVALID_CONNECTION_INPUT" });
 

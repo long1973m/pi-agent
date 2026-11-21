@@ -266,7 +266,8 @@ export function createProjectsRouter(deps: ProjectRouterDeps): Router {
         return;
       }
       res.json({
-        data: { removed: id, remaining: registry.list().length },
+        // remaining 只数「仍然存在」的项目：注册表里的死条目不算可见项目
+        data: { removed: id, remaining: registry.list().filter((p) => existsSync(p.cwd)).length },
         meta: { requestId: randomUUID() },
       });
     } catch (err) {

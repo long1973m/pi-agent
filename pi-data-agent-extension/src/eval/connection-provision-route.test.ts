@@ -102,13 +102,46 @@ describe("v0.26 POST /api/connections", () => {
     expect(body.error.code).toBe(code);
   });
 
-  it("HOST_NOT_ALLOWED 带上 allowedHosts，前端据此提示", async () => {
+  it("HOST_NOT_ALLOWED 的 allowedHosts 在 error.details 下（统一响应结构）", async () => {
     provisionMock.mockRejectedValueOnce(
       new ProvisionError("HOST_NOT_ALLOWED", "not allowed", { allowedHosts: ["other:3306"] }),
     );
     const { statusCode, body } = await invoke(router, { name: "x" });
     expect(statusCode).toBe(403);
-    expect(body.error.allowedHosts).toEqual(["other:3306"]);
+    expect(body.error.details.allowedHosts).toEqual(["other:3306"]);
+    // details 不能再摊平到 error 顶层
+    expect(body.error.allowedHosts).toBeUndefined();
+  });
+
+  it("缺字段的 missing 在 error.details.missing", async () => {
+    provisionMock.mockRejectedValueOnce(
+      new ProvisionError("INVALID_CONNECTION_INPUT", "缺少必填字段：name", { missing: ["name"] }),
+    );
+    const { statusCode, body } = await invoke(router, { name: "" });
+    expect(statusCode).toBe(400);
+    expect(body.error.details.missing).toEqual(["name"]);
+    expect(body.error.missing).toBeUndefined();
+  });
+
+  it('port: "abc" 原样转成 NaN 交给供给器（不再静默回落 3306）', async () => {
+    provisionMock.mockResolvedValueOnce({
+      project: { id: "prj_z", name: "n", cwd: "/p", projectDir: "/p/.pi-data-agent", kind: "mysql" },
+      endpoint: "h:3306/d", alias: "a", tables: [], warnings: [],
+    });
+    await invoke(router, {
+      name: "n", host: "h", port: "abc", user: "u", database: "d", password: "p",
+    });
+    const passed = provisionMock.mock.calls.at(-1)?.[0];
+    expect(Number.isNaN(passed.port)).toBe(true);
+  });
+
+  it("端口留空 → undefined，由供给器取默认端口", async () => {
+    provisionMock.mockResolvedValueOnce({
+      project: { id: "prj_w", name: "n", cwd: "/p", projectDir: "/p/.pi-data-agent", kind: "mysql" },
+      endpoint: "h:3306/d", alias: "a", tables: [], warnings: [],
+    });
+    await invoke(router, { name: "n", host: "h", port: "", user: "u", database: "d", password: "p" });
+    expect(provisionMock.mock.calls.at(-1)?.[0].port).toBeUndefined();
   });
 
   it("错误 details 里的字符串也过脱敏", async () => {
@@ -133,5 +166,25 @@ describe("v0.26 POST /api/connections", () => {
     const { statusCode, body } = await invoke(router, { name: "x" });
     expect(statusCode).toBe(500);
     expect(body.error.code).toBe("PROVISION_FAILED");
+  });
+
+  // 本文件其余用例都 stub 了供给器；这一条用真实供给器打通「输入校验 → 400」。
+  // resetModules + doUnmock 只影响本测试里新 import 的路由，前面已创建的
+  // router 仍持有上面的 mock 引用，因此必须放在文件最后一个。
+  it('port: "abc" → 400 INVALID_CONNECTION_INPUT（真实供给器）', async () => {
+    vi.resetModules();
+    vi.doUnmock("../dashboard/services/project-provisioner.js");
+    const { createConnectionProvisionRouter: realFactory } = await import(
+      "../dashboard/routes/connections.js"
+    );
+    const realRouter = realFactory({ globalConfigDir: "/tmp/fake-config" });
+
+    const { statusCode, body } = await invoke(realRouter, {
+      name: "订单库", host: "10.0.0.5", port: "abc", user: "u", database: "shop", password: "p",
+    });
+
+    expect(statusCode).toBe(400);
+    expect(body.error.code).toBe("INVALID_CONNECTION_INPUT");
+    expect(body.error.details.port).toBeNaN();
   });
 });

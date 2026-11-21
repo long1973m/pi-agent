@@ -45,7 +45,8 @@ const logger = createLogger("project-provisioner");
 export interface ProvisionMysqlInput {
   name: string;
   host: string;
-  port: number;
+  /** 未传 / 留空 → 用 MySQL 默认端口；传了就必须是合法端口，不静默回落 */
+  port?: number;
   user: string;
   database: string;
   /** 密码：只在本函数内流转，绝不进返回值 / 日志 / 审计 */
@@ -145,7 +146,11 @@ export async function provisionMysqlProject(
   const user = (input.user ?? "").trim();
   const database = (input.database ?? "").trim();
   const dialect = (input.dialect ?? "mysql").trim().toLowerCase();
-  const port = Number.isFinite(input.port) ? Math.round(Number(input.port)) : REMOTE_DIALECTS.mysql.defaultPort;
+  // 只有「根本没传」才用默认端口；传了非数字（NaN）必须报错，不能悄悄连 3306
+  const port =
+    input.port === undefined
+      ? REMOTE_DIALECTS.mysql.defaultPort
+      : Math.round(Number(input.port));
 
   const missing: string[] = [];
   if (!name) missing.push("name");
@@ -163,8 +168,9 @@ export async function provisionMysqlProject(
       { dialect },
     );
   }
-  if (port < 1 || port > 65535) {
-    throw new ProvisionError("INVALID_CONNECTION_INPUT", `端口越界：${port}`, { port });
+  // Number.isInteger 同时挡住 NaN（Math.round(NaN) 仍是 NaN）
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new ProvisionError("INVALID_CONNECTION_INPUT", `端口不合法：${port}`, { port });
   }
 
   const alias = deriveAlias(input.alias, database, host);
