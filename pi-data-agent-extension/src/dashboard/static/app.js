@@ -3942,7 +3942,9 @@
     async fetchSnapshot() {
       try {
         const latest = (await api.fetch("/context/latest")).data;
-        if (latest) return latest;
+        // 只信真实轮次：estimated 是「当时」的快照，数据改过就过期了，
+        // 必须回到 /context/estimated 重算（它有 5 秒缓存，不会打爆引擎）
+        if (latest && latest.mode === "runtime") return latest;
       } catch { /* 后端不可用 → 试预估 */ }
       try {
         return (await api.fetch("/context/estimated")).data;
@@ -4095,6 +4097,8 @@
       this.renderSections(wrap, s);
       this.renderTools(wrap, s);
       this.renderSkills(wrap, s);
+      // 硬约束不在注入文本里，但主入口也得能看到「这些改不了」
+      void this.renderDrawerHardConstraints(wrap, s);
 
       const actions = document.createElement("div");
       actions.className = "context-drawer-actions";
@@ -4151,12 +4155,15 @@
           }
           list.appendChild(navGroup);
         }
-        const target = CONTEXT_NAV_IDS.includes(s.id) && navGroup ? navGroup : list;
-        this.renderSection(target, s);
+        // 组内不再重复显示单段预算：组头已经显示「已用 / 预算」，
+        // P-02 的 budget 本来就是整个导航组的预算，写两遍会让人以为是两份
+        const inGroup = Boolean(navGroup) && CONTEXT_NAV_IDS.includes(s.id);
+        const target = inGroup ? navGroup : list;
+        this.renderSection(target, s, { hideBudget: inGroup });
       }
     },
 
-    renderSection(container, s) {
+    renderSection(container, s, opts = {}) {
       const empty = !s.text;
       const el = document.createElement("div");
       el.className = `context-section${empty ? " is-empty" : ""}`;
@@ -4174,7 +4181,7 @@
         meta.push(s.emptyReason || "未注入");
       } else {
         meta.push(`${this.fmt(s.chars)} 字`);
-        if (s.budget) meta.push(`预算 ${this.fmt(s.budget)}`);
+        if (s.budget && !opts.hideBudget) meta.push(`预算 ${this.fmt(s.budget)}`);
         meta.push(`≈${this.fmt(s.tokens)}`);
         if (s.items) meta.push(`${this.fmt(s.items)} 条`);
         if (s.omitted) meta.push(`另有 ${this.fmt(s.omitted)} 条未列出`);
@@ -4327,7 +4334,21 @@
 
     renderSkills(root, snapshot) {
       const skills = snapshot.skills || [];
-      if (skills.length === 0) return;
+      if (skills.length === 0) {
+        // 预估模式下 Pi 还没给出技能目录（session_start 拿不到 systemPromptOptions），
+        // 说清楚「什么时候会有」，而不是默默留白让人以为没有技能
+        if (snapshot.mode === "estimated") {
+          const hint = document.createElement("div");
+          hint.className = "semantics-section-title";
+          hint.textContent = "技能";
+          root.appendChild(hint);
+          const note = document.createElement("div");
+          note.className = "context-hint";
+          note.textContent = "首次对话后显示（技能目录在真实轮次里才有）";
+          root.appendChild(note);
+        }
+        return;
+      }
       const title = document.createElement("div");
       title.className = "semantics-section-title";
       title.textContent = `技能（${skills.length} 个）`;
@@ -4386,6 +4407,41 @@
         list.appendChild(row);
       }
       root.appendChild(list);
+    },
+
+    /**
+     * 抽屉底部的硬约束入口。
+     *
+     * 硬约束（只读、路径白名单、确定性检查…）不属于注入文本，抽屉里只给一行摘要，
+     * 详情留在知识页——避免抽屉变成第二个「知识页」。
+     */
+    async renderDrawerHardConstraints(wrap, snapshot) {
+      const catalog = await this.ensureCatalog();
+      const hard = catalog && catalog.hardConstraints;
+      if (!hard || hard.length === 0) return;
+      // 期间抽屉可能被关掉或被下一轮 refreshStrip 重绘，旧节点不要再挂上去
+      if (!this.open || this.snapshot !== snapshot) return;
+
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "context-hard-link";
+      const badge = document.createElement("span");
+      badge.className = "context-badge layer-hard";
+      badge.textContent = "硬约束";
+      const text = document.createElement("span");
+      text.className = "context-hard-link-text";
+      text.textContent = `${hard.length} 项只读，注入之外的安全阀`;
+      const action = document.createElement("span");
+      action.className = "context-hard-link-action";
+      action.textContent = "查看 ›";
+      row.appendChild(badge);
+      row.appendChild(text);
+      row.appendChild(action);
+      row.onclick = () => {
+        this.closeDrawer();
+        Dashboard.switchTab("knowledge", "context");
+      };
+      wrap.appendChild(row);
     },
 
     // ------------------------------------------------------------ 知识页

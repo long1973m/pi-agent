@@ -4459,7 +4459,14 @@ body {
 
 .context-drawer.open { transform: translateX(0); }
 
-body.drawer-open { overflow: hidden; }
+/**
+ * 抽屉打开时的滚动锁。
+ *
+ * 注意：body 本来就是 overflow: hidden，真正滚动的是 .content（overflow-y: auto）
+ * 和 .sidebar（overflow-y: auto）。只锁 body 等于没锁——滚轮在遮罩上照样滚背景。
+ */
+body.drawer-open .content,
+body.drawer-open .sidebar { overflow: hidden; }
 
 .context-drawer-head {
   display: flex;
@@ -4674,6 +4681,27 @@ body.drawer-open { overflow: hidden; }
 .overview-context-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-mid); }
 .overview-context-value { font-size: 18px; color: var(--text-high); }
 .overview-context-sub { font-size: 11px; color: var(--text-low); }
+
+/* --- 抽屉底部：硬约束入口 --- */
+
+.context-hard-link {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  margin-top: var(--space-4);
+  padding: var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.context-hard-link:hover { border-color: var(--border-strong); }
+.context-hard-link-text { flex: 1; font-size: 12px; color: var(--text-mid); }
+.context-hard-link-action { font-size: 12px; color: var(--text-low); white-space: nowrap; }
 
 /* --- 窄屏 --- */
 

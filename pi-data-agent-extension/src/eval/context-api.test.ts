@@ -138,6 +138,8 @@ describe("v0.25 /api/context", () => {
     const router = createContextRouter(makeDeps());
     const { body } = await invoke(router, "get", "/api/context/latest");
     expect(body.data.mode).toBe("runtime");
+    // latest 里带 mode，前端据此决定「直接用」还是「回 /estimated 重算」
+    expect(typeof body.data.seq).toBe("number");
   });
 
   it("sections/:id 返回全文，不受 4000 字限制；未知 id → 404", async () => {
@@ -190,5 +192,15 @@ describe("v0.25 /api/context", () => {
     expect(body.data).toHaveLength(20);
     expect(body.data[0]).not.toHaveProperty("sections");
     expect(body.data[19].seq).toBe(25);
+  });
+
+  it("history 只含真实轮次：反复生成预估不会灌满历史", async () => {
+    for (let i = 0; i < 3; i++) recordContextSnapshot(snapshotInput());
+    for (let i = 0; i < 40; i++) recordContextSnapshot(snapshotInput({ mode: "estimated" }));
+
+    const router = createContextRouter(makeDeps());
+    const { body } = await invoke(router, "get", "/api/context/history");
+    expect(body.data).toHaveLength(3);
+    expect(body.data.every((s: { mode: string }) => s.mode === "runtime")).toBe(true);
   });
 });

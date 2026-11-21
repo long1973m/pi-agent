@@ -100,6 +100,38 @@ describe("v0.25 前端结构", () => {
     expect(block).toContain("共 ${s.totals.sections} 段");
   });
 
+  it("观测到的回归：latest 只信 runtime，预估必须重算", () => {
+    const block = appJs.slice(appJs.indexOf("async fetchSnapshot()"), appJs.indexOf("async ensureCatalog()"));
+    // latest 直接 return 会让数据改动后的旧预估一直挂着
+    expect(block).toMatch(/latest\.mode === "runtime"/);
+    expect(block).toContain("/context/estimated");
+  });
+
+  it("观测到的回归：滚动锁要锁 .content / .sidebar，不是 body", () => {
+    expect(css).toMatch(/body\.drawer-open \.content[\s\S]{0,120}overflow:\s*hidden/);
+    expect(css).toMatch(/body\.drawer-open \.sidebar/);
+  });
+
+  it("导航组内不再重复显示单段预算", () => {
+    const block = appJs.slice(appJs.indexOf("renderSections(root, snapshot)"), appJs.indexOf("toggleSection(el, id)"));
+    expect(block).toContain("hideBudget");
+    expect(block).toMatch(/if \(s\.budget && !opts\.hideBudget\)/);
+  });
+
+  it("抽屉有硬约束入口，跳到知识页的 AI 注入", () => {
+    const block = appJs.slice(
+      appJs.indexOf("async renderDrawerHardConstraints"),
+      appJs.indexOf("// ------------------------------------------------------------ 知识页"),
+    );
+    expect(block.length).toBeGreaterThan(200);
+    expect(block).toContain('Dashboard.switchTab("knowledge", "context")');
+    expect(block).toMatch(/this\.open/); // 异步回来时抽屉可能已关
+  });
+
+  it("预估模式下技能清单给出原因，而不是整块消失", () => {
+    expect(appJs).toContain("首次对话后显示（技能目录在真实轮次里才有）");
+  });
+
   it("常驻条与抽屉的 [hidden] 有显式兜底（否则 display:flex 会盖掉）", () => {
     expect(css).toMatch(/\.context-strip\[hidden\][\s\S]*?display:\s*none/);
     expect(css).toMatch(/\.context-drawer\[hidden\][\s\S]*?display:\s*none/);

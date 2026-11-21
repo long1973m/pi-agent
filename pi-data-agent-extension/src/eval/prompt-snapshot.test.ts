@@ -55,25 +55,40 @@ describe("v0.25 快照存储", () => {
     expect(listSnapshotSummaries()[0].seq).toBe(6);
   });
 
-  it("历史摘要按写入顺序，且不含 sections", () => {
+  it("历史摘要按写入顺序，且不含 sections / estimated", () => {
     recordContextSnapshot(makeInput());
     recordContextSnapshot(makeInput("estimated"));
+    recordContextSnapshot(makeInput());
     const summaries = listSnapshotSummaries();
-    expect(summaries.map((s) => s.seq)).toEqual([1, 2]);
+    // estimated 不进环形缓冲：历史只留真实轮次
+    expect(summaries.map((s) => s.seq)).toEqual([1, 3]);
+    expect(summaries.every((s) => s.mode === "runtime")).toBe(true);
     expect(summaries[0]).not.toHaveProperty("sections");
-    expect(summaries[1].mode).toBe("estimated");
   });
 
   it("getLatestRuntimeSnapshot 跳过 estimated；没有 runtime 时返回 null", () => {
     recordContextSnapshot(makeInput("runtime"));
     recordContextSnapshot(makeInput("estimated"));
     expect(getLatestRuntimeSnapshot()?.seq).toBe(1);
-    expect(getLatestSnapshot()?.seq).toBe(2);
+    expect(getLatestSnapshot()?.seq).toBe(1);
 
     resetContextStore();
     recordContextSnapshot(makeInput("estimated"));
     expect(getLatestRuntimeSnapshot()).toBeNull();
     expect(getLatestSnapshot()?.mode).toBe("estimated");
+  });
+
+  it("estimated 不占环形缓冲：刷 30 次预估也不挤掉真实轮次", () => {
+    for (let i = 0; i < MAX_SNAPSHOTS; i++) recordContextSnapshot(makeInput());
+    const before = getLatestRuntimeSnapshot();
+    for (let i = 0; i < 30; i++) recordContextSnapshot(makeInput("estimated"));
+
+    expect(snapshotCount()).toBe(MAX_SNAPSHOTS);
+    expect(getLatestRuntimeSnapshot()?.seq).toBe(before?.seq);
+    expect(listSnapshotSummaries()).toHaveLength(MAX_SNAPSHOTS);
+    // 预估仍然可读，只是存在单独的槽位里
+    expect(getLatestSnapshot()?.mode).toBe("runtime");
+    expect(getLatestSnapshot()?.seq).toBe(before?.seq);
   });
 
   it("clearContextSnapshots 后 latest 为 null，序号重新从 1 开始", () => {
@@ -89,7 +104,7 @@ describe("v0.25 快照存储", () => {
     await expect(assembleEstimatedSnapshot()).resolves.toBeNull();
   });
 
-  it("estimated 结果写入缓冲，并在缓存期内复用（不重复调用 assembler）", async () => {
+  it("estimated 结果落在独立槽位，并在缓存期内复用（不重复调用 assembler）", async () => {
     const assembler = vi.fn(async () => makeInput("estimated"));
     registerContextAssembler(assembler);
 
@@ -99,7 +114,10 @@ describe("v0.25 快照存储", () => {
     expect(first?.mode).toBe("estimated");
     expect(second?.seq).toBe(first?.seq);
     expect(assembler).toHaveBeenCalledTimes(1);
-    expect(snapshotCount()).toBe(1);
+    // 不进环形缓冲
+    expect(snapshotCount()).toBe(0);
+    expect(listSnapshotSummaries()).toHaveLength(0);
+    expect(getLatestSnapshot()?.seq).toBe(first?.seq);
   });
 
   it("缓存过期后重新生成", async () => {
@@ -112,7 +130,7 @@ describe("v0.25 快照存储", () => {
     await assembleEstimatedSnapshot();
 
     expect(assembler).toHaveBeenCalledTimes(2);
-    expect(snapshotCount()).toBe(2);
+    expect(snapshotCount()).toBe(0);
   });
 
   it("assembler 抛错时返回 null 且不缓存失败", async () => {

@@ -5,7 +5,8 @@
  * 读取；与 `src/runtime-state.ts` 是同一个「模块级单例」模式。
  *
  * 不写盘、不回放：
- * - 只保留最近 20 条（runtime + estimated 混存）
+ * - 环形缓冲只存 **runtime** 快照，最近 20 条；estimated 单独占一个槽位
+ *   （页面反复刷新不该把真实轮次挤掉，P2 的「最近 20 轮」只应有真实轮次）
  * - `rendered` 不入快照（几十 KB 没必要常驻）；需要全文时按 section 取
  * - estimated 分支由 `session_start` 注册的 assembler 生成，结果缓存 5 秒
  *   （扫全表很贵，打开抽屉不该每次都付这个代价）
@@ -13,7 +14,7 @@
 
 import type { ContextSnapshot } from "./types.js";
 
-/** 环形缓冲容量 */
+/** 环形缓冲容量（runtime 快照） */
 export const MAX_SNAPSHOTS = 20;
 
 /** estimated 快照缓存时长 */
@@ -24,18 +25,29 @@ type ContextAssembler = () => Promise<SnapshotInput | null>;
 
 let seq = 0;
 let snapshots: ContextSnapshot[] = [];
+/** 当前预估快照（只保留最新一条，不进环形缓冲） */
+let estimatedSnapshot: ContextSnapshot | null = null;
 let assembler: ContextAssembler | null = null;
 
 let estimatedPromise: Promise<ContextSnapshot | null> | null = null;
 let estimatedAt = 0;
 
-/** 写入一条快照（runtime 与 estimated 都走这里） */
+/**
+ * 写入一条快照。
+ *
+ * runtime 进环形缓冲；estimated 只替换单槽位——否则长时间不提问、页面反复刷新，
+ * 20 个槽位会被预估快照填满，真实轮次的历史就丢了。
+ */
 export function recordContextSnapshot(input: SnapshotInput): ContextSnapshot {
   const snapshot: ContextSnapshot = {
     ...input,
     seq: ++seq,
     createdAt: new Date().toISOString(),
   };
+  if (input.mode === "estimated") {
+    estimatedSnapshot = snapshot;
+    return snapshot;
+  }
   snapshots.push(snapshot);
   if (snapshots.length > MAX_SNAPSHOTS) {
     snapshots = snapshots.slice(snapshots.length - MAX_SNAPSHOTS);
@@ -43,9 +55,10 @@ export function recordContextSnapshot(input: SnapshotInput): ContextSnapshot {
   return snapshot;
 }
 
-/** 最新一条（不论模式）；空缓冲返回 null */
+/** 最新一条：优先环形缓冲（runtime），没有真实轮次时回落到预估 */
 export function getLatestSnapshot(): ContextSnapshot | null {
-  return snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
+  if (snapshots.length > 0) return snapshots[snapshots.length - 1];
+  return estimatedSnapshot;
 }
 
 /** 最新一条 runtime 快照；没有则 null（界面用它在 estimated 之前优先展示真实轮次） */
@@ -124,6 +137,7 @@ export async function assembleEstimatedSnapshot(): Promise<ContextSnapshot | nul
 /** 清空缓冲与序号（session_shutdown / 测试） */
 export function clearContextSnapshots(): void {
   snapshots = [];
+  estimatedSnapshot = null;
   seq = 0;
   estimatedPromise = null;
   estimatedAt = 0;
