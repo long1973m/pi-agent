@@ -1,0 +1,118 @@
+/**
+ * v0.25 P1-2~P1-5 — 前端结构验收（静态检查，不起浏览器）
+ *
+ * 断言执行说明 §8 里可以静态验证的项：
+ * - 没有新增一级 Tab / Alt 映射不变
+ * - 常驻条、抽屉、知识子 Tab、概览卡挂载点存在
+ * - 深链参数贯通 switchTab → switchSubTab
+ * - 提示词正文只走 textContent，不拼 innerHTML
+ * - 窄屏与 [hidden] 兜底样式存在
+ */
+
+import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const staticDir = join(dirname(fileURLToPath(import.meta.url)), "..", "dashboard", "static");
+const html = readFileSync(join(staticDir, "index.html"), "utf-8");
+const appJs = readFileSync(join(staticDir, "app.js"), "utf-8");
+const css = readFileSync(join(staticDir, "style.css"), "utf-8");
+
+describe("v0.25 前端结构", () => {
+  it("没有新增一级 Tab，VALID_TABS 与 Alt 映射保持 9 项", () => {
+    const match = appJs.match(/const VALID_TABS = \[([^\]]+)\]/);
+    expect(match).not.toBeNull();
+    const tabs = match![1].split(",").map((v) => v.trim().replace(/["']/g, ""));
+    expect(tabs).toEqual([
+      "chat", "board", "overview", "data", "query", "knowledge", "assets", "automation", "sql-history",
+    ]);
+
+    const navItems = html.match(/class="nav-item[^"]*" data-tab=/g) ?? [];
+    expect(navItems.length).toBe(9);
+  });
+
+  it("对话页常驻条与全局抽屉已挂载", () => {
+    expect(html).toContain('id="chat-context-strip"');
+    expect(html).toContain('id="chat-context-strip-text"');
+    expect(html).toContain('id="context-drawer"');
+    expect(html).toContain('id="context-drawer-backdrop"');
+    expect(html).toContain('id="context-drawer-body"');
+    expect(html).toContain('aria-modal="true"');
+
+    // 常驻条在 chat-banner 之后、chat-messages 之前
+    const banner = html.indexOf('id="chat-banner"');
+    const strip = html.indexOf('id="chat-context-strip"');
+    const messages = html.indexOf('id="chat-messages"');
+    expect(banner).toBeGreaterThan(-1);
+    expect(strip).toBeGreaterThan(banner);
+    expect(messages).toBeGreaterThan(strip);
+  });
+
+  it("知识页第 4 子 Tab「AI 注入」与面板存在", () => {
+    expect(html).toContain('data-subtab="context"');
+    expect(html).toContain("AI 注入</button>");
+    expect(html).toContain('id="knowledge-sub-context"');
+    expect(html).toContain('id="context-page"');
+  });
+
+  it("深链贯通：switchTab 第二参 → switchSubTab；概览卡跳知识页", () => {
+    expect(appJs).toMatch(/function switchTab\(tabId, subId\)/);
+    expect(appJs).toContain("if (subId) switchSubTab(tabId, subId)");
+    expect(appJs).toMatch(/openRouteFromString\(route\)/);
+    expect(appJs).toContain('Dashboard.switchTab("knowledge", "context")');
+    expect(appJs).toContain('tabId === "knowledge" && subId === "context"');
+    expect(appJs).toContain("ContextModule.renderPage()");
+  });
+
+  it("界面只用 four 个读接口（history 按约定 v1 不展示）", () => {
+    for (const path of [
+      "/context/latest",
+      "/context/estimated",
+      "/context/catalog",
+      "/context/sections/",
+    ]) {
+      expect(appJs).toContain(path);
+    }
+    expect(appJs).not.toContain("/context/history");
+    // 检查器不做任何写请求
+    const contextBlock = appJs.slice(appJs.indexOf("const ContextModule ="), appJs.indexOf("window.ContextModule ="));
+    expect(contextBlock).not.toMatch(/method:\s*["'](POST|PATCH|DELETE|PUT)["']/);
+  });
+
+  it("提示词正文只用 textContent，不拼进 innerHTML", () => {
+    const block = appJs.slice(appJs.indexOf("const ContextModule ="), appJs.indexOf("window.ContextModule ="));
+    // 段正文 / 工具描述 / 技能描述 / 硬约束取值都走 textContent
+    expect(block).toContain("pre.textContent = s.text");
+    expect(block).toContain("desc.textContent = t.description");
+    expect(block).toContain("value.textContent = h.value");
+    // 不允许把 section.text 插入 innerHTML
+    expect(block).not.toMatch(/innerHTML[^;]*\$\{[^}]*\.text\b/);
+  });
+
+  it("交互细节：Esc / 焦点回退 / 背景滚动锁定 / 复制回退", () => {
+    const block = appJs.slice(appJs.indexOf("const ContextModule ="), appJs.indexOf("window.ContextModule ="));
+    expect(block).toContain('e.key === "Escape"');
+    expect(block).toContain("this.lastFocus.focus()");
+    expect(block).toContain('document.body.classList.add("drawer-open")');
+    expect(block).toContain("copyToClipboard(");
+    // 复制内容带生成时间与段数，避免脱离上下文使用
+    expect(block).toContain("共 ${s.totals.sections} 段");
+  });
+
+  it("常驻条与抽屉的 [hidden] 有显式兜底（否则 display:flex 会盖掉）", () => {
+    expect(css).toMatch(/\.context-strip\[hidden\][\s\S]*?display:\s*none/);
+    expect(css).toMatch(/\.context-drawer\[hidden\][\s\S]*?display:\s*none/);
+  });
+
+  it("窄屏：720px 下抽屉全宽、工具单列", () => {
+    const narrow = css.slice(css.indexOf("@media (max-width: 720px)"));
+    expect(narrow).toContain(".context-drawer { width: 100vw; }");
+    expect(narrow).toContain(".context-tools-grid { grid-template-columns: 1fr; }");
+  });
+
+  it("预估模式有明确标注与「实际以运行时为准」", () => {
+    expect(appJs).toContain("实际以运行时为准");
+    expect(appJs).toContain('s.mode === "estimated"');
+  });
+});

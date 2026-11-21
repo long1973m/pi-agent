@@ -69,6 +69,13 @@
       </div>
       <div class="panel-body chat-panel" id="chat-panel">
         <div class="chat-banner" id="chat-banner" hidden></div>
+        <!-- v0.25: AI 本轮看到的（常驻条；无快照时隐藏） -->
+        <button class="context-strip" id="chat-context-strip" hidden
+                onclick="ContextModule.openDrawer()">
+          <span class="context-strip-dot"></span>
+          <span id="chat-context-strip-text"></span>
+          <span class="context-strip-link">查看详情</span>
+        </button>
         <div class="chat-messages" id="chat-messages">
           <div class="empty-state-rich">
             <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg></span>
@@ -259,6 +266,7 @@
           <button class="subtab active" data-subtab="dictionary" onclick="Dashboard.switchSubTab('knowledge','dictionary')">字段字典</button>
           <button class="subtab" data-subtab="metrics" onclick="Dashboard.switchSubTab('knowledge','metrics')">指标口径</button>
           <button class="subtab" data-subtab="verified" onclick="Dashboard.switchSubTab('knowledge','verified')">已验证口径</button>
+          <button class="subtab" data-subtab="context" onclick="Dashboard.switchSubTab('knowledge','context')">AI 注入</button>
         </div>
         <div class="subtab-panel active" id="knowledge-sub-dictionary">
           <section class="panel">
@@ -285,6 +293,12 @@
               <p class="empty-state">加载中…</p>
             </div>
           </section>
+        </div>
+        <!-- v0.25: AI 注入（只读检查器；与对话页抽屉同一份数据） -->
+        <div class="subtab-panel" id="knowledge-sub-context">
+          <div class="panel-body" id="context-page">
+            <div class="empty-state-rich"><p class="empty-state-text">加载中…</p></div>
+          </div>
         </div>
       </div>
     </div>
@@ -412,6 +426,21 @@
       </div>
     </div>
 
+    <!-- v0.25: AI 注入抽屉（全局，覆盖在任何 Tab 之上） -->
+    <div class="drawer-backdrop" id="context-drawer-backdrop" hidden
+         onclick="ContextModule.closeDrawer()"></div>
+    <aside class="context-drawer" id="context-drawer" hidden
+           role="dialog" aria-modal="true" aria-labelledby="context-drawer-title">
+      <header class="context-drawer-head">
+        <div>
+          <h3 id="context-drawer-title">AI 本轮看到的</h3>
+          <p class="context-drawer-sub" id="context-drawer-sub"></p>
+        </div>
+        <button class="btn btn-sm btn-ghost" onclick="ContextModule.closeDrawer()"
+                aria-label="关闭">✕</button>
+      </header>
+      <div class="context-drawer-body" id="context-drawer-body"></div>
+    </aside>
   </main>
 </div>
 <div class="toast-container" id="toast-container"></div>

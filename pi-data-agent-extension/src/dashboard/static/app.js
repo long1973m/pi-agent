@@ -374,7 +374,11 @@
     item.addEventListener("click", () => switchTab(item.dataset.tab));
   });
 
-  function switchTab(tabId) {
+  /**
+   * v0.25: 可选第二参 subId，用于深链（如「去编辑」跳到 知识 > 指标口径）。
+   * 不传时行为与旧版完全一致。
+   */
+  function switchTab(tabId, subId) {
     navItems.forEach((n) => n.classList.toggle("active", n.dataset.tab === tabId));
     panels.forEach((p) => p.classList.toggle("active", p.id === `tab-${tabId}`));
     if (VALID_TABS.includes(tabId)) {
@@ -391,6 +395,12 @@
       tabInitialized[tabId] = true;
       loadTab(tabId);
     }
+
+    // v0.25: 深链子 Tab（等懒加载完成后再切，子面板的数据钩子由 switchSubTab 触发）
+    if (subId) switchSubTab(tabId, subId);
+
+    // v0.25: 进入对话页时刷新一次常驻条（快照可能在上次离开后才产生）
+    if (tabId === "chat" && window.ContextModule) ContextModule.refreshStrip();
   }
 
   /** 按 Tab 加载对应模块（首次进入或强制刷新时调用） */
@@ -436,6 +446,8 @@
       VerifiedQueriesModule.load();
     } else if (tabId === "automation" && subId === "alerts") {
       AutomationModule.renderAlerts();
+    } else if (tabId === "knowledge" && subId === "context") {
+      ContextModule.renderPage();
     }
   }
 
@@ -616,7 +628,10 @@
               <div class="overview-step"><span class="overview-step-num">4</span><div><strong>自动化</strong><p>定时任务按 cron 周期跑数出报告，连续失败自动暂停。</p></div></div>
             </div>
           </section>
+          <div id="overview-context-card"></div>
         `;
+        // v0.25: 空项目也给 AI 注入入口（未提问时显示「提问后显示」）
+        void ContextModule.renderOverviewCard();
         return;
       }
 
@@ -708,6 +723,8 @@
 
         <div class="stat-grid">${cardsHtml}</div>
 
+        <div id="overview-context-card"></div>
+
         <section class="panel">
           <div class="semantics-section-title">待处理
             ${attention.length > 0 ? `<span class="count-badge">${attention.length}</span>` : ""}
@@ -720,6 +737,8 @@
           ${recentHtml}
         </section>
       `;
+      // v0.25: 概览入口卡（数据来自 /api/context/*，不新增 overview 后端字段）
+      void ContextModule.renderOverviewCard();
     },
   };
 
@@ -3876,6 +3895,589 @@
     },
   };
 
+
+  // ========================================================================
+  // v0.25: AI 注入检查器（只读）
+  // 数据：GET /api/context/{latest,estimated,catalog,sections/:id}
+  // 入口：对话页常驻条 + 右侧抽屉；知识 > AI 注入；概览入口卡
+  // 安全：提示词正文一律 textContent；只有内部生成的标签走 innerHTML
+  // ========================================================================
+
+  const CONTEXT_SOURCE_LABELS = { builtin: "内置", project: "项目", user: "用户", auto: "自动" };
+  const CONTEXT_SOURCE_CLASS = {
+    builtin: "source-builtin",
+    project: "source-project",
+    user: "source-user",
+    auto: "source-auto",
+  };
+  const CONTEXT_NAV_IDS = ["P-02", "P-03", "P-04"];
+
+  const ContextModule = {
+    snapshot: null,
+    catalog: null,
+    open: false,
+    expanded: new Set(),
+    fullText: new Map(),
+    lastFocus: null,
+    keyHandler: null,
+
+    fmt(n) {
+      return Number(n || 0).toLocaleString("en-US");
+    },
+
+    timeLabel(iso) {
+      if (!iso) return "";
+      try {
+        return new Date(iso).toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+      } catch {
+        return "";
+      }
+    },
+
+    /** 最新快照；没有真实轮次时回落到预估 */
+    async fetchSnapshot() {
+      try {
+        const latest = (await api.fetch("/context/latest")).data;
+        if (latest) return latest;
+      } catch { /* 后端不可用 → 试预估 */ }
+      try {
+        return (await api.fetch("/context/estimated")).data;
+      } catch {
+        return null;
+      }
+    },
+
+    async ensureCatalog() {
+      if (this.catalog) return this.catalog;
+      try {
+        this.catalog = (await api.fetch("/context/catalog")).data;
+      } catch {
+        this.catalog = null;
+      }
+      return this.catalog;
+    },
+
+    // ------------------------------------------------------------ 常驻条
+
+    async refreshStrip() {
+      this.snapshot = await this.fetchSnapshot();
+      this.renderStrip();
+      if (this.open) this.renderDrawer();
+      return this.snapshot;
+    },
+
+    renderStrip() {
+      const strip = document.getElementById("chat-context-strip");
+      const text = document.getElementById("chat-context-strip-text");
+      if (!strip || !text) return;
+      const s = this.snapshot;
+      if (!s) {
+        strip.hidden = true;
+        strip.classList.remove("is-estimated");
+        text.textContent = "";
+        return;
+      }
+      const t = s.totals || {};
+      const prefix = s.mode === "estimated" ? "预估上下文" : "AI 本轮看到";
+      const truncated = t.truncatedSections ? ` · ${t.truncatedSections} 段被截断` : "";
+      text.textContent = `${prefix} ${t.sections || 0} 段 · ${this.fmt(t.chars)} 字${truncated}`;
+      strip.hidden = false;
+      strip.classList.toggle("is-estimated", s.mode === "estimated");
+    },
+
+    // ------------------------------------------------------------ 抽屉
+
+    async openDrawer() {
+      const drawer = document.getElementById("context-drawer");
+      const backdrop = document.getElementById("context-drawer-backdrop");
+      if (!drawer || !backdrop) return;
+
+      this.lastFocus = document.activeElement;
+      drawer.hidden = false;
+      backdrop.hidden = false;
+      this.open = true;
+      // 先挂到页面上再加类，过渡动画才会生效
+      requestAnimationFrame(() => {
+        drawer.classList.add("open");
+        document.body.classList.add("drawer-open");
+      });
+
+      await this.ensureCatalog();
+      await this.refreshStrip();
+      this.bindKeys();
+      const closeBtn = drawer.querySelector(".context-drawer-head button");
+      if (closeBtn) closeBtn.focus();
+    },
+
+    closeDrawer() {
+      const drawer = document.getElementById("context-drawer");
+      const backdrop = document.getElementById("context-drawer-backdrop");
+      this.open = false;
+      this.unbindKeys();
+      if (drawer) {
+        drawer.classList.remove("open");
+        drawer.hidden = true;
+      }
+      if (backdrop) backdrop.hidden = true;
+      document.body.classList.remove("drawer-open");
+      if (this.lastFocus && typeof this.lastFocus.focus === "function") this.lastFocus.focus();
+      this.lastFocus = null;
+    },
+
+    bindKeys() {
+      if (this.keyHandler) return;
+      this.keyHandler = (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          this.closeDrawer();
+          return;
+        }
+        if (e.key !== "Tab") return;
+        const drawer = document.getElementById("context-drawer");
+        if (!drawer) return;
+        const focusables = Array.from(
+          drawer.querySelectorAll("button, a[href], [tabindex]:not([tabindex='-1'])")
+        ).filter((el) => !el.disabled && el.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      };
+      document.addEventListener("keydown", this.keyHandler);
+    },
+
+    unbindKeys() {
+      if (this.keyHandler) {
+        document.removeEventListener("keydown", this.keyHandler);
+        this.keyHandler = null;
+      }
+    },
+
+    renderDrawer() {
+      const body = document.getElementById("context-drawer-body");
+      const sub = document.getElementById("context-drawer-sub");
+      if (!body) return;
+      const s = this.snapshot;
+
+      if (!s) {
+        body.innerHTML = "";
+        const empty = document.createElement("div");
+        empty.className = "empty-state-rich";
+        empty.innerHTML = '<p class="empty-state-title">还没有提问记录</p><p class="empty-state-text">提一个问题后，这里会显示 AI 本轮收到的上下文。</p>';
+        body.appendChild(empty);
+        if (sub) sub.textContent = "";
+        return;
+      }
+
+      const t = s.totals || {};
+      if (sub) {
+        const head = s.mode === "estimated"
+          ? "预估 · 实际以运行时为准"
+          : `第 ${s.seq} 轮${s.promptPreview ? " · " + s.promptPreview : ""}`;
+        sub.textContent = `${head} · ${this.timeLabel(s.createdAt)} · ${this.fmt(t.chars)} 字 ≈ ${this.fmt(t.tokens)} tokens`;
+      }
+
+      body.innerHTML = "";
+      const wrap = document.createElement("div");
+      wrap.className = "context-drawer-content";
+      body.appendChild(wrap);
+
+      this.renderSections(wrap, s);
+      this.renderTools(wrap, s);
+      this.renderSkills(wrap, s);
+
+      const actions = document.createElement("div");
+      actions.className = "context-drawer-actions";
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "btn btn-sm";
+      copyBtn.textContent = "复制完整上下文";
+      copyBtn.onclick = () => this.copyFull();
+      actions.appendChild(copyBtn);
+      if (s.mode === "estimated") {
+        const hint = document.createElement("span");
+        hint.className = "context-hint";
+        hint.textContent = "尚未提问，展示的是预估上下文";
+        actions.appendChild(hint);
+      }
+      wrap.appendChild(actions);
+    },
+
+    // ------------------------------------------------------------ 段列表
+
+    renderSections(root, snapshot) {
+      const title = document.createElement("div");
+      title.className = "semantics-section-title";
+      title.textContent = "注入段（按真实顺序）";
+      root.appendChild(title);
+
+      const list = document.createElement("div");
+      list.className = "context-sections";
+      root.appendChild(list);
+
+      const navSections = snapshot.sections.filter((s) => CONTEXT_NAV_IDS.includes(s.id));
+      const navChars = navSections.reduce((sum, s) => sum + (s.chars || 0), 0);
+      const navBudget = (navSections.find((s) => s.budget) || {}).budget || 0;
+
+      let navGroup = null;
+      for (const s of snapshot.sections) {
+        if (s.id === "P-02") {
+          navGroup = document.createElement("div");
+          navGroup.className = "context-nav-group";
+          const head = document.createElement("div");
+          head.className = "context-group-head";
+          head.innerHTML =
+            `<span>数据导航组</span>` +
+            `<span class="context-group-meta num">${this.fmt(navChars)}${navBudget ? " / " + this.fmt(navBudget) : ""} 字</span>`;
+          navGroup.appendChild(head);
+          if (navBudget) {
+            const bar = document.createElement("div");
+            bar.className = "context-budget";
+            const fill = document.createElement("div");
+            fill.className = "context-budget-fill";
+            fill.style.width = `${Math.min(100, Math.round((navChars / navBudget) * 100))}%`;
+            if (navChars > navBudget) fill.classList.add("over");
+            bar.appendChild(fill);
+            navGroup.appendChild(bar);
+          }
+          list.appendChild(navGroup);
+        }
+        const target = CONTEXT_NAV_IDS.includes(s.id) && navGroup ? navGroup : list;
+        this.renderSection(target, s);
+      }
+    },
+
+    renderSection(container, s) {
+      const empty = !s.text;
+      const el = document.createElement("div");
+      el.className = `context-section${empty ? " is-empty" : ""}`;
+      el.dataset.id = s.id;
+
+      const head = document.createElement("button");
+      head.type = "button";
+      head.className = "context-section-head";
+      head.disabled = empty;
+
+      const srcLabel = CONTEXT_SOURCE_LABELS[s.source] || s.source;
+      const srcClass = CONTEXT_SOURCE_CLASS[s.source] || "source-builtin";
+      const meta = [];
+      if (empty) {
+        meta.push(s.emptyReason || "未注入");
+      } else {
+        meta.push(`${this.fmt(s.chars)} 字`);
+        if (s.budget) meta.push(`/ ${this.fmt(s.budget)}`);
+        meta.push(`≈${this.fmt(s.tokens)}`);
+        if (s.items) meta.push(`${this.fmt(s.items)} 条`);
+        if (s.omitted) meta.push(`另有 ${this.fmt(s.omitted)} 条未列出`);
+      }
+      head.innerHTML =
+        `<span class="context-badge ${srcClass}">${srcLabel}</span>` +
+        `<span class="context-section-title">${escapeHtml(s.title)}</span>` +
+        `<span class="context-section-id num">${escapeHtml(s.id)}</span>` +
+        `<span class="context-section-meta num">${escapeHtml(meta.join(" · "))}</span>` +
+        (s.truncated && !empty ? '<span class="context-badge layer-warn">⚠ 已截断</span>' : "") +
+        (empty ? "" : '<span class="context-caret" aria-hidden="true">›</span>');
+
+      const bodyEl = document.createElement("div");
+      bodyEl.className = "context-section-body";
+      bodyEl.hidden = true;
+
+      const pre = document.createElement("pre");
+      pre.className = "context-text";
+      pre.textContent = s.text || "";
+      bodyEl.appendChild(pre);
+
+      const actions = document.createElement("div");
+      actions.className = "context-section-actions";
+      if (s.textTruncated) {
+        const more = document.createElement("button");
+        more.className = "btn btn-sm";
+        more.textContent = "展开全文";
+        more.onclick = () => this.loadFullSection(s.id);
+        actions.appendChild(more);
+      }
+      if (s.editRoute) {
+        const edit = document.createElement("button");
+        edit.className = "btn btn-sm btn-ghost";
+        edit.textContent = "去编辑";
+        edit.onclick = () => this.goEdit(s.editRoute);
+        actions.appendChild(edit);
+      }
+      if (actions.children.length > 0) bodyEl.appendChild(actions);
+
+      if (!empty) head.onclick = () => this.toggleSection(el, s.id);
+      el.appendChild(head);
+      el.appendChild(bodyEl);
+      container.appendChild(el);
+    },
+
+    toggleSection(el, id) {
+      const body = el.querySelector(".context-section-body");
+      if (!body) return;
+      const willOpen = body.hidden;
+      body.hidden = !willOpen;
+      el.classList.toggle("is-open", willOpen);
+      if (willOpen) {
+        this.expanded.add(id);
+        const s = (this.snapshot?.sections || []).find((x) => x.id === id);
+        if (s && s.textTruncated) void this.loadFullSection(id);
+      } else {
+        this.expanded.delete(id);
+      }
+    },
+
+    async loadFullSection(id) {
+      try {
+        const data = (await api.fetch(`/context/sections/${encodeURIComponent(id)}`)).data;
+        if (!data) return;
+        this.fullText.set(id, data.text || "");
+        document.querySelectorAll(`.context-section[data-id="${id}"] .context-text`).forEach((pre) => {
+          pre.textContent = data.text || "";
+        });
+        document.querySelectorAll(`.context-section[data-id="${id}"] .context-section-actions .btn`).forEach((btn) => {
+          if (btn.textContent === "展开全文") btn.remove();
+        });
+      } catch (err) {
+        showToast(`加载全文失败：${err.message}`, "error");
+      }
+    },
+
+    async copyFull() {
+      const s = this.snapshot;
+      if (!s) return;
+      const lines = [];
+      const stamp = s.mode === "estimated" ? "预估" : `第 ${s.seq} 轮`;
+      lines.push(`AI 注入上下文 · ${stamp} · ${formatDate(s.createdAt)}`);
+      lines.push(`共 ${s.totals.sections} 段 · ${this.fmt(s.totals.chars)} 字 ≈ ${this.fmt(s.totals.tokens)} tokens`);
+      lines.push("");
+      for (const sec of s.sections) {
+        let text = this.fullText.get(sec.id);
+        if (text === undefined) {
+          if (sec.textTruncated) {
+            try {
+              const res = await api.fetch(`/context/sections/${encodeURIComponent(sec.id)}`);
+              text = res.data?.text ?? sec.text;
+            } catch {
+              text = sec.text;
+            }
+          } else {
+            text = sec.text;
+          }
+        }
+        lines.push(`[${sec.id} ${sec.title}]`);
+        lines.push(text || "（未注入）");
+        lines.push("");
+      }
+      copyToClipboard(lines.join("\n"));
+    },
+
+    goEdit(route) {
+      Dashboard.openRouteFromString(route);
+    },
+
+    // ------------------------------------------------------------ 工具 / 技能 / 硬约束
+
+    renderTools(root, snapshot) {
+      const tools = snapshot.tools || [];
+      if (tools.length === 0) return;
+      const active = tools.filter((t) => t.active).length;
+      const title = document.createElement("div");
+      title.className = "semantics-section-title";
+      title.textContent = `工具（${tools.length} 个 · ${active} 个本轮可见）`;
+      root.appendChild(title);
+
+      const grid = document.createElement("div");
+      grid.className = "context-tools-grid";
+      for (const t of tools) {
+        const card = document.createElement("div");
+        card.className = `context-tool${t.active ? "" : " is-inactive"}`;
+        const name = document.createElement("div");
+        name.className = "context-tool-name";
+        name.textContent = t.name;
+        if (!t.active) {
+          const badge = document.createElement("span");
+          badge.className = "context-badge";
+          badge.textContent = "本轮不可用";
+          name.appendChild(badge);
+        }
+        const desc = document.createElement("div");
+        desc.className = "context-tool-desc";
+        desc.textContent = t.description || "";
+        card.appendChild(name);
+        card.appendChild(desc);
+        if ((t.requiredBySkills || []).length > 0) {
+          const req = document.createElement("div");
+          req.className = "context-tool-req";
+          req.textContent = `技能依赖：${t.requiredBySkills.join("、")}`;
+          card.appendChild(req);
+        }
+        grid.appendChild(card);
+      }
+      root.appendChild(grid);
+    },
+
+    renderSkills(root, snapshot) {
+      const skills = snapshot.skills || [];
+      if (skills.length === 0) return;
+      const title = document.createElement("div");
+      title.className = "semantics-section-title";
+      title.textContent = `技能（${skills.length} 个）`;
+      root.appendChild(title);
+
+      const list = document.createElement("div");
+      list.className = "context-skills";
+      for (const s of skills) {
+        const row = document.createElement("div");
+        row.className = "context-skill";
+        const name = document.createElement("div");
+        name.className = "context-skill-name";
+        name.textContent = s.name;
+        const desc = document.createElement("div");
+        desc.className = "context-skill-desc";
+        desc.textContent = s.description || "";
+        const meta = document.createElement("div");
+        meta.className = "context-skill-meta";
+        const parts = [];
+        if ((s.requires || []).length > 0) parts.push(`依赖工具：${s.requires.join("、")}`);
+        if (s.bodyLines) parts.push(`正文 ${s.bodyLines} 行`);
+        if (s.location) parts.push(s.location);
+        meta.textContent = parts.join(" · ");
+        row.appendChild(name);
+        row.appendChild(desc);
+        row.appendChild(meta);
+        list.appendChild(row);
+      }
+      root.appendChild(list);
+    },
+
+    renderHardConstraints(root, hardConstraints) {
+      if (!hardConstraints || hardConstraints.length === 0) return;
+      const title = document.createElement("div");
+      title.className = "semantics-section-title";
+      title.textContent = "硬约束（只读）";
+      root.appendChild(title);
+
+      const list = document.createElement("div");
+      list.className = "context-hard-list";
+      for (const h of hardConstraints) {
+        const row = document.createElement("div");
+        row.className = `context-hard-row${h.enabled ? "" : " is-off"}`;
+        const label = document.createElement("span");
+        label.className = "context-hard-label";
+        label.textContent = h.label;
+        const value = document.createElement("span");
+        value.className = "context-hard-value num";
+        value.textContent = h.value;
+        const badge = document.createElement("span");
+        badge.className = "context-badge layer-hard";
+        badge.textContent = "硬约束 · 只读";
+        row.appendChild(label);
+        row.appendChild(value);
+        row.appendChild(badge);
+        list.appendChild(row);
+      }
+      root.appendChild(list);
+    },
+
+    // ------------------------------------------------------------ 知识页
+
+    async renderPage() {
+      const root = document.getElementById("context-page");
+      if (!root) return;
+      root.innerHTML = '<div class="empty-state-rich"><p class="empty-state-text">加载中…</p></div>';
+
+      const snapshot = await this.fetchSnapshot();
+      const catalog = await this.ensureCatalog();
+      this.snapshot = snapshot;
+      this.renderStrip();
+
+      root.innerHTML = "";
+      if (!snapshot) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state-rich";
+        empty.innerHTML = '<p class="empty-state-title">还没有上下文快照</p><p class="empty-state-text">提一个问题后，这里会显示 AI 本轮收到的九段注入。</p>';
+        root.appendChild(empty);
+        if (catalog) this.renderHardConstraints(root, catalog.hardConstraints);
+        return;
+      }
+
+      const banner = document.createElement("div");
+      banner.className = "context-page-banner";
+      if (snapshot.mode === "estimated") {
+        banner.innerHTML =
+          '<span class="context-badge layer-warn">预估</span>' +
+          "<span>尚未提问，展示的是预估上下文；实际以运行时为准。</span>";
+      } else {
+        banner.innerHTML =
+          `<span class="context-badge source-builtin">第 ${snapshot.seq} 轮</span>` +
+          `<span class="context-page-prompt">${escapeHtml(snapshot.promptPreview || "")}</span>` +
+          `<span class="context-hint">${escapeHtml(this.timeLabel(snapshot.createdAt))} · ${this.fmt(snapshot.totals.chars)} 字 ≈ ${this.fmt(snapshot.totals.tokens)} tokens</span>`;
+      }
+      root.appendChild(banner);
+
+      this.renderSections(root, snapshot);
+      this.renderTools(root, snapshot);
+      this.renderSkills(root, snapshot);
+      this.renderHardConstraints(root, catalog && catalog.hardConstraints);
+
+      const actions = document.createElement("div");
+      actions.className = "context-drawer-actions";
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "btn btn-sm";
+      copyBtn.textContent = "复制完整上下文";
+      copyBtn.onclick = () => this.copyFull();
+      actions.appendChild(copyBtn);
+      root.appendChild(actions);
+    },
+
+    // ------------------------------------------------------------ 概览入口卡
+
+    async renderOverviewCard() {
+      const el = document.getElementById("overview-context-card");
+      if (!el) return;
+      const s = await this.fetchSnapshot();
+      this.snapshot = s;
+      this.renderStrip();
+
+      const t = s?.totals;
+      const summary = s
+        ? `${t.sections} 段 · ${this.fmt(t.chars)} 字${t.truncatedSections ? ` · ${t.truncatedSections} 段被截断` : ""}`
+        : "提问后显示";
+      const modeTag = s?.mode === "estimated"
+        ? '<span class="context-badge layer-warn">预估</span>'
+        : '<span class="context-badge source-builtin">运行时</span>';
+
+      el.innerHTML = "";
+      const btn = document.createElement("button");
+      btn.className = "overview-context-card";
+      btn.onclick = () => Dashboard.switchTab("knowledge", "context");
+      const label = document.createElement("span");
+      label.className = "overview-context-label";
+      label.innerHTML = "AI 注入 " + modeTag;
+      const value = document.createElement("span");
+      value.className = "overview-context-value num";
+      value.textContent = summary;
+      const sub = document.createElement("span");
+      sub.className = "overview-context-sub";
+      sub.textContent = "查看 AI 本轮收到的系统提示 →";
+      btn.appendChild(label);
+      btn.appendChild(value);
+      btn.appendChild(sub);
+      el.appendChild(btn);
+    },
+  };
+
+  window.ContextModule = ContextModule;
+
   // ========================================================================
   // Init
   // ========================================================================
@@ -4432,6 +5034,8 @@
             item.streaming = false;
             this.replaceItem(item);
           }
+          // v0.25: 一轮回答结束 → 刷新「AI 注入」常驻条（快照在此刻已写入）
+          if (item && item.role === "assistant") ContextModule.refreshStrip();
           break;
         }
         case "tool_end":
@@ -5582,9 +6186,30 @@
     getWriteToken: () => writeToken,
     refreshConnections: () => ConnectionsModule.refresh(),
 
-    /** 一级 Tab 跳转（概览卡片 / 待办行 / 内部联动共用） */
-    switchTab(tabId) {
-      if (VALID_TABS.includes(tabId)) switchTab(tabId);
+    /** 一级 Tab 跳转（概览卡片 / 待办行 / 内部联动共用）；可选 subId 深链 */
+    switchTab(tabId, subId) {
+      if (VALID_TABS.includes(tabId)) switchTab(tabId, subId);
+    },
+
+    /**
+     * v0.25: 路由字符串跳转（"去编辑"链接共用）。
+     * "/knowledge?sub=metrics" → switchTab("knowledge", "metrics")
+     */
+    openRouteFromString(route) {
+      if (!route) return;
+      let tab = "overview";
+      let sub;
+      try {
+        const url = new URL(route, location.origin);
+        tab = url.pathname.replace(/^\//, "") || "overview";
+        sub = url.searchParams.get("sub") || undefined;
+      } catch {
+        return;
+      }
+      if (!VALID_TABS.includes(tab)) return;
+      switchTab(tab, sub);
+      const drawer = document.getElementById("context-drawer");
+      if (drawer && !drawer.hidden) ContextModule.closeDrawer();
     },
 
     /** 二级子 Tab 跳转（onclick 依赖 window 全局） */
@@ -5760,6 +6385,9 @@
     // v0.17: 默认落在「概览」——打开即知项目状态。
     const lastTab = localStorage.getItem(LAST_TAB_KEY);
     switchTab(lastTab && VALID_TABS.includes(lastTab) ? lastTab : "overview");
+
+    // v0.25: 首屏拉一次上下文快照（常驻条 + 概览卡共用）
+    void ContextModule.refreshStrip();
   } catch (err) {
       console.warn("[Dashboard] Init failed:", err.message);
       document.querySelectorAll(".panel-body").forEach((el) => {
