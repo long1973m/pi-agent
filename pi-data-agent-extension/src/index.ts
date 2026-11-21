@@ -21,7 +21,6 @@ import type {
 import { loadConfig, toSecurityConfig, ensureUploadsDir } from "./config.js";
 import { PersistenceManager } from "./persistence.js";
 import { SecurityChecker } from "./security.js";
-import { createHash } from "node:crypto";
 import { DuckDBEngine } from "./engine/duckdb.js";
 import { PythonStatelessEngine } from "./engine/python-stateless.js";
 import { createLogger, setLoggerDebug } from "./utils/logger.js";
@@ -46,8 +45,6 @@ import { createActiveQuestioningHandler } from "./hooks/active-questioning.js";
 import { L2DeliveredState } from "./hooks/l2-injection.js";
 import { AuditLogManager } from "./audit-log.js";
 import { TableCardStore } from "./table-cards/store.js";
-import { renderNavContext, truncateToBudget, QUERY_MEMORY_CHAR_BUDGET, CALIBER_CHAR_BUDGET } from "./navigation/nav-context.js";
-import type { NavCardInfo } from "./navigation/nav-context.js";
 import { listActiveMetricDefinitions } from "./metrics/metric-definitions.js";
 import { createGetTableCardTool } from "./tools/get-table-card.js";
 import { createRunAnalysisTemplateTool } from "./tools/run-analysis-template.js";
@@ -64,6 +61,8 @@ import { stopAllDashboards } from "./dashboard/lifecycle.js";
 import { startDashboardForProject } from "./dashboard/start-for-project.js";
 import type { DashboardDependencies } from "./dashboard/server.js";
 import { setDashboardDependencies } from "./runtime-state.js";
+import { assemblePromptContext } from "./prompt/assemble.js";
+import { recordContextSnapshot, registerContextAssembler, resetContextStore } from "./prompt/snapshot-store.js";
 import { getExploreService, cancelAllExplorations } from "./exploration/service.js";
 import type { ExploreService } from "./exploration/service.js";
 import { openBrowser } from "./utils/open-browser.js";
@@ -116,6 +115,21 @@ function toDashboardDependencies(rt: RuntimeContext): DashboardDependencies {
     security: rt.security,
     runtimeConfig: rt.config,
   };
+}
+
+/** v0.25: 读取会话 ID（失败不影响注入） */
+function safeSessionId(ctx: ExtensionContext): string | undefined {
+  try {
+    return ctx.sessionManager.getSessionId();
+  } catch {
+    return undefined;
+  }
+}
+
+/** v0.25: 提问预览——压平空白后截断，用于快照标题 */
+function previewText(text: string, maxChars: number): string {
+  const flat = (text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > maxChars ? flat.slice(0, maxChars - 1) + "…" : flat;
 }
 
 const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
@@ -252,6 +266,28 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
       },
     });
 
+    // 8.8 v0.25: 注册「预估上下文」组装器（未提问时检查器用；结果缓存 5 秒）
+    resetContextStore();
+    registerContextAssembler(async () => {
+      const current = runtime;
+      if (!current) return null;
+      const assembled = await assemblePromptContext({
+        runtime: current,
+        pi,
+        systemPrompt: "",
+        mode: "estimated",
+      });
+      return {
+        sessionId: safeSessionId(ctx),
+        mode: "estimated",
+        promptPreview: "",
+        sections: assembled.sections,
+        tools: assembled.tools,
+        skills: assembled.skills,
+        totals: assembled.totals,
+      };
+    });
+
     // 9. v0.9 A-3: 环境自检 + 欢迎引导（异步执行，不阻塞 session_start）
     void (async () => {
       try {
@@ -282,6 +318,9 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
 
   pi.on("session_shutdown", async (event: SessionShutdownEvent, ctx: ExtensionContext) => {
     logger.debug("Event: session_shutdown, reason:", event.reason);
+
+    // v0.25: 快照只在内存里；会话结束即清空（含 estimated 组装器）
+    resetContextStore();
 
     if (!runtime) return;
 
@@ -342,163 +381,31 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
   ): Promise<BeforeAgentStartEventResult> => {
     logger.debug("Event: before_agent_start");
 
-    // ======================================================================
-    // v0.10 A-4: L0 导航层（渐进式披露：常驻地图 ≤400 token + get_table_card 下钻）
-    // 替换原 "Current Data Context" 段；查询记忆/口径注入保留但各加预算上限。
-    // ======================================================================
+    // v0.25: 九段注入统一由 assemblePromptContext 拼装（逐字等于 v0.23 的硬编码拼接）。
+    // 本轮快照写入内存环形缓冲，供 Dashboard 的「AI 注入」检查器读取。
+    const assembled = await assemblePromptContext({
+      runtime,
+      pi,
+      systemPrompt: event.systemPrompt,
+      systemPromptOptions: event.systemPromptOptions,
+      mode: "runtime",
+    });
 
-    let navContext = "";
-    if (runtime?.engine) {
-      const engine = runtime.engine;
-      try {
-        const tables = await engine.getTables();
-        if (tables.length > 0) {
-          const overviews = await Promise.all(
-            tables.map((t: string) => engine.getTableOverview(t).catch(() => null))
-          );
-          const navTables = overviews
-            .filter((o): o is NonNullable<typeof o> => o !== null)
-            .map((o: NonNullable<(typeof overviews)[number]>) => ({
-              name: o.name,
-              rowCount: o.rowCount,
-              columnCount: o.columnCount,
-            }));
-
-          // 表卡片 → 导航行内容（无卡片退化为行列数）
-          const cards = new Map<string, NavCardInfo>();
-          if (runtime.tableCards) {
-            for (const card of runtime.tableCards.list().cards) {
-              cards.set(card.tableName, { summary: card.summary, tags: card.tags, stale: card.stale });
-            }
-          }
-
-          // pinned 高频/固定分析（A-5）与指标定义全量注入（A-6）
-          const pinned = runtime.queryMemory?.getPinnedEntries(10) ?? [];
-          const metrics = runtime.config
-            ? listActiveMetricDefinitions(runtime.config.projectConfigDir).map((m) => ({
-                name: m.name,
-                definition: m.definition,
-                updatedAt: m.updatedAt,
-              }))
-            : [];
-
-          navContext = renderNavContext({ tables: navTables, cards, pinned, metrics });
-        }
-      } catch (err) {
-        logger.debug("Failed to build navigation context:", err);
-      }
+    try {
+      recordContextSnapshot({
+        sessionId: safeSessionId(ctx),
+        mode: "runtime",
+        promptPreview: previewText(event.prompt, 60),
+        sections: assembled.sections,
+        tools: assembled.tools,
+        skills: assembled.skills,
+        totals: assembled.totals,
+      });
+    } catch (err) {
+      logger.debug("Failed to record context snapshot:", err);
     }
 
-    // Phase 2.5: 计算全局 schema fingerprint 并设置给 queryMemory
-    const dd = runtime?.dataDictionary;
-    const qm = runtime?.queryMemory;
-    const eng = runtime?.engine;
-    if (qm && dd && eng) {
-      try {
-        const dictionaries = dd.getAllDictionaries();
-        if (dictionaries.length > 0) {
-          const fingerprints = await Promise.all(
-            dictionaries.map(async (d) => {
-              const fp = await dd.computeFingerprint(d.tableName, eng);
-              return `${d.tableName}:${fp}`;
-            })
-          );
-          const globalFingerprint = createHash("md5").update(fingerprints.join("|")).digest("hex");
-          qm.setDatasetFingerprint(globalFingerprint);
-        }
-      } catch (err) {
-        logger.debug("Failed to compute schema fingerprint:", err);
-      }
-    }
-
-    // Phase 3: 查询记忆注入（v0.10 A-4：保留但加预算上限，超限截断）
-    let queryMemoryContext = "";
-    if (runtime?.queryMemory) {
-      queryMemoryContext = truncateToBudget(
-        runtime.queryMemory.generatePromptInjection(),
-        QUERY_MEMORY_CHAR_BUDGET,
-      );
-    }
-
-    // Phase 4: 口径记忆注入（agent.md 历史口径；v0.10 A-4：加预算上限，超限截断）
-    let caliberContext = "";
-    if (runtime?.persistence) {
-      const calibers = runtime.persistence.getRecentCalibers(10);
-      if (calibers.length > 0) {
-        caliberContext =
-          "\n\n## User Confirmed Calibers\n\n" +
-          "The user has previously confirmed the following analysis calibers. " +
-          "Do NOT re-ask about these questions — apply the confirmed assumption directly.\n\n" +
-          calibers
-            .map((c) => `- **Q: ${c.question}** → ${c.definition} (${c.appliedAssumption}) [${c.confirmedAt}]`)
-            .join("\n");
-        caliberContext = truncateToBudget(caliberContext, CALIBER_CHAR_BUDGET);
-      }
-    }
-
-    // v0.15 VQ-7: 已验证口径开场摘要（知识层 Top-N，跨会话共享轻量版；不含 SQL 全文控预算）
-    let verifiedContext = "";
-    if (runtime?.verifiedQueries) {
-      try {
-        const top = runtime.verifiedQueries.getTop(5);
-        if (top.length > 0) {
-          verifiedContext =
-            "\n\n## Verified Calibers (已验证口径)\n" +
-            "The user has verified the following query calibers (knowledge layer):\n" +
-            top
-              .map((e) => `- **Q: ${e.question}**${e.note ? ` → ${e.note}` : ""} [${e.verifiedAt.slice(0, 10)}]`)
-              .join("\n") +
-            "\nRules:\n" +
-            "- When a question clearly matches a verified caliber, query_data automatically executes the verified SQL and labels the result. Do NOT silently rewrite these calibers.\n" +
-            "- If the user intends to CHANGE a caliber, run the corrected query with use_verified:\"off\", then call verify_query(action=update) to update the entry.\n" +
-            "- When the user explicitly confirms a caliber (e.g. '就按这个口径', '记住这个口径'), call verify_query(action=confirm) ONCE to promote it into the knowledge layer.";
-          verifiedContext = truncateToBudget(verifiedContext, QUERY_MEMORY_CHAR_BUDGET);
-        }
-      } catch (err) {
-        logger.debug("Failed to build verified calibers context:", err);
-      }
-    }
-
-    // v0.7: 字典状态权重规则
-    const dictionaryStatusRules =
-      "\n\n### Data Dictionary Status Weights\n"
-      + "When referencing field meanings from the data dictionary, respect the following priority:\n"
-      + "- [已修正] user-corrected: Highest reliability. Always use userMeaning.\n"
-      + "- [已确认] user-confirmed: High reliability. Use userMeaning if available, else inferredMeaning.\n"
-      + "- [AI推测] ai-guessed: Medium reliability. Can assist understanding but MUST mark as unconfirmed in outputs.\n"
-      + "- [不确定] uncertain: Low reliability. MUST NOT be used as definitive business semantics. Ask user to clarify when critical.\n"
-      + "- When generating formal reports (Analysis Reports), fields with unconfirmed status must be noted in the limitations section.\n";
-
-    // v0.4: Session Report 触发规则
-    const sessionReportRules =
-      "\n\n### Session Report Rules\n"
-      + "- After completing a full analysis task (e.g., user asked a data question and you provided a complete answer with SQL + results + charts), proactively call generate_session_report to generate a visual session report.\n"
-      + "- When the user explicitly says \"生成报告\" / \"给我看看结果\" / \"整理分析结果\" / \"generate report\", call generate_session_report.\n"
-      + "- Do NOT call generate_session_report after every single tool call — only after a complete analysis cycle (>= 2 tool calls have been made AND the user's question has been answered).\n"
-      + "- For data-specific reports (focused on a single query's results), use generate_report instead.";
-
-    return {
-      systemPrompt: event.systemPrompt
-        + "\n\n## Pi Data Agent Extension\n\n"
-        + "You are a data analysis assistant powered by DuckDB. "
-        + "You can load CSV files, query data with SQL, describe datasets, transform data, export results, and list loaded datasets. "
-        + "Always use the provided tools rather than writing raw SQL in responses."
-        + "\n\n### Important Rules for query_data tool\n"
-        + "- When calling query_data, you MUST provide both `sql` and `user_intent`.\n"
-        + "- `user_intent` must be the user's original natural language question. Never leave it empty.\n"
-        + "- If the user's request is open-ended (e.g., 'analyze these data', 'take a look', 'what do you see'), "
-        + "DO NOT call query_data directly. Instead, call ask_clarification FIRST to clarify the analysis direction.\n"
-        + "- Only call query_data when the user's intent is clear and specific."
-        + "\n\n### Table Knowledge Rule\n"
-        + "- Before writing SQL, if you are unsure about a table's purpose, boundaries, or field meanings, "
-        + "call get_table_card with the table name FIRST. Do not guess table contents."
-        + navContext
-        + queryMemoryContext
-        + caliberContext
-        + verifiedContext
-        + dictionaryStatusRules
-        + sessionReportRules,
-    };
+    return { systemPrompt: assembled.rendered };
   });
 
   // ========================================================================
