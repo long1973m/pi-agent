@@ -8,7 +8,10 @@ export const DEFAULT_PORT = 3456;
 /** 最大端口尝试范围 */
 export const MAX_PORT_ATTEMPTS = 10;
 
-/** 端口范围结束 */
+/**
+ * 默认窗口上界（仅用于说明/兼容），实际扫描上界见 lifecycle。
+ * 扫描范围按「从指定端口起最多 MAX_PORT_ATTEMPTS 个、且不越过 65535」动态计算。
+ */
 export const MAX_PORT = DEFAULT_PORT + MAX_PORT_ATTEMPTS - 1;
 
 /** 绑定地址（固定 localhost） */

@@ -9,7 +9,7 @@
  */
 
 import type { DashboardConfig, DashboardHandle } from "./types.js";
-import { DEFAULT_PORT, MAX_PORT, BIND_HOST } from "./config.js";
+import { DEFAULT_PORT, MAX_PORT_ATTEMPTS, BIND_HOST } from "./config.js";
 
 import type { Server } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -76,10 +76,10 @@ const activeInstances = new Map<string, DashboardHandle>();
  * 启动 Dashboard 服务
  *
  * - 默认绑定 127.0.0.1:3456
- * - 端口占用时依次尝试 3457~3465
+ * - 端口不可用时从指定端口起依次尝试，最多 10 个（且不超过 65535）
  * - 同一 projectDir 重复启动时复用已有实例
  * - 写令牌从 <projectDir>/dashboard-token 加载，缺失或非法时生成并持久化
- * - 端口全部占用时抛出明确错误
+ * - 全部尝试失败时抛出明确错误，并按真实失败原因区分「被占用」与「无法监听」
  */
 export async function startDashboard(
   config: DashboardConfig,
@@ -99,8 +99,15 @@ export async function startDashboard(
   // 端口扫描
   let server: Server | null = null;
   let actualPort = port;
+  // 记录最后一次失败，用于如实报告失败原因（不再把所有失败都说成「占用」）
+  let lastError: { message: string; code?: string } | null = null;
+  let sawNonInUseError = false;
 
-  for (let attempt = 0; attempt < MAX_PORT - port + 1; attempt++) {
+  // 次数取「最多 10 个」与「不越过 65535」的较小值：
+  // 靠近上界时窗口自动收窄，避免尝试 65536+ 这类非法端口
+  const attempts = Math.min(MAX_PORT_ATTEMPTS, 65535 - port + 1);
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
     actualPort = port + attempt;
     try {
       server = await createServer(actualPort, writeToken);
@@ -108,14 +115,28 @@ export async function startDashboard(
       break;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const code =
+        typeof (err as NodeJS.ErrnoException)?.code === "string"
+          ? (err as NodeJS.ErrnoException).code
+          : undefined;
       logger.warn(`Port ${actualPort} unavailable: ${msg}`);
+      lastError = { message: msg, code };
+      // 只有拿得到 code 且不是 EADDRINUSE（如 EACCES）时，才不算「被占用」
+      if (code && code !== "EADDRINUSE") {
+        sawNonInUseError = true;
+      }
       server = null;
     }
   }
 
   if (!server) {
+    if (sawNonInUseError) {
+      throw new Error(
+        `Dashboard 无法启动：端口 ${port}~${actualPort} 均无法监听：${lastError?.message ?? "未知错误"}`
+      );
+    }
     throw new Error(
-      `Dashboard 无法启动：端口 ${port}~${MAX_PORT} 全部被占用。请关闭不需要的服务后重试。`
+      `Dashboard 无法启动：端口 ${port}~${actualPort} 全部被占用。请关闭不需要的服务，或用 --port 指定其他端口后重试。`
     );
   }
 

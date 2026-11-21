@@ -23,7 +23,7 @@ export const USAGE = `用法: pida [选项]
 面板直启入口：不进入 TUI，直接打开本地数据面板。
 
 选项:
-  --port <n>        面板端口（默认 3456，被占用时递增至 3465）
+  --port <n>        面板端口（默认 3456，被占用时依次尝试后续端口，最多 10 个）
   --open            启动后自动打开浏览器（默认）
   --no-open         不打开浏览器
   --session <id>    复用已有会话（会话文件路径或会话 ID）
@@ -56,8 +56,12 @@ export function parseArgs(argv: string[]): PidaOptions {
       case "--port": {
         const text = value();
         const port = Number(text);
-        if (!Number.isInteger(port) || port < 1 || port > 65535) {
-          throw new Error(`--port 需要 1~65535 的整数，收到: ${text}`);
+        // 下界收到 1024：1024 以下端口在非 root 下必然 EACCES，
+        // 若放行只会把权限问题伪装成「端口被占用」，报错必须说真话。
+        if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+          throw new Error(
+            `--port 需要 1024~65535 的整数（1024 以下端口需要管理员权限），收到: ${text}`
+          );
         }
         options.port = port;
         break;

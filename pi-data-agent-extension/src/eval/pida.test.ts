@@ -54,10 +54,17 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--unknown"])).toThrow("未知参数");
   });
 
-  it("--port 非 1~65535 整数抛错", () => {
-    expect(() => parseArgs(["--port", "0"])).toThrow("1~65535");
-    expect(() => parseArgs(["--port", "abc"])).toThrow("1~65535");
-    expect(() => parseArgs(["--port", "70000"])).toThrow("1~65535");
+  it("--port 非 1024~65535 整数抛错", () => {
+    expect(() => parseArgs(["--port", "0"])).toThrow("1024~65535");
+    expect(() => parseArgs(["--port", "abc"])).toThrow("1024~65535");
+    expect(() => parseArgs(["--port", "70000"])).toThrow("1024~65535");
+  });
+
+  it("--port 下界为 1024：80 抛错、1024 与 3499 合法", () => {
+    expect(() => parseArgs(["--port", "80"])).toThrow("1024~65535");
+    expect(parseArgs(["--port", "1024"]).port).toBe(1024);
+    // 3499 曾因扫描上界写死 3465 而报「全部被占用」，参数层必须放行
+    expect(parseArgs(["--port", "3499"]).port).toBe(3499);
   });
 
   it("缺少参数值抛错", () => {
