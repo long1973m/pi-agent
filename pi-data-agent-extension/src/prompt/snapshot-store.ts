@@ -37,11 +37,15 @@ let estimatedAt = 0;
  *
  * runtime 进环形缓冲；estimated 只替换单槽位——否则长时间不提问、页面反复刷新，
  * 20 个槽位会被预估快照填满，真实轮次的历史就丢了。
+ *
+ * seq 只由真实轮次递增：新会话打开面板会先生成一条预估快照，如果它消耗序号，
+ * 用户提的第一个问题就会显示成「第 2 轮」。界面的 seq 语义是「第几轮」，
+ * 预估不是一轮，所以不占用。estimated 沿用当前 seq（界面在预估模式不显示 seq）。
  */
 export function recordContextSnapshot(input: SnapshotInput): ContextSnapshot {
   const snapshot: ContextSnapshot = {
     ...input,
-    seq: ++seq,
+    seq: input.mode === "runtime" ? ++seq : seq,
     createdAt: new Date().toISOString(),
   };
   if (input.mode === "estimated") {

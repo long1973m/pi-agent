@@ -45,7 +45,16 @@ describe("v0.25 快照存储", () => {
   it("seq 从 1 开始单调递增", () => {
     expect(recordContextSnapshot(makeInput()).seq).toBe(1);
     expect(recordContextSnapshot(makeInput()).seq).toBe(2);
-    expect(recordContextSnapshot(makeInput("estimated")).seq).toBe(3);
+    // estimated 不是一轮，不消耗轮次序号
+    expect(recordContextSnapshot(makeInput("estimated")).seq).toBe(2);
+  });
+
+  it("estimated 不消耗轮次序号：先预估再首轮，首轮仍是第 1 轮", () => {
+    // 新会话打开面板 → 记录一条预估快照
+    expect(recordContextSnapshot(makeInput("estimated")).seq).toBe(0);
+    // 用户提第一个问题 → 真实轮次从 1 开始
+    expect(recordContextSnapshot(makeInput("runtime")).seq).toBe(1);
+    expect(recordContextSnapshot(makeInput("runtime")).seq).toBe(2);
   });
 
   it(`超过 ${MAX_SNAPSHOTS} 条淘汰最旧`, () => {
@@ -60,8 +69,8 @@ describe("v0.25 快照存储", () => {
     recordContextSnapshot(makeInput("estimated"));
     recordContextSnapshot(makeInput());
     const summaries = listSnapshotSummaries();
-    // estimated 不进环形缓冲：历史只留真实轮次
-    expect(summaries.map((s) => s.seq)).toEqual([1, 3]);
+    // estimated 不进环形缓冲，也不消耗序号：历史只留真实轮次
+    expect(summaries.map((s) => s.seq)).toEqual([1, 2]);
     expect(summaries.every((s) => s.mode === "runtime")).toBe(true);
     expect(summaries[0]).not.toHaveProperty("sections");
   });
