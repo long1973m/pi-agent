@@ -81,6 +81,9 @@
     const err = new Error(message);
     err.code = data.error?.code;
     err.status = res.status;
+    // v0.26: 表单要按 error.code 分支，还要读 allowedHosts / residualPath 这类
+    // 结构化字段，所以把原始响应挂上（不是每个调用方都需要，但只此一份不加成本）
+    err.data = data;
     return err;
   }
 
@@ -1418,7 +1421,13 @@
      * 注意不改变 Pi 会话所在项目——写操作（字典确认、表卡片等）仍作用于对话项目，
      * 因此这里只做浏览态切换 + 错位提示（spec §9 红线 5）。
      */
-    async select(projectId) {
+    /**
+     * 切换到某个项目。
+     *
+     * opts.keepTab（v0.26）：建项目后留在当前 Tab——用户刚在项目菜单里操作，
+     * 把他甩到「概览」是多余的跳转。
+     */
+    async select(projectId, opts = {}) {
       if (projectId === currentProjectId) {
         this.closeMenu();
         return;
@@ -1452,7 +1461,9 @@
       this.clearDegraded();
 
       // 重载当前可见 Tab
-      const active = document.querySelector(".nav-item.active")?.dataset.tab || "overview";
+      const active = opts.keepTab
+        ? (document.querySelector(".nav-item.active")?.dataset.tab || "overview")
+        : "overview";
       tabInitialized[active] = false;
       loadTab(active);
       // 侧栏连接指示器跟随项目
@@ -1517,9 +1528,171 @@
       }
     },
 
-    /** v0.26：「新建项目」入口；P1-5 换成双入口表单，P0 先沿用终端说明 */
+    /**
+     * 「新建项目」弹窗（v0.26 P1-5）。
+     *
+     * 两个入口：
+     * A. 连接数据库（默认）——填表 → POST /api/connections → 后端建目录、连库、注册
+     * B. 新建空项目——保留终端说明（P2 再做目录选择器）
+     *
+     * 密码红线：不放 localStorage / sessionStorage / URL；提交失败后清空密码框。
+     */
     openCreateDialog() {
-      this.openRegisterHint();
+      this.closeMenu();
+      if (document.querySelector(".modal-overlay.project-create-overlay")) return; // 防重复打开
+
+      const overlay = document.createElement("div");
+      overlay.className = "modal-overlay project-create-overlay";
+      overlay.innerHTML = `
+        <div class="modal-dialog project-create-dialog">
+          <div class="modal-header"><h3>新建项目</h3></div>
+          <div class="project-create-tabs">
+            <button type="button" class="project-create-tab active" data-tab="connect">连接数据库</button>
+            <button type="button" class="project-create-tab" data-tab="empty">新建空项目</button>
+          </div>
+          <form class="project-create-form" data-pane="connect" autocomplete="off">
+            <label class="field"><span>项目名称 <em>必填</em></span>
+              <input class="modal-input" name="name" type="text" placeholder="例如：订单库" required></label>
+            <div class="field-row">
+              <label class="field field-grow"><span>主机 <em>必填</em></span>
+                <input class="modal-input" name="host" type="text" placeholder="10.0.0.5" required></label>
+              <label class="field field-port"><span>端口</span>
+                <input class="modal-input" name="port" type="number" min="1" max="65535" value="3306"></label>
+            </div>
+            <div class="field-row">
+              <label class="field field-grow"><span>用户名 <em>必填</em></span>
+                <input class="modal-input" name="user" type="text" placeholder="readonly" required></label>
+              <label class="field field-grow"><span>密码 <em>必填</em></span>
+                <input class="modal-input" name="password" type="password" autocomplete="off" required></label>
+            </div>
+            <div class="field-row">
+              <label class="field field-grow"><span>数据库名 <em>必填</em></span>
+                <input class="modal-input" name="database" type="text" placeholder="shop" required></label>
+              <label class="field field-grow"><span>schema 别名</span>
+                <input class="modal-input" name="alias" type="text" placeholder="缺省用数据库名"></label>
+            </div>
+            <label class="field-check" id="project-create-allow">
+              <input type="checkbox" name="allowHost" checked>
+              <span>允许该主机（仅对本项目生效）</span>
+            </label>
+            <p class="project-create-hint">密码只用于本次连接；是否落盘由 PI_DATA_AGENT_STORE_DB_PASSWORD 控制。</p>
+            <div class="project-create-error" hidden></div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-sm" data-action="cancel">取消</button>
+              <button type="submit" class="btn btn-sm btn-primary" data-action="submit">连接并建项目</button>
+            </div>
+          </form>
+          <div class="project-create-empty" data-pane="empty" hidden>
+            <div class="modal-body">
+              <p>新建空项目需要先准备一个目录，然后在终端里操作：</p>
+              <pre>mkdir -p ~/work/my-project &amp;&amp; cd ~/work/my-project
+pi
+# 加载 data.csv / 说「连接 MySQL …」
+/dashboard</pre>
+              <p class="project-create-hint">项目 = 一个数据源。一个 MySQL 库、一个 SQLite 文件、或一批本地文件表各成一个项目。</p>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-sm" data-action="cancel">关闭</button>
+              <button type="button" class="btn btn-sm btn-primary" data-action="copy">复制命令</button>
+            </div>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(overlay);
+
+      const form = overlay.querySelector("form");
+      const errBox = overlay.querySelector(".project-create-error");
+      const submitBtn = overlay.querySelector('[data-action="submit"]');
+
+      // tab 切换
+      overlay.addEventListener("click", (e) => {
+        const tab = e.target.closest?.(".project-create-tab");
+        if (tab) {
+          overlay.querySelectorAll(".project-create-tab").forEach((b) => b.classList.toggle("active", b === tab));
+          overlay.querySelectorAll("[data-pane]").forEach((p) => {
+            p.hidden = p.dataset.pane !== tab.dataset.tab;
+          });
+          return;
+        }
+        const action = e.target.closest?.("[data-action]")?.dataset.action;
+        if (action === "cancel" || e.target === overlay) {
+          overlay.remove();
+        } else if (action === "copy") {
+          copyToClipboard("mkdir -p ~/work/my-project && cd ~/work/my-project && pi");
+        }
+      });
+
+      document.addEventListener("keydown", function escHandler(e) {
+        if (e.key === "Escape" && overlay.isConnected) {
+          overlay.remove();
+          document.removeEventListener("keydown", escHandler);
+        }
+      });
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (submitBtn.disabled) return; // 防重复提交
+        errBox.hidden = true;
+        errBox.textContent = "";
+        overlay.querySelector("#project-create-allow").classList.remove("field-invalid");
+
+        const fd = new FormData(form);
+        const body = {
+          name: String(fd.get("name") || "").trim(),
+          host: String(fd.get("host") || "").trim(),
+          port: Number(fd.get("port") || 3306),
+          user: String(fd.get("user") || "").trim(),
+          password: String(fd.get("password") || ""),
+          database: String(fd.get("database") || "").trim(),
+          alias: String(fd.get("alias") || "").trim() || undefined,
+          allowHost: fd.get("allowHost") === "on",
+          dialect: "mysql",
+        };
+
+        submitBtn.disabled = true;
+        const originalText = submitBtn.textContent;
+        submitBtn.textContent = "连接中…";
+        try {
+          const res = await api.fetch("/connections", { method: "POST", body: JSON.stringify(body) });
+          const d = res.data || {};
+          overlay.remove();
+          await this.load();
+          if (d.project?.id) await this.select(d.project.id, { keepTab: true });
+          const n = d.tables?.length ?? 0;
+          showToast(`已连接「${body.name}」，共 ${n} 张表`, "success");
+          for (const w of d.warnings || []) showToast(w, "info");
+        } catch (err) {
+          this.renderCreateError(errBox, err);
+          submitBtn.disabled = false;
+          submitBtn.textContent = originalText;
+          // 密码框清空：失败原因常是密码错，留着原文只会让人误以为是别的问题
+          const pwd = form.querySelector('input[name="password"]');
+          if (pwd) pwd.value = "";
+        }
+      });
+    },
+
+    /** 建项目失败的分支文案（spec §5.5：按 error.code） */
+    renderCreateError(box, err) {
+      const code = err.code || "";
+      const errData = err.data?.error || {};
+      let text = err.message || "建项目失败";
+      if (code === "HOST_NOT_ALLOWED") {
+        const allow = document.getElementById("project-create-allow");
+        if (allow) allow.classList.add("field-invalid");
+        const hosts = Array.isArray(errData.allowedHosts) && errData.allowedHosts.length
+          ? `当前白名单：${errData.allowedHosts.join("、")}`
+          : "当前白名单为空（拒绝一切远程连接）";
+        text = `该主机不在白名单内。勾选「允许该主机」后重试，或先修改配置。${hosts}`;
+      } else if (code === "CONNECT_FAILED") {
+        text = `${err.message}\n字段已保留，请检查后重试（密码已清空）。`;
+      } else if (code === "EXTENSION_UNAVAILABLE") {
+        text = "首次连接需要联网安装 mysql 扩展。离线环境请按提示预置扩展后重试。";
+      } else if (code === "PROVISION_FAILED" && errData.residualPath) {
+        text = `${err.message}\n残留目录：${errData.residualPath}`;
+      }
+      box.textContent = text;
+      box.hidden = false;
     },
 
     openRegisterHint() {

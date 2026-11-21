@@ -24,6 +24,20 @@ import type { ProjectKind, ProjectSource } from "./project-registry.js";
 export interface ConnectionConfig {
   kind: ProjectKind;
   source: ProjectSource;
+  /**
+   * DuckDB schema 别名（v0.26）。
+   *
+   * 池内重连必须用**同一个**别名，否则远程表会以另一个名字出现；
+   * 早期写下的配置没有这个字段，读取方按 deriveAlias 兜底。
+   */
+  alias?: string;
+  /**
+   * 本次保存后密码文件是否存在（v0.26）。
+   *
+   * 用来区分「从没存过密码」与「落盘开关是关的（PI_DATA_AGENT_STORE_DB_PASSWORD=off）」——
+   * 两者都无法自动重连，但给用户的下一步完全不同，文案不能共用。
+   */
+  passwordStored?: boolean;
   /** 配置生成时间 */
   savedAt: string;
 }
@@ -69,6 +83,8 @@ export class ConnectionConfigStore {
       return {
         kind: c.kind,
         source: c.source,
+        alias: typeof c.alias === "string" && c.alias.length > 0 ? c.alias : undefined,
+        passwordStored: typeof c.passwordStored === "boolean" ? c.passwordStored : undefined,
         savedAt: typeof c.savedAt === "string" ? c.savedAt : "",
       };
     } catch {
@@ -81,10 +97,20 @@ export class ConnectionConfigStore {
    *
    * password 为空 / 落盘被关闭时不写密码文件（已有密码文件保持不动）。
    */
-  save(config: Omit<ConnectionConfig, "savedAt">, password?: string): void {
+  save(config: Omit<ConnectionConfig, "savedAt" | "passwordStored">, password?: string): void {
     mkdirSync(join(this.jsonPath, ".."), { recursive: true });
 
-    const payload: ConnectionConfig = { ...config, savedAt: new Date().toISOString() };
+    // 先算「保存完成后是否真的有可用密码」，再写 JSON——两个文件不在同一个事务里，
+    // 所以这个字段在写入时是预测值，而不是回读结果。
+    const canStore = passwordStorageEnabled();
+    const storesNow = Boolean(password) && canStore;
+    const keepsExisting = !password && canStore && existsSync(this.secretPath);
+
+    const payload: ConnectionConfig = {
+      ...config,
+      passwordStored: storesNow || keepsExisting,
+      savedAt: new Date().toISOString(),
+    };
     const tmp = `${this.jsonPath}.tmp-${process.pid}`;
     try {
       writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf-8");
@@ -94,8 +120,8 @@ export class ConnectionConfigStore {
       throw err;
     }
 
-    if (password && passwordStorageEnabled()) {
-      this.writeSecret(password);
+    if (storesNow) {
+      this.writeSecret(password as string);
     }
   }
 

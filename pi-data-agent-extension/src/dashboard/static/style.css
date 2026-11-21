@@ -3237,6 +3237,89 @@ body {
 
 .project-prune-btn { color: var(--warning); }
 
+/* --- v0.26 P1：新建项目表单 --- */
+
+.project-create-dialog { max-width: 480px; }
+
+.project-create-tabs {
+  display: flex;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-5) 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.project-create-tab {
+  appearance: none;
+  border: none;
+  background: none;
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-low);
+  font-size: 13px;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+
+.project-create-tab.active {
+  color: var(--text-high);
+  border-bottom-color: var(--brand);
+}
+
+.project-create-form {
+  padding: var(--space-4) var(--space-5) 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  /* 小屏时整张表单可滚，footer 不会把字段挤出去 */
+  max-height: min(70vh, 560px);
+  overflow-y: auto;
+}
+
+.project-create-form .field { display: flex; flex-direction: column; gap: 4px; }
+.project-create-form .field > span { font-size: 12px; color: var(--text-mid); }
+.project-create-form .field > span em { font-style: normal; color: var(--danger, #e5484d); }
+.project-create-form .field .modal-input { margin-top: 0; }
+
+.field-row { display: flex; gap: var(--space-3); }
+.field-row > .field { flex: 1; min-width: 0; }
+.field-row > .field-port { flex: 0 0 88px; }
+
+.field-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 13px;
+  color: var(--text-mid);
+  cursor: pointer;
+}
+
+.field-check.field-invalid { color: var(--warning); }
+
+.project-create-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-low);
+}
+
+.project-create-error {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--danger, #e5484d);
+  border-radius: var(--radius-sm);
+  background: var(--danger-surface, rgba(229, 72, 77, 0.08));
+  color: var(--text-high);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.project-create-form .modal-footer,
+.project-create-empty .modal-footer {
+  margin: 0 calc(var(--space-5) * -1);
+  position: sticky;
+  bottom: 0;
+  background: var(--surface-1);
+}
+
 /* 浏览项目 ≠ 对话项目：常驻提示 */
 .project-mismatch {
   margin: 0 var(--space-3) var(--space-3);

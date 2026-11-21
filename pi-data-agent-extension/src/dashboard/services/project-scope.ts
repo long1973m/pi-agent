@@ -19,7 +19,12 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DuckDBEngine } from "../../engine/duckdb.js";
+import { REMOTE_DIALECTS, attachRemote } from "../../engine/remote-dialect.js";
+import { deriveAlias } from "../../engine/attach-inspect.js";
+import { loadConfig, toSecurityConfig } from "../../config.js";
+import { SecurityChecker, redactCredentials } from "../../security.js";
 import type { ProjectRecord } from "./project-registry.js";
+import { ConnectionConfigStore, passwordStorageEnabled } from "./connection-config-store.js";
 import { createLogger } from "../../utils/logger.js";
 
 const logger = createLogger("project-scope");
@@ -28,7 +33,14 @@ const logger = createLogger("project-scope");
 export const IDLE_CLOSE_MS = 10 * 60 * 1000;
 
 /** 降级原因 */
-export type DegradedReason = "locked" | "missing" | "init-failed";
+export type DegradedReason =
+  | "locked"
+  | "missing"
+  | "init-failed"
+  /** 项目保存了远程连接，但本机没有可用密码（v0.26） */
+  | "needs-password"
+  /** 项目保存了远程连接，但重连失败（网络 / 认证 / 白名单，v0.26） */
+  | "remote-failed";
 
 /** 请求级项目作用域 */
 export interface ProjectScope {
@@ -74,11 +86,25 @@ export class ProjectEnginePool {
   private acquireQueue: Promise<void> = Promise.resolve();
   /** 已换下但仍有在途请求的 engine，最后一个 release 时关闭 */
   private retired = new Set<PoolEntry>();
+  /**
+   * 最近一次 openEngine 因「远程重连」失败的原因（v0.26）。
+   *
+   * openEngine 的 null 历史上只表示「被别的会话锁住」，现在多了两种远程原因，
+   * 不能再用同一个文案。acquire 是串行化的，这个字段在 openEngine 返回 null 与
+   * acquireInner 读取之间不会被打断。
+   */
+  private lastRemoteFailure: {
+    projectId: string;
+    degraded: DegradedReason;
+    message: string;
+  } | null = null;
 
   constructor(
     private readonly activeProjectId: string,
     private readonly activeEngine: DuckDBEngine | null,
     private readonly idleMs: number = IDLE_CLOSE_MS,
+    /** 测试注入点：默认 attachRemote（真实远程重连） */
+    private readonly attach: typeof attachRemote = attachRemote,
   ) {}
 
   /**
@@ -165,6 +191,11 @@ export class ProjectEnginePool {
     try {
       const entry = await this.opening;
       if (!entry) {
+        // 远程重连失败有比「被锁」更准确的说明，优先用它
+        const remote = this.lastRemoteFailure;
+        if (remote && remote.projectId === project.id) {
+          return { engine: null, degraded: remote.degraded, degradedMessage: remote.message };
+        }
         return {
           engine: null,
           degraded: "locked",
@@ -292,6 +323,20 @@ export class ProjectEnginePool {
       return null;
     }
 
+    // v0.26 P1-3：远程项目的 ATTACH 是会话级的，不随 session.duckdb 持久化。
+    // 不在这里重连，切到 MySQL 项目只会看到一个空库——用户会以为数据没了。
+    const reattach = await this.reattachRemote(project, engine);
+    if (!reattach.ok) {
+      // 必须先关 engine：DuckDB 文件锁留到进程退出，会让这个项目在别的会话里也打不开
+      await engine.close().catch(() => undefined);
+      this.lastRemoteFailure = {
+        projectId: project.id,
+        degraded: reattach.degraded,
+        message: reattach.message,
+      };
+      return null;
+    }
+
     const entry: PoolEntry = {
       projectId: project.id,
       engine,
@@ -301,6 +346,70 @@ export class ProjectEnginePool {
     };
     this.resetTimer(entry);
     return entry;
+  }
+
+  /**
+   * 按 connection.json 重连远程库（v0.26 P1-3）。
+   *
+   * 三种结果都要给用户一句能照做的话，而不是悄悄退化成空库：
+   * - 没配远程连接（本地 / sqlite 项目）→ ok，什么都不做
+   * - 配了但没密码 → needs-password（开关关掉与没存过密码是两种原因，文案不同）
+   * - 白名单不放行 / attach 报错 → remote-failed
+   */
+  private async reattachRemote(
+    project: ProjectRecord,
+    engine: DuckDBEngine,
+  ): Promise<{ ok: true } | { ok: false; degraded: DegradedReason; message: string }> {
+    const store = new ConnectionConfigStore(project.projectDir);
+    const conn = store.read();
+    if (!conn || conn.kind !== "mysql") return { ok: true };
+
+    const host = conn.source?.host ?? "";
+    const database = conn.source?.database ?? "";
+
+    const password = store.readPassword();
+    if (!password) {
+      const hint = passwordStorageEnabled()
+        ? "该项目保存了远程连接，但本机没有已保存的密码。请在项目菜单里重新连接一次。"
+        : "该项目保存了远程连接，但密码落盘被关闭了（PI_DATA_AGENT_STORE_DB_PASSWORD=off）。" +
+          "请在项目菜单里重新连接，或取消该开关。";
+      return { ok: false, degraded: "needs-password", message: hint };
+    }
+
+    const cfg = loadConfig({ cwd: project.cwd });
+    const check = new SecurityChecker(toSecurityConfig(cfg)).checkRemoteTarget(host, conn.source?.port ?? REMOTE_DIALECTS.mysql.defaultPort);
+    if (check.action !== "allow") {
+      return {
+        ok: false,
+        degraded: "remote-failed",
+        message: `远程主机 ${host} 不在白名单内，未能重连：${check.reason ?? ""}`.trim(),
+      };
+    }
+
+    const alias = conn.alias || deriveAlias(undefined, database, host);
+    try {
+      await this.attach(engine, {
+        dialect: REMOTE_DIALECTS.mysql,
+        alias,
+        host,
+        port: conn.source?.port ?? REMOTE_DIALECTS.mysql.defaultPort,
+        database,
+        user: conn.source?.user ?? "",
+        password,
+        timeoutMs: cfg.dbQueryTimeoutMs,
+      });
+      return { ok: true };
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      logger.warn(`项目 ${project.id} 重连远程库失败: ${raw.slice(0, 200)}`);
+      return {
+        ok: false,
+        degraded: "remote-failed",
+        message: redactCredentials(
+          `远程库 ${host}:${conn.source?.port ?? REMOTE_DIALECTS.mysql.defaultPort}/${database} 重连失败：${raw}`,
+        ),
+      };
+    }
   }
 
   private resetTimer(entry: PoolEntry): void {
