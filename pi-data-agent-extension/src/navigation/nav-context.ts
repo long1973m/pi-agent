@@ -52,10 +52,22 @@ export interface MetricInjectionInfo {
   updatedAt?: string;
 }
 
-/** 截断到预算内（超限加省略标记） */
+/**
+ * 截断到预算内（超限加省略标记）
+ *
+ * v0.25：返回是否真的截断，供检查器标记「已截断」；旧函数行为保持不变。
+ */
+export function truncateToBudgetDetailed(
+  text: string,
+  maxChars: number,
+): { text: string; truncated: boolean } {
+  if (text.length <= maxChars) return { text, truncated: false };
+  return { text: text.slice(0, Math.max(0, maxChars - 1)) + "…", truncated: true };
+}
+
+/** 截断到预算内（兼容旧调用方） */
 export function truncateToBudget(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return text.slice(0, Math.max(0, maxChars - 1)) + "…";
+  return truncateToBudgetDetailed(text, maxChars).text;
 }
 
 /**
@@ -115,6 +127,40 @@ export function renderMetricsSection(
   }`;
 }
 
+/** 导航层输入 */
+export interface NavContextInput {
+  tables: NavTableInfo[];
+  cards: Map<string, NavCardInfo>;
+  pinned?: PinnedQueryInfo[];
+  metrics?: MetricInjectionInfo[];
+}
+
+/**
+ * v0.25 P0-2 — 拆段结果
+ *
+ * `table + pinned + metrics === text`，`text` 与 v0.23 的 `renderNavContext()` 逐字一致。
+ * 三段分别对应注入对照表的 P-02 / P-03 / P-04。
+ */
+export interface NavContextParts {
+  /** P-02：`## Data Navigation` 头 + 表清单（已按预算截断） */
+  table: string;
+  /** P-03：高频/固定分析 */
+  pinned: string;
+  /** P-04：指标定义 */
+  metrics: string;
+  /** 三段拼接，即旧的 renderNavContext() 返回值 */
+  text: string;
+  /** 表清单是否折叠为分类标签 */
+  collapsed: boolean;
+  /** 表清单文本是否被硬截断（极端长文本的防御分支） */
+  tableTruncated: boolean;
+  tableCount: number;
+  /** 传入的 pinned 总数（不是实际列出的条数） */
+  pinnedTotal: number;
+  /** 传入的指标总数（不是实际列出的条数） */
+  metricsTotal: number;
+}
+
 /**
  * 渲染完整 L0 导航段。
  *
@@ -123,16 +169,26 @@ export function renderMetricsSection(
  * 2. pinned 与指标小节先渲染并预留预算空间，不参与截断
  * 3. 硬截断只作用于表清单部分（保证常驻段有上界，且 pinned 不被截掉）
  *
- * 无表时返回 ""（不注入空段）。
+ * 无表时返回空段（pinned / 指标同样不注入，与 v0.23 一致）。
  */
-export function renderNavContext(input: {
-  tables: NavTableInfo[];
-  cards: Map<string, NavCardInfo>;
-  pinned?: PinnedQueryInfo[];
-  metrics?: MetricInjectionInfo[];
-}): string {
+export function renderNavContextParts(input: NavContextInput): NavContextParts {
   const { tables, cards } = input;
-  if (!tables || tables.length === 0) return "";
+  const pinnedTotal = input.pinned?.length ?? 0;
+  const metricsTotal = input.metrics?.length ?? 0;
+
+  if (!tables || tables.length === 0) {
+    return {
+      table: "",
+      pinned: "",
+      metrics: "",
+      text: "",
+      collapsed: false,
+      tableTruncated: false,
+      tableCount: 0,
+      pinnedTotal,
+      metricsTotal,
+    };
+  }
 
   const header =
     "\n\n## Data Navigation\n\n" +
@@ -145,6 +201,7 @@ export function renderNavContext(input: {
   const tableBudget = NAV_CHAR_BUDGET - pinnedSection.length - metricsSection.length;
 
   let tableBody: string;
+  let collapsed = false;
   const lines = tables.map((t) => renderNavLine(t, cards.get(t.name)));
   const fullList = lines.join("\n");
 
@@ -152,6 +209,7 @@ export function renderNavContext(input: {
     tableBody = fullList;
   } else {
     // 超预算：只列分类标签并提示下钻
+    collapsed = true;
     const tagCounts = new Map<string, number>();
     let summarized = 0;
     for (const t of tables) {
@@ -175,7 +233,26 @@ export function renderNavContext(input: {
   }
 
   // 表清单部分（header + body）在扣除 pinned/指标预留后的预算内硬截断（防御极端长文本）
-  const tableSection = truncateToBudget(header + tableBody, Math.max(tableBudget, header.length + 1));
+  const tableDetail = truncateToBudgetDetailed(header + tableBody, Math.max(tableBudget, header.length + 1));
 
-  return tableSection + pinnedSection + metricsSection;
+  return {
+    table: tableDetail.text,
+    pinned: pinnedSection,
+    metrics: metricsSection,
+    text: tableDetail.text + pinnedSection + metricsSection,
+    collapsed,
+    tableTruncated: tableDetail.truncated,
+    tableCount: tables.length,
+    pinnedTotal,
+    metricsTotal,
+  };
+}
+
+/**
+ * 渲染完整 L0 导航段（兼容旧调用方）。
+ *
+ * 等价于 `renderNavContextParts(input).text`，v0.25 起由 assembler 直接调用 parts 版本。
+ */
+export function renderNavContext(input: NavContextInput): string {
+  return renderNavContextParts(input).text;
 }

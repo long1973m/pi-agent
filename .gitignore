@@ -10,6 +10,9 @@ dist/
 .DS_Store
 .trae-html-share-packages/
 
+# 验收截图（本地产物，不入库）
+.screenshots/
+
 # Python 字节码产物
 __pycache__/
 *.pyc

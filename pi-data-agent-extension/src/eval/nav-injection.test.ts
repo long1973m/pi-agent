@@ -19,10 +19,12 @@ import { tmpdir } from "node:os";
 
 import {
   renderNavContext,
+  renderNavContextParts,
   renderNavLine,
   renderPinnedSection,
   renderMetricsSection,
   truncateToBudget,
+  truncateToBudgetDetailed,
   extractTableNameFromSql,
   NAV_CHAR_BUDGET,
   METRICS_INJECTION_LIMIT,
@@ -187,6 +189,72 @@ describe("A-4 导航渲染", () => {
     expect(out.length).toBe(100);
     expect(out.endsWith("…")).toBe(true);
     expect(truncateToBudget("short", 100)).toBe("short");
+  });
+
+  // --------------------------------------------------------------------------
+  // v0.25 P0-2：拆段版本
+  // --------------------------------------------------------------------------
+
+  it("v0.25 拆段：table + pinned + metrics 逐字等于 renderNavContext，且 collapsed 标记正确", () => {
+    const small = renderNavContextParts({
+      tables: [t("orders"), t("users")],
+      cards: new Map([["orders", { summary: "订单表", tags: ["订单"] }]]),
+      pinned: [{ naturalLanguageQuery: "上个月 GMV", sql: "SELECT SUM(amount) FROM orders" }],
+      metrics: [{ name: "GMV", definition: "SUM(amount)", updatedAt: "2026-01-01" }],
+    });
+    expect(small.table + small.pinned + small.metrics).toBe(small.text);
+    expect(small.text).toBe(
+      renderNavContext({
+        tables: [t("orders"), t("users")],
+        cards: new Map([["orders", { summary: "订单表", tags: ["订单"] }]]),
+        pinned: [{ naturalLanguageQuery: "上个月 GMV", sql: "SELECT SUM(amount) FROM orders" }],
+        metrics: [{ name: "GMV", definition: "SUM(amount)", updatedAt: "2026-01-01" }],
+      }),
+    );
+    expect(small.collapsed).toBe(false);
+    expect(small.tableCount).toBe(2);
+    expect(small.pinnedTotal).toBe(1);
+    expect(small.metricsTotal).toBe(1);
+    expect(small.table).toContain("## Data Navigation");
+    expect(small.pinned).toContain("用户的高频/固定分析");
+    expect(small.metrics).toContain("指标定义");
+  });
+
+  it("v0.25 拆段：超预算折叠时 collapsed=true，且 text 仍等于旧函数", () => {
+    const tables: NavTableInfo[] = Array.from({ length: 40 }, (_, i) => t(`table_${i}`));
+    const cards = new Map<string, { summary: string; tags: string[] }>();
+    for (let i = 0; i < 40; i++) {
+      cards.set(`table_${i}`, { summary: "长摘要".repeat(30), tags: [`分类${i % 6}`] });
+    }
+    const parts = renderNavContextParts({ tables, cards });
+    expect(parts.collapsed).toBe(true);
+    expect(parts.text).toBe(renderNavContext({ tables, cards }));
+    expect(parts.text.length).toBeLessThanOrEqual(NAV_CHAR_BUDGET);
+  });
+
+  it("v0.25 拆段：无表时四段全空，但保留传入总数", () => {
+    const parts = renderNavContextParts({
+      tables: [],
+      cards: new Map(),
+      pinned: [{ naturalLanguageQuery: "q", sql: "SELECT 1" }],
+      metrics: [{ name: "GMV", definition: "SUM(amount)" }],
+    });
+    expect(parts.table).toBe("");
+    expect(parts.pinned).toBe("");
+    expect(parts.metrics).toBe("");
+    expect(parts.text).toBe("");
+    expect(parts.collapsed).toBe(false);
+    expect(parts.tableCount).toBe(0);
+    expect(parts.pinnedTotal).toBe(1);
+    expect(parts.metricsTotal).toBe(1);
+  });
+
+  it("truncateToBudgetDetailed 返回截断标记，truncateToBudget 与其文本一致", () => {
+    expect(truncateToBudgetDetailed("short", 100)).toEqual({ text: "short", truncated: false });
+    const detailed = truncateToBudgetDetailed("a".repeat(2000), 100);
+    expect(detailed.truncated).toBe(true);
+    expect(detailed.text.length).toBe(100);
+    expect(truncateToBudget("a".repeat(2000), 100)).toBe(detailed.text);
   });
 });
 
