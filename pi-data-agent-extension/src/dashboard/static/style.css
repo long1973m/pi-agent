@@ -3176,7 +3176,66 @@ body {
 .project-menu-foot {
   padding: var(--space-2) var(--space-3);
   border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
 }
+
+/* --- v0.26 P0：搜索 / 移除 / 清理 --- */
+
+.project-menu-search {
+  width: 100%;
+  margin: var(--space-2) 0 0;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-0, var(--bg-base));
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--text-high);
+  font-size: 12px;
+}
+
+.project-menu-search:focus {
+  outline: none;
+  border-color: var(--brand);
+}
+
+/* 菜单行：项目按钮 + hover 才出现的移除按钮 */
+.project-menu-row {
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.project-menu-row:last-child { border-bottom: none; }
+
+.project-menu-row .project-menu-item { flex: 1; min-width: 0; }
+
+.project-menu-remove {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--space-3);
+  border: none;
+  background: none;
+  color: var(--text-low);
+  font-size: 11px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+
+.project-menu-row:hover .project-menu-remove,
+.project-menu-remove:focus-visible { opacity: 1; }
+
+.project-menu-remove:hover { color: var(--danger, #e5484d); }
+
+/* 触屏没有 hover：直接显示，否则移除入口永远看不到 */
+@media (hover: none) {
+  .project-menu-remove { opacity: 1; }
+}
+
+.project-prune-btn { color: var(--warning); }
 
 /* 浏览项目 ≠ 对话项目：常驻提示 */
 .project-mismatch {

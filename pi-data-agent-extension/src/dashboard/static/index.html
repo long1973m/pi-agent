@@ -33,9 +33,11 @@
       </button>
       <div class="project-menu" id="project-menu" hidden>
         <div class="project-menu-head">切换项目</div>
+        <input type="search" class="project-menu-search" id="project-menu-search" placeholder="搜索项目 / 路径 / 主机" autocomplete="off" oninput="ProjectsModule.onSearch(this.value)" hidden>
         <ul class="project-menu-list" id="project-menu-list" role="listbox"></ul>
         <div class="project-menu-foot">
-          <button class="btn btn-sm btn-ghost" onclick="ProjectsModule.openRegisterHint()">＋ 新建项目</button>
+          <button class="btn btn-sm btn-ghost" onclick="ProjectsModule.openCreateDialog()">＋ 新建项目</button>
+          <button class="btn btn-sm btn-ghost project-prune-btn" id="project-prune-btn" onclick="ProjectsModule.pruneDead()" hidden>清理失效项目</button>
         </div>
       </div>
     </div>

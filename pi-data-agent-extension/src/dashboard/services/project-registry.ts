@@ -12,8 +12,21 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, unlinkSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+  unlinkSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+
+/** 同类备份最多保留份数（prune 前的 projects.json 快照） */
+const MAX_BACKUPS = 3;
 
 /** 项目数据源类型 */
 export type ProjectKind = "local" | "mysql" | "sqlite";
@@ -152,6 +165,76 @@ export class ProjectRegistry {
     data.projects.splice(idx, 1);
     this.write(data);
     return true;
+  }
+
+  /**
+   * 移除 cwd 已不存在的记录（v0.26 P0-1）。
+   *
+   * - `excludeIds` 里的记录永不移除（活跃项目即便目录没了也要留着，否则会话上下文会丢）
+   * - 一次性写盘：逐条 write() 会让 333 条脏数据触发 333 次临时文件改名
+   * - 只从索引里拿掉，不碰任何数据目录（D-3）
+   */
+  pruneDead(excludeIds: string[]): { removed: string[]; kept: number } {
+    const exclude = new Set(excludeIds);
+    const data = this.read();
+    const keep: ProjectRecord[] = [];
+    const removed: string[] = [];
+
+    for (const p of data.projects) {
+      if (exclude.has(p.id)) {
+        keep.push(p);
+        continue;
+      }
+      let alive = false;
+      try {
+        alive = existsSync(p.cwd);
+      } catch {
+        alive = false;
+      }
+      if (alive) keep.push(p);
+      else removed.push(p.id);
+    }
+
+    if (removed.length > 0) {
+      data.projects = keep;
+      this.write(data);
+    }
+    return { removed, kept: keep.length };
+  }
+
+  /**
+   * 写一份带标签的备份副本，返回备份路径（保留最近 3 份）。
+   *
+   * 备份文件名 `projects.json.pre-prune-<ISO>`：ISO 时间戳字典序即时间序，
+   * 所以「按文件名排序后取最后 3 个」等价于「保留最新 3 份」，不需要读 mtime。
+   */
+  backupSnapshot(tag: string): string {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const target = `${this.filePath}.${tag}-${stamp}`;
+    if (!existsSync(this.filePath)) {
+      return "";
+    }
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    copyFileSync(this.filePath, target);
+    this.trimBackups(tag);
+    return target;
+  }
+
+  /** 删除同名标签下超出保留份数的旧备份 */
+  private trimBackups(tag: string): void {
+    const dir = dirname(this.filePath);
+    const prefix = `${basename(this.filePath)}.${tag}-`;
+    try {
+      const files = readdirSync(dir)
+        .filter((f) => f.startsWith(prefix))
+        .sort(); // ISO 时间戳 → 字典序 = 时间序
+      const excess = files.length - MAX_BACKUPS;
+      for (let i = 0; i < excess; i++) {
+        try { unlinkSync(join(dir, files[i])); } catch { /* 单个清理失败不影响备份有效性 */ }
+      }
+    } catch {
+      // 目录不可读：备份已写成功，保留多于 3 份也无害
+    }
   }
 
   /** 当前 revision（供前端乐观锁） */

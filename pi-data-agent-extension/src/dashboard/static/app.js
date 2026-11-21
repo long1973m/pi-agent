@@ -1257,12 +1257,19 @@
     activeProjectId: "",
     /** Pi 会话当前项目 id（对话所在项目，用于错位提示） */
     sessionProjectId: "",
+    /** 被列表过滤掉的死条目数（v0.26：来自 GET /api/projects 的 deadCount） */
+    deadCount: 0,
+    /** 项目菜单搜索词（纯前端过滤，不请求后端） */
+    filter: "",
+    /** 打开项目弹窗的 tab（v0.26 P1-5 加入；P0 只有「回终端」说明） */
+    createTab: "connect",
 
     async load() {
       try {
         const res = await api.fetch("/projects");
         this.projects = res.data?.projects || [];
         this.sessionProjectId = res.data?.activeProjectId || "";
+        this.deadCount = res.data?.deadCount || 0;
 
         // 恢复上次浏览项目（localStorage），非法则回落到会话项目
         const saved = localStorage.getItem("dashboard-project-id") || "";
@@ -1282,6 +1289,25 @@
       return this.projects.find((p) => p.id === currentProjectId) || null;
     },
 
+    /** 按搜索词过滤（名称 / 路径 / 主机）；空词返回全部 */
+    filtered() {
+      const q = this.filter.trim().toLowerCase();
+      if (!q) return this.projects;
+      return this.projects.filter((p) => {
+        const src = p.source || {};
+        const hay = [p.name, p.cwd, src.host, src.database, src.filePath]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(q);
+      });
+    },
+
+    onSearch(value) {
+      this.filter = String(value || "");
+      this.render();
+    },
+
     render() {
       const cur = this.current();
       const nameEl = document.getElementById("project-current-name");
@@ -1293,17 +1319,21 @@
       }
 
       this.renderMismatch();
+      this.renderSearch();
+      this.renderPruneButton();
 
       const list = document.getElementById("project-menu-list");
       if (!list) return;
-      list.innerHTML = this.projects.map((p) => {
+
+      const items = this.filtered();
+      list.innerHTML = items.map((p) => {
         const isCurrent = p.id === currentProjectId;
         const isSession = p.id === this.sessionProjectId;
         const src = p.source
           ? (p.source.host ? `${p.source.host}/${p.source.database || ""}` : (p.source.filePath || ""))
           : p.cwd;
         return `
-          <li>
+          <li class="project-menu-row" data-project-name="${escapeHtml(p.name)}">
             <button class="project-menu-item ${isCurrent ? "active" : ""}" role="option"
                     aria-selected="${isCurrent}" onclick="ProjectsModule.select('${p.id}')">
               <span class="project-menu-item-main">
@@ -1315,8 +1345,33 @@
                 ${isSession ? '<span class="tag status-user-confirmed">对话中</span>' : ""}
               </span>
             </button>
+            ${p.isActive ? "" : `<button class="project-menu-remove" title="从列表移除（不删数据）"
+                     aria-label="移除项目 ${escapeHtml(p.name)}"
+                     onclick="event.stopPropagation(); ProjectsModule.removeFromRow(this, '${p.id}')">移除</button>`}
           </li>`;
-      }).join("") || '<li><p class="empty-state" style="padding:16px">暂无项目</p></li>';
+      }).join("") || `<li><p class="empty-state" style="padding:16px">${this.filter ? "没有匹配的项目" : "暂无项目"}</p></li>`;
+    },
+
+    /** 项目多于 8 个时才出现搜索框（少的时候搜索是噪音） */
+    renderSearch() {
+      const input = document.getElementById("project-menu-search");
+      if (!input) return;
+      const need = this.projects.length > 8;
+      input.hidden = !need;
+      if (!need && this.filter) {
+        this.filter = "";
+        input.value = "";
+      }
+      // 值由用户输入驱动，这里只保证切换项目/重新加载后不丢
+      if (need && input.value !== this.filter) input.value = this.filter;
+    },
+
+    /** 有死条目才显示清理按钮，文案带数量 */
+    renderPruneButton() {
+      const btn = document.getElementById("project-prune-btn");
+      if (!btn) return;
+      btn.hidden = !(this.deadCount > 0);
+      btn.textContent = `清理失效项目（${this.deadCount}）`;
     },
 
     /** 浏览项目 ≠ 对话项目时给出错位提示（spec §6.2） */
@@ -1344,6 +1399,10 @@
       const next = menu.hidden;
       menu.hidden = !next;
       if (btn) btn.setAttribute("aria-expanded", String(next));
+      if (next) {
+        const search = document.getElementById("project-menu-search");
+        if (search && !search.hidden) search.focus();
+      }
     },
 
     closeMenu() {
@@ -1399,6 +1458,68 @@
       // 侧栏连接指示器跟随项目
       ConnectionsModule.refresh();
       showToast(`已切换到「${this.current()?.name || projectId}」`, "success");
+    },
+
+    /**
+     * 行内「移除」按钮的入口：项目名从 DOM 的 data-project-name 取。
+     *
+     * 不把名字拼进内联 onclick 的字符串字面量——名字里带引号时会被 HTML
+     * 实体解码回引号，直接把 JS 字符串截断（也等于给了注入点）。
+     */
+    removeFromRow(btn, projectId) {
+      const name = btn.closest(".project-menu-row")?.dataset.projectName || projectId;
+      return this.remove(projectId, name);
+    },
+
+    /**
+     * 从列表移除一个项目（v0.26 P0-3）。
+     *
+     * 只删注册记录，不碰任何数据文件——确认框里必须把这点说清楚，
+     * 否则「移除」听起来像「删除」。
+     */
+    async remove(projectId, name) {
+      const ok = await showConfirm(
+        `从列表移除「${name}」？\n\n只移除这条记录，不会删除任何数据文件。目录和数据库都还在，可以重新注册。`,
+        { title: "移除项目", confirmText: "移除" }
+      );
+      if (!ok) return;
+      try {
+        await api.fetch(`/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+        // 被移除的可能正是当前浏览项目，回落到会话项目
+        if (projectId === currentProjectId) {
+          currentProjectId = this.sessionProjectId;
+          localStorage.removeItem("dashboard-project-id");
+        }
+        await this.load();
+        showToast(`已移除「${name}」`, "success");
+      } catch (err) {
+        showToast(`移除失败：${err.message}`, "error");
+      }
+    },
+
+    /** 清理目录已消失的历史条目（v0.26 P0-3） */
+    async pruneDead() {
+      const count = this.deadCount;
+      this.closeMenu();
+      if (!count) return;
+      const ok = await showConfirm(
+        `发现 ${count} 个项目的数据目录已经不存在。\n\n清理会从列表移除这些记录，并先备份一份 projects.json（保留最近 3 份）。\n不会删除任何数据文件。`,
+        { title: "清理失效项目", confirmText: `清理 ${count} 条` }
+      );
+      if (!ok) return;
+      try {
+        const res = await api.fetch("/projects/prune", { method: "POST" });
+        const removed = res.data?.removed ?? 0;
+        await this.load();
+        showToast(`已清理 ${removed} 条失效项目`, "success");
+      } catch (err) {
+        showToast(`清理失败：${err.message}`, "error");
+      }
+    },
+
+    /** v0.26：「新建项目」入口；P1-5 换成双入口表单，P0 先沿用终端说明 */
+    openCreateDialog() {
+      this.openRegisterHint();
     },
 
     openRegisterHint() {

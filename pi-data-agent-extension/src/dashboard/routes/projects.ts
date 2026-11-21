@@ -1,10 +1,12 @@
 /**
  * v0.18 PJ-5 — 项目路由
  *
- * GET  /api/projects                  项目列表（含活跃标记）
- * GET  /api/projects/:id              单项目基本情况
- * GET  /api/projects/:id/structure    结构树（schema → tables → columns）
- * POST /api/projects/register         注册新项目（写令牌）
+ * GET    /api/projects                  项目列表（默认过滤死条目，含活跃标记）
+ * GET    /api/projects/:id              单项目基本情况
+ * GET    /api/projects/:id/structure    结构树（schema → tables → columns）
+ * POST   /api/projects/register         注册新项目
+ * DELETE /api/projects/:id              移除项目（只删注册记录）
+ * POST   /api/projects/prune            清理目录已消失的条目（先备份）
  *
  * 全部只读聚合，单块失败降级为 null。密码永不进响应。
  */
@@ -48,15 +50,21 @@ export function createProjectsRouter(deps: ProjectRouterDeps): Router {
   const router = Router();
   const { registry, pool, activeProjectId, allowedPaths } = deps;
 
-  /** 项目列表 */
-  router.get("/api/projects", (_req: Request, res: Response) => {
+  /** 项目列表：默认只给「目录还在」的条目 + 活跃项目 */
+  router.get("/api/projects", (req: Request, res: Response) => {
     try {
-      const projects = registry.list().map((p) => viewOf(p, activeProjectId));
+      const includeDead = String(req.query?.include ?? "") === "dead";
+      const all = registry.list();
+      const views = all.map((p) => viewOf(p, activeProjectId));
+      const alive = views.filter((v) => v.pathExists || v.isActive);
+      const visible = includeDead ? views : alive;
       res.json({
         data: {
-          projects,
+          projects: visible,
           activeProjectId,
           revision: registry.revision(),
+          // 死条目数按「不在返回列表里」计算，带 include=dead 时前端也能知道该清理多少
+          deadCount: views.length - alive.length,
           passwordStorageEnabled: passwordStorageEnabled(),
         },
         meta: { requestId: randomUUID() },
@@ -224,13 +232,96 @@ export function createProjectsRouter(deps: ProjectRouterDeps): Router {
     }
   });
 
+  /**
+   * 移除项目（写令牌由全局中间件负责）。
+   *
+   * 只调 registry.remove()：不删目录、不删 session.duckdb、不删任何文件（D-3）。
+   * 活跃项目拒绝移除——它是当前会话的上下文，删了 Dashboard 就失去了「我在哪」。
+   */
+  router.delete("/api/projects/:id", (req: Request, res: Response) => {
+    const id = String(req.params.id ?? "");
+    const project = registry.get(id);
+    if (!project) {
+      res.status(404).json({
+        error: { code: "PROJECT_NOT_FOUND", message: "项目不存在" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+    if (id === activeProjectId) {
+      res.status(400).json({
+        error: { code: "CANNOT_REMOVE_ACTIVE", message: "不能移除当前对话所在的项目" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    try {
+      const removed = registry.remove(id);
+      if (!removed) {
+        res.status(404).json({
+          error: { code: "PROJECT_NOT_FOUND", message: "项目不存在" },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+      res.json({
+        data: { removed: id, remaining: registry.list().length },
+        meta: { requestId: randomUUID() },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: { code: "PROJECT_REMOVE_ERROR", message: errMsg(err, "移除项目失败") },
+        meta: { requestId: randomUUID() },
+      });
+    }
+  });
+
+  /**
+   * 清理失效项目（写令牌由全局中间件负责）。
+   *
+   * 先备份再删——注册表是索引不是数据，但批量操作的后悔成本远高于一次 copyFileSync。
+   */
+  router.post("/api/projects/prune", (_req: Request, res: Response) => {
+    try {
+      let backup = "";
+      try {
+        backup = registry.backupSnapshot("pre-prune");
+      } catch (err) {
+        // 备份失败就不清理：宁可留着脏数据，也不要制造「无法回滚的批量删除」
+        res.status(500).json({
+          error: { code: "PRUNE_BACKUP_FAILED", message: errMsg(err, "备份注册表失败，已中止清理") },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+
+      const { removed, kept } = registry.pruneDead([activeProjectId]);
+      res.json({
+        data: {
+          removed: removed.length,
+          kept,
+          // 响应体不随脏数据条数膨胀
+          removedIds: removed.slice(0, 50),
+          backup,
+        },
+        meta: { requestId: randomUUID() },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: { code: "PROJECT_PRUNE_ERROR", message: errMsg(err, "清理失效项目失败") },
+        meta: { requestId: randomUUID() },
+      });
+    }
+  });
+
   return router;
 }
 
 /** 注册表记录 → 前端视图（附加活跃标记与密码状态） */
 function viewOf(p: ReturnType<ProjectRegistry["list"]>[number], activeId: string) {
-  const conn = new ConnectionConfigStore(p.projectDir);
-  return {
+  const pathExists = existsSync(p.cwd);
+  const base = {
     id: p.id,
     name: p.name,
     cwd: p.cwd,
@@ -239,6 +330,18 @@ function viewOf(p: ReturnType<ProjectRegistry["list"]>[number], activeId: string
     createdAt: p.createdAt,
     lastOpenedAt: p.lastOpenedAt,
     isActive: p.id === activeId,
+    pathExists,
+  };
+
+  // 死条目短路：目录都没了，再去构造 ConnectionConfigStore 只是多两次无意义的 stat。
+  // 333 条历史脏数据就是 666 次 syscall，列表接口会被拖慢。
+  if (!pathExists) {
+    return { ...base, hasSavedPassword: false, dbExists: false };
+  }
+
+  const conn = new ConnectionConfigStore(p.projectDir);
+  return {
+    ...base,
     hasSavedPassword: conn.hasPassword(),
     dbExists: existsSync(join(p.projectDir, "session.duckdb")),
   };
