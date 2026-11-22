@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { DuckDBEngine } from "../engine/duckdb.js";
+import { linkExtensionCache } from "./helpers/duckdb-extension-cache.js";
 
 let dir: string;
 let engine: DuckDBEngine;
@@ -23,6 +24,8 @@ let sqlitePath: string;
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "v027-attached-"));
+  // 引擎 home_directory = dir，扩展从这里找；链上共享缓存，避免联网 INSTALL（约 6~10s）。
+  linkExtensionCache(dir);
   sqlitePath = join(dir, "remote.db");
   engine = new DuckDBEngine({
     dbPath: join(dir, "session.duckdb"),
@@ -85,6 +88,7 @@ describe("listAttachedTables", () => {
 
   it("无 ATTACH 时返回空数组", async () => {
     const soloDir = mkdtempSync(join(tmpdir(), "v027-attached-solo-"));
+    linkExtensionCache(soloDir);
     const solo = new DuckDBEngine({
       dbPath: join(soloDir, "session.duckdb"),
       previewLimit: 100,

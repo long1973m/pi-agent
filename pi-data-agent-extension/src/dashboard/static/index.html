@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Pi Data Agent Dashboard</title>
-<link rel="stylesheet" href="style.css?v=0.23.0">
+<link rel="stylesheet" href="style.css?v=0.28.0">
 <script>
   // 主题初始化（在 CSS 加载前执行，避免闪烁）
   const savedTheme = localStorage.getItem("dashboard-theme") || "dark";
@@ -37,11 +37,16 @@
         <input type="search" class="project-menu-search" id="project-menu-search" placeholder="搜索项目 / 路径 / 主机" autocomplete="off" oninput="ProjectsModule.onSearch(this.value)" hidden>
         <ul class="project-menu-list" id="project-menu-list" role="listbox"></ul>
         <div class="project-menu-foot">
-          <button class="btn btn-sm btn-ghost" onclick="ProjectsModule.openCreateDialog()">＋ 新建项目</button>
+          <button class="btn btn-sm btn-ghost" onclick="ProjectsModule.openCreateDialog()">＋ 连接数据库</button>
           <button class="btn btn-sm btn-ghost project-prune-btn" id="project-prune-btn" onclick="ProjectsModule.pruneDead()" hidden>清理失效项目</button>
         </div>
       </div>
     </div>
+    <!-- v0.28：常驻「连接数据库」入口——不再需要先打开项目菜单才能发现 -->
+    <button class="btn btn-sm project-connect-btn" id="project-connect-btn"
+            onclick="ProjectsModule.openCreateDialog()" title="连接 MySQL 或本地 SQLite 数据库">
+      ＋ 连接数据库
+    </button>
     <!-- v0.18: 对话项目与浏览项目不一致时提示（对话仍在 TUI 的当前项目） -->
     <div class="project-mismatch" id="project-mismatch" hidden></div>
     <!-- v0.18: 项目 engine 不可用时的降级横幅 -->
@@ -164,6 +169,7 @@
       <div class="panel-header">
         <h2>数据</h2>
         <div class="panel-header-actions">
+          <button class="btn btn-sm" onclick="ProjectsModule.openConnectTab()">＋ 连接数据库</button>
           <button class="btn btn-sm btn-primary" onclick="Dashboard.openUploadModal()">＋ 上传数据</button>
           <button class="panel-refresh-btn" onclick="Dashboard.refreshPanel('data')">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
@@ -447,7 +453,7 @@
   </main>
 </div>
 <div class="toast-container" id="toast-container"></div>
-<script src="markdown.js?v=0.23.0"></script>
-<script src="app.js?v=0.23.0"></script>
+<script src="markdown.js?v=0.28.0"></script>
+<script src="app.js?v=0.28.0"></script>
 </body>
 </html>

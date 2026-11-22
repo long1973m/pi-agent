@@ -19,6 +19,7 @@ import type { Request, Response } from "express";
 
 import { createDatasetsRouter } from "../dashboard/routes/datasets.js";
 import { DuckDBEngine } from "../engine/duckdb.js";
+import { linkExtensionCache } from "./helpers/duckdb-extension-cache.js";
 
 let dir: string;
 let engine: DuckDBEngine;
@@ -26,6 +27,7 @@ let router: ReturnType<typeof createDatasetsRouter>;
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "v027-dsroute-"));
+  linkExtensionCache(dir);
   engine = new DuckDBEngine({
     dbPath: join(dir, "session.duckdb"),
     previewLimit: 100,

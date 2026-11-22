@@ -17,14 +17,15 @@
 
 import { DuckDBInstance } from "@duckdb/node-api";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DuckDBEngine } from "../../engine/duckdb.js";
 import { REMOTE_DIALECTS, attachRemote } from "../../engine/remote-dialect.js";
-import { deriveAlias } from "../../engine/attach-inspect.js";
+import { attachSqliteFile } from "../../engine/sqlite-attach.js";
+import { deriveAlias, normalizeAlias } from "../../engine/attach-inspect.js";
 import { loadConfig, toSecurityConfig } from "../../config.js";
 import { SecurityChecker, redactCredentials } from "../../security.js";
 import type { ProjectRecord } from "./project-registry.js";
-import { ConnectionConfigStore, passwordStorageEnabled } from "./connection-config-store.js";
+import { ConnectionConfigStore, passwordStorageEnabled, type ConnectionConfig } from "./connection-config-store.js";
 import { createLogger } from "../../utils/logger.js";
 
 const logger = createLogger("project-scope");
@@ -352,12 +353,12 @@ export class ProjectEnginePool {
   }
 
   /**
-   * 按 connection.json 重连远程库（v0.26 P1-3）。
+   * 按 connection.json 重连外部数据源（v0.26 远程库 / v0.28 SQLite 文件）。
    *
    * 三种结果都要给用户一句能照做的话，而不是悄悄退化成空库：
-   * - 没配远程连接（本地 / sqlite 项目）→ ok，什么都不做
-   * - 配了但没密码 → needs-password（开关关掉与没存过密码是两种原因，文案不同）
-   * - 白名单不放行 / attach 报错 → remote-failed
+   * - 没有外部连接（本地项目）→ ok，什么都不做
+   * - MySQL 配了但没密码 → needs-password（开关关掉与没存过密码是两种原因，文案不同）
+   * - 白名单不放行 / attach 报错 → remote-failed；SQLite 文件不见了 → missing
    */
   private async reattachRemote(
     project: ProjectRecord,
@@ -365,7 +366,13 @@ export class ProjectEnginePool {
   ): Promise<{ ok: true } | { ok: false; degraded: DegradedReason; message: string }> {
     const store = new ConnectionConfigStore(project.projectDir);
     const conn = store.read();
-    if (!conn || conn.kind !== "mysql") return { ok: true };
+    if (!conn) return { ok: true };
+
+    // v0.28：SQLite 项目的 ATTACH 同样是会话级的，重开必须重新挂载。
+    // 没有密钥，所以不会出现 needs-password。
+    if (conn.kind === "sqlite") return this.reattachSqlite(engine, conn);
+
+    if (conn.kind !== "mysql") return { ok: true };
 
     const host = conn.source?.host ?? "";
     const database = conn.source?.database ?? "";
@@ -411,6 +418,52 @@ export class ProjectEnginePool {
         message: redactCredentials(
           `远程库 ${host}:${conn.source?.port ?? REMOTE_DIALECTS.mysql.defaultPort}/${database} 重连失败：${raw}`,
         ),
+      };
+    }
+  }
+
+  /**
+   * 重开 SQLite 项目时重新挂载本地文件（v0.28）。
+   *
+   * 与供给器共用 attachSqliteFile：别名取自 connection.json，
+   * 否则同一份数据在两次打开之间会换成另一个 schema 名。
+   */
+  private async reattachSqlite(
+    engine: DuckDBEngine,
+    conn: ConnectionConfig,
+  ): Promise<{ ok: true } | { ok: false; degraded: DegradedReason; message: string }> {
+    const filePath = String(conn.source?.filePath ?? "");
+    if (!filePath) {
+      return {
+        ok: false,
+        degraded: "missing",
+        message: "该项目保存了 SQLite 连接，但 connection.json 里没有文件路径。请在项目菜单里重新连接。",
+      };
+    }
+    if (!existsSync(filePath)) {
+      return {
+        ok: false,
+        degraded: "missing",
+        message: `SQLite 文件不存在：${filePath}。请恢复文件，或重新连接一次。`,
+      };
+    }
+
+    const rawAlias =
+      conn.alias ||
+      normalizeAlias(basename(filePath).replace(/\.[^.]+$/, "")) ||
+      "sqlite_db";
+    const alias = /^[0-9]/.test(rawAlias) ? `db_${rawAlias}` : rawAlias;
+
+    try {
+      await attachSqliteFile(engine, { filePath, alias });
+      return { ok: true };
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      logger.warn(`SQLite 项目重连失败(${filePath}): ${raw.slice(0, 200)}`);
+      return {
+        ok: false,
+        degraded: "remote-failed",
+        message: redactCredentials(`SQLite 文件 ${filePath} 重新挂载失败：${raw}`),
       };
     }
   }

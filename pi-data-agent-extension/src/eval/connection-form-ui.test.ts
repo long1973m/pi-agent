@@ -18,7 +18,7 @@ const appJs = readFileSync(join(staticDir, "app.js"), "utf-8");
 const css = readFileSync(join(staticDir, "style.css"), "utf-8");
 
 /** 只取 openCreateDialog + renderCreateError 这两块，避免命中文档里的其它 localStorage 用法 */
-const start = appJs.indexOf("openCreateDialog() {");
+const start = appJs.indexOf("openCreateDialog(initialTab");
 const end = appJs.indexOf("openRegisterHint() {");
 const block = appJs.slice(start, end);
 

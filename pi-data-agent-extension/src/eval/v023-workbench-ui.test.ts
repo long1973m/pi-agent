@@ -77,8 +77,8 @@ describe("v0.23 自动化 UI（W-5 UI / R-7）", () => {
   });
 
   it("脚本缓存版本与侧栏版本号已升级", () => {
-    expect(html).toContain("app.js?v=0.23.0");
-    expect(html).toContain("markdown.js?v=0.23.0");
+    expect(html).toContain("app.js?v=0.28.0");
+    expect(html).toContain("markdown.js?v=0.28.0");
     // v0.27 P3-1：侧栏版本号不再写死（写死的 v0.23 会随版本漂移），
     // 改为空占位 + /api/config 下发，由 app.js 的 init() 填充
     expect(html).toContain('class="version" id="app-version"');

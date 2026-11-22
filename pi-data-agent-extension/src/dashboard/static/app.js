@@ -625,8 +625,9 @@
             ${buildGuideEmptyStateHtml(
               "database",
               "这个项目还没有数据",
-              "三步开始：上传一份 CSV/Excel → 在「知识」里确认字段含义 → 回到对话窗口提问。",
-              '<button class="btn btn-sm btn-primary" onclick="Dashboard.openUploadModal()">＋ 上传数据</button>'
+              "三步开始：连接数据库或上传一份 CSV/Excel → 在「知识」里确认字段含义 → 回到对话窗口提问。",
+              '<button class="btn btn-sm btn-primary" onclick="ProjectsModule.openConnectTab()">＋ 连接数据库</button>' +
+              '<button class="btn btn-sm" onclick="Dashboard.openUploadModal()">＋ 上传数据</button>'
             )}
           </section>
           <section class="panel">
@@ -1542,15 +1543,15 @@
     },
 
     /**
-     * 「新建项目」弹窗（v0.26 P1-5）。
+     * 「连接数据库」弹窗（v0.26 P1-5 / v0.28 方言选择）。
      *
      * 两个入口：
-     * A. 连接数据库（默认）——填表 → POST /api/connections → 后端建目录、连库、注册
+     * A. 连接数据库（默认）——选 MySQL / SQLite 文件 → POST /api/connections → 后端建目录、连库、注册
      * B. 新建空项目——保留终端说明（P2 再做目录选择器）
      *
      * 密码红线：不放 localStorage / sessionStorage / URL；提交失败后清空密码框。
      */
-    openCreateDialog() {
+    openCreateDialog(initialTab = "connect") {
       this.closeMenu();
       if (document.querySelector(".modal-overlay.project-create-overlay")) return; // 防重复打开
 
@@ -1558,38 +1559,59 @@
       overlay.className = "modal-overlay project-create-overlay";
       overlay.innerHTML = `
         <div class="modal-dialog project-create-dialog">
-          <div class="modal-header"><h3>新建项目</h3></div>
+          <div class="modal-header"><h3>连接数据库</h3></div>
           <div class="project-create-tabs">
             <button type="button" class="project-create-tab active" data-tab="connect">连接数据库</button>
             <button type="button" class="project-create-tab" data-tab="empty">新建空项目</button>
           </div>
           <form class="project-create-form" data-pane="connect" autocomplete="off">
-            <label class="field"><span>项目名称 <em>必填</em></span>
-              <input class="modal-input" name="name" type="text" placeholder="例如：订单库" required></label>
-            <div class="field-row">
-              <label class="field field-grow"><span>主机 <em>必填</em></span>
-                <input class="modal-input" name="host" type="text" placeholder="10.0.0.5" required></label>
-              <label class="field field-port"><span>端口</span>
-                <input class="modal-input" name="port" type="number" min="1" max="65535" value="3306"></label>
+            <div class="project-create-type" role="radiogroup" aria-label="数据库类型">
+              <button type="button" class="project-create-type-btn active" data-dialect="mysql">MySQL</button>
+              <button type="button" class="project-create-type-btn" data-dialect="sqlite">SQLite 文件</button>
             </div>
-            <div class="field-row">
-              <label class="field field-grow"><span>用户名 <em>必填</em></span>
-                <input class="modal-input" name="user" type="text" placeholder="readonly" required></label>
-              <label class="field field-grow"><span>密码 <em>必填</em></span>
-                <input class="modal-input" name="password" type="password" autocomplete="off" required></label>
+
+            <!-- MySQL 表单（v0.26 原样） -->
+            <div class="project-create-fields" data-dialect-pane="mysql">
+              <label class="field"><span>项目名称 <em>必填</em></span>
+                <input class="modal-input" name="name" type="text" placeholder="例如：订单库" required></label>
+              <div class="field-row">
+                <label class="field field-grow"><span>主机 <em>必填</em></span>
+                  <input class="modal-input" name="host" type="text" placeholder="10.0.0.5" required></label>
+                <label class="field field-port"><span>端口</span>
+                  <input class="modal-input" name="port" type="number" min="1" max="65535" value="3306"></label>
+              </div>
+              <div class="field-row">
+                <label class="field field-grow"><span>用户名 <em>必填</em></span>
+                  <input class="modal-input" name="user" type="text" placeholder="readonly" required></label>
+                <label class="field field-grow"><span>密码 <em>必填</em></span>
+                  <input class="modal-input" name="password" type="password" autocomplete="off" required></label>
+              </div>
+              <div class="field-row">
+                <label class="field field-grow"><span>数据库名 <em>必填</em></span>
+                  <input class="modal-input" name="database" type="text" placeholder="shop" required></label>
+                <label class="field field-grow"><span>schema 别名</span>
+                  <input class="modal-input" name="alias" type="text" placeholder="缺省用数据库名"></label>
+              </div>
+              <p class="project-create-hint" id="project-create-alias-hint">别名会作为表名前缀，例如 <code>shop.orders</code>。留空则自动生成。</p>
+              <label class="field-check" id="project-create-allow">
+                <input type="checkbox" name="allowHost" checked>
+                <span>允许该主机（仅对本项目生效）</span>
+              </label>
+              <p class="project-create-hint">密码只用于本次连接；是否落盘由 PI_DATA_AGENT_STORE_DB_PASSWORD 控制。</p>
             </div>
-            <div class="field-row">
-              <label class="field field-grow"><span>数据库名 <em>必填</em></span>
-                <input class="modal-input" name="database" type="text" placeholder="shop" required></label>
-              <label class="field field-grow"><span>schema 别名</span>
-                <input class="modal-input" name="alias" type="text" placeholder="缺省用数据库名"></label>
+
+            <!-- SQLite 表单（v0.28）：只读挂载本地文件，无凭据 -->
+            <div class="project-create-fields" data-dialect-pane="sqlite" hidden>
+              <label class="field"><span>项目名称 <em>必填</em></span>
+                <input class="modal-input" name="name" type="text" placeholder="例如：本地订单库" required></label>
+              <label class="field"><span>数据库文件路径 <em>必填</em></span>
+                <input class="modal-input" name="filePath" type="text" placeholder="/Users/xxx/data.db" required></label>
+              <label class="field"><span>schema 别名</span>
+                <input class="modal-input" name="alias" type="text" placeholder="缺省用文件名"></label>
+              <p class="project-create-hint" id="project-create-alias-hint-sqlite">别名会作为表名前缀，例如 <code>data.users</code>。留空则用文件名。</p>
+              <p class="project-create-hint">文件以 READ_ONLY 挂载，不会改动原文件。路径须在 allowedPaths 白名单内。</p>
             </div>
-            <p class="project-create-hint" id="project-create-alias-hint">别名会作为表名前缀，例如 <code>shop.orders</code>。留空则自动生成。</p>
-            <label class="field-check" id="project-create-allow">
-              <input type="checkbox" name="allowHost" checked>
-              <span>允许该主机（仅对本项目生效）</span>
-            </label>
-            <p class="project-create-hint">密码只用于本次连接；是否落盘由 PI_DATA_AGENT_STORE_DB_PASSWORD 控制。</p>
+
             <div class="project-create-error" hidden></div>
             <div class="modal-footer">
               <button type="button" class="btn btn-sm" data-action="cancel">取消</button>
@@ -1629,23 +1651,65 @@ pi
       const errBox = overlay.querySelector(".project-create-error");
       const submitBtn = overlay.querySelector('[data-action="submit"]');
 
-      // v0.27 P3-3：别名预填数据库名 slug。
-      // 只在用户没手动改过别名时跟随库名（dirty 标记），否则会覆盖用户输入。
-      const dbInput = form.querySelector('input[name="database"]');
-      const aliasInput = form.querySelector('input[name="alias"]');
-      let aliasDirty = false;
+      // v0.28：数据库类型切换（MySQL / SQLite 文件）。
+      // 非当前方言的字段必须 disabled——否则隐藏字段仍参与 required 校验，
+      // 用 SQLite 表单时会被 MySQL 的主机/密码卡住。
+      let currentDialect = "mysql";
+      const dialectPanes = {};
+      overlay.querySelectorAll("[data-dialect-pane]").forEach((p) => {
+        dialectPanes[p.dataset.dialectPane] = p;
+      });
+      const setDialect = (dialect) => {
+        currentDialect = dialect;
+        overlay.querySelectorAll(".project-create-type-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.dialect === dialect);
+        });
+        for (const [d, pane] of Object.entries(dialectPanes)) {
+          const on = d === dialect;
+          pane.hidden = !on;
+          pane.querySelectorAll("input").forEach((input) => { input.disabled = !on; });
+        }
+      };
+      setDialect("mysql");
+
+      // 别名预填（v0.27 P3-3）：只在用户没手动改过别名时跟随库名 / 文件名（dirty 标记）
       const slugifyAlias = (v) => {
         const s = String(v || "").replace(/[^A-Za-z0-9_]/g, "_").replace(/^_+|_+$/g, "");
         if (!s) return "";
         return /^[0-9]/.test(s) ? `db_${s}` : s;
       };
-      aliasInput.addEventListener("input", () => { aliasDirty = aliasInput.value.trim() !== ""; });
-      dbInput.addEventListener("input", () => {
-        if (!aliasDirty) aliasInput.value = slugifyAlias(dbInput.value);
-      });
+      const aliasFromPath = (p) => {
+        const base = String(p || "").split(/[\\/]/).pop() || "";
+        return slugifyAlias(base.replace(/\.[^.]+$/, ""));
+      };
+      const setupAliasPrefill = (dbInput, aliasInput, derive) => {
+        if (!dbInput || !aliasInput) return;
+        let aliasDirty = aliasInput.value.trim() !== "";
+        aliasInput.addEventListener("input", () => { aliasDirty = aliasInput.value.trim() !== ""; });
+        dbInput.addEventListener("input", () => {
+          if (!aliasDirty) aliasInput.value = derive(dbInput.value);
+        });
+      };
+      const mysqlPane = dialectPanes.mysql;
+      const sqlitePane = dialectPanes.sqlite;
+      setupAliasPrefill(
+        mysqlPane.querySelector('input[name="database"]'),
+        mysqlPane.querySelector('input[name="alias"]'),
+        slugifyAlias,
+      );
+      setupAliasPrefill(
+        sqlitePane.querySelector('input[name="filePath"]'),
+        sqlitePane.querySelector('input[name="alias"]'),
+        aliasFromPath,
+      );
 
       // tab 切换
       overlay.addEventListener("click", (e) => {
+        const typeBtn = e.target.closest?.(".project-create-type-btn");
+        if (typeBtn) {
+          setDialect(typeBtn.dataset.dialect);
+          return;
+        }
         const tab = e.target.closest?.(".project-create-tab");
         if (tab) {
           overlay.querySelectorAll(".project-create-tab").forEach((b) => b.classList.toggle("active", b === tab));
@@ -1662,6 +1726,11 @@ pi
         }
       });
 
+      // 非默认 tab（调用方指定时）：模拟一次点击，复用同一套显隐逻辑
+      if (initialTab && initialTab !== "connect") {
+        overlay.querySelector(`.project-create-tab[data-tab="${initialTab}"]`)?.click();
+      }
+
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
         if (submitBtn.disabled) return; // 防重复提交
@@ -1670,17 +1739,24 @@ pi
         overlay.querySelector("#project-create-allow").classList.remove("field-invalid");
 
         const fd = new FormData(form);
-        const body = {
-          name: String(fd.get("name") || "").trim(),
-          host: String(fd.get("host") || "").trim(),
-          port: Number(fd.get("port") || 3306),
-          user: String(fd.get("user") || "").trim(),
-          password: String(fd.get("password") || ""),
-          database: String(fd.get("database") || "").trim(),
-          alias: String(fd.get("alias") || "").trim() || undefined,
-          allowHost: fd.get("allowHost") === "on",
-          dialect: "mysql",
-        };
+        const body = currentDialect === "sqlite"
+          ? {
+              name: String(fd.get("name") || "").trim(),
+              filePath: String(fd.get("filePath") || "").trim(),
+              alias: String(fd.get("alias") || "").trim() || undefined,
+              dialect: "sqlite",
+            }
+          : {
+              name: String(fd.get("name") || "").trim(),
+              host: String(fd.get("host") || "").trim(),
+              port: Number(fd.get("port") || 3306),
+              user: String(fd.get("user") || "").trim(),
+              password: String(fd.get("password") || ""),
+              database: String(fd.get("database") || "").trim(),
+              alias: String(fd.get("alias") || "").trim() || undefined,
+              allowHost: fd.get("allowHost") === "on",
+              dialect: "mysql",
+            };
 
         submitBtn.disabled = true;
         const originalText = submitBtn.textContent;
@@ -1705,6 +1781,11 @@ pi
       });
     },
 
+    /** 空状态 CTA 入口：打开弹窗并停在「连接数据库」tab（v0.28） */
+    openConnectTab() {
+      this.openCreateDialog("connect");
+    },
+
     /** 建项目失败的分支文案（spec §5.5：按 error.code） */
     renderCreateError(box, err) {
       const code = err.code || "";
@@ -1721,7 +1802,16 @@ pi
       } else if (code === "CONNECT_FAILED") {
         text = `${err.message}\n字段已保留，请检查后重试（密码已清空）。`;
       } else if (code === "EXTENSION_UNAVAILABLE") {
-        text = "首次连接需要联网安装 mysql 扩展。离线环境请按提示预置扩展后重试。";
+        const ext = /sqlite/i.test(err.message || "") ? "sqlite" : "mysql";
+        text = `首次连接需要联网安装 ${ext} 扩展。离线环境请按提示预置扩展后重试。`;
+      } else if (code === "SQLITE_FILE_NOT_FOUND") {
+        const p = errData.filePath ? `\n找不到：${errData.filePath}` : "";
+        text = `数据库文件不存在，请检查路径是否正确（要写到文件名，例如 /Users/xxx/data.db）。${p}`;
+      } else if (code === "PATH_NOT_ALLOWED") {
+        const allow = Array.isArray(errData.allowedPaths) && errData.allowedPaths.length
+          ? `当前白名单：${errData.allowedPaths.join("、")}`
+          : "当前白名单为空（拒绝一切本地文件）";
+        text = `该文件不在允许访问的目录内。把文件放到白名单目录下，或修改配置的 allowedPaths。${allow}`;
       } else if (code === "PROVISION_FAILED" && errData.residualPath) {
         text = `${err.message}\n残留目录：${errData.residualPath}`;
       }
@@ -2615,9 +2705,11 @@ pi
 
         if (tableNames.length === 0) {
           // v0.11 P2: 富空态（沿用原提示文案 + 上传行动按钮）
+          // v0.28：与数据页同一口径——「上传数据」之外也给连接数据库入口
           document.getElementById("table-cards-content").innerHTML = buildEmptyStateHtml(
             "database",
-            "暂无数据集。通过右上角「＋ 上传数据」或在 TUI 中加载数据，即可创建表卡片。",
+            "暂无数据集。连接 MySQL / SQLite 数据库，或通过右上角「＋ 上传数据」加载本地文件，即可创建表卡片。",
+            '<button class="btn btn-sm" onclick="ProjectsModule.openConnectTab()">＋ 连接数据库</button>' +
             '<button class="btn btn-sm" onclick="Dashboard.openUploadModal()">＋ 上传数据</button>'
           );
           return;
@@ -3011,10 +3103,12 @@ pi
 
         if (datasets.length === 0) {
           // v0.17: 主从布局——左侧空态也用富空态，右侧提示先选表
+          // v0.28：连接数据库与上传数据并列——只写「上传」会让人以为远程库连不上
           document.getElementById("datasets-content").innerHTML = buildGuideEmptyStateHtml(
             "database",
             "暂无数据集",
-            "点击右上角「＋ 上传数据」，或在 TUI 中加载数据，之后即可在此查看预览与体检。",
+            "连接 MySQL / SQLite 数据库，或点击「＋ 上传数据」加载本地文件。",
+            '<button class="btn btn-sm btn-primary" onclick="ProjectsModule.openConnectTab()">＋ 连接数据库</button>' +
             '<button class="btn btn-sm" onclick="Dashboard.openUploadModal()">＋ 上传数据</button>'
           );
           document.getElementById("dataset-preview").innerHTML =

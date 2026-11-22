@@ -2,7 +2,8 @@
  * Dashboard — 连接路由（v0.12 M-8 / v0.26 P1-4）
  *
  * GET  /api/connections — 活跃远程连接 + 远程白名单（只读，无需写令牌）
- * POST /api/connections — 填表连接 MySQL 并自动建项目（写令牌）
+ * POST /api/connections — 填表连接数据库并自动建项目（写令牌）：
+ *   按 body.dialect 分发 mysql（远程库） / sqlite（本地文件，v0.28）
  *
  * 安全边界：连接摘要不含凭据（RemoteAttachResult 本就无凭据字段）；
  * dbAllowedHosts 是用户自配置的白名单，非敏感信息。
@@ -26,8 +27,10 @@ import type { ProjectScope } from "../services/project-scope.js";
 import {
   ProvisionError,
   provisionMysqlProject,
+  provisionSqliteProject,
   type ProvisionDeps,
   type ProvisionMysqlInput,
+  type ProvisionSqliteInput,
 } from "../services/project-provisioner.js";
 
 /**
@@ -92,10 +95,30 @@ function pickProvisionInput(body: unknown): ProvisionMysqlInput {
   };
 }
 
+/** SQLite 表单字段白名单（v0.28）：只取三个键，其余丢弃 */
+function pickSqliteProvisionInput(body: unknown): ProvisionSqliteInput {
+  const b = (body ?? {}) as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  return {
+    name: str(b.name),
+    filePath: str(b.filePath),
+    alias: str(b.alias) || undefined,
+    dialect: str(b.dialect) || undefined,
+  };
+}
+
+/** 表单里的方言（缺省 mysql，与 v0.26 老客户端兼容） */
+function dialectOf(body: unknown): "mysql" | "sqlite" {
+  const raw = (body as Record<string, unknown> | null)?.dialect;
+  return typeof raw === "string" && raw.trim().toLowerCase() === "sqlite" ? "sqlite" : "mysql";
+}
+
 /** ProvisionError → HTTP 状态码 */
 const STATUS_BY_CODE: Record<string, number> = {
   INVALID_CONNECTION_INPUT: 400,
   HOST_NOT_ALLOWED: 403,
+  PATH_NOT_ALLOWED: 403,
+  SQLITE_FILE_NOT_FOUND: 404,
   CONNECT_FAILED: 502,
   EXTENSION_UNAVAILABLE: 503,
   PROVISION_FAILED: 500,
@@ -121,19 +144,34 @@ export function createConnectionProvisionRouter(deps: {
   attach?: ProvisionDeps["attach"];
   createEngine?: ProvisionDeps["createEngine"];
   projectsRoot?: ProvisionDeps["projectsRoot"];
+  /** v0.28：SQLite 文件路径白名单（与 /api/projects/register 同源） */
+  allowedPaths?: ProvisionDeps["allowedPaths"];
+  /** 测试注入点；缺省调用真实 provisionSqliteProject */
+  provisionSqlite?: typeof provisionSqliteProject;
 }): Router {
   const router = Router();
+  const provisionSqlite = deps.provisionSqlite ?? provisionSqliteProject;
 
   router.post("/api/connections", async (req: Request, res: Response) => {
+    const dialect = dialectOf(req.body);
     const input = pickProvisionInput(req.body);
 
     try {
-      const result = await provisionMysqlProject(input, {
-        globalConfigDir: deps.globalConfigDir,
-        attach: deps.attach,
-        createEngine: deps.createEngine,
-        projectsRoot: deps.projectsRoot,
-      });
+      // v0.28：按 dialect 分发；MySQL 路径与 v0.26 完全一致
+      const result =
+        dialect === "sqlite"
+          ? await provisionSqlite(pickSqliteProvisionInput(req.body), {
+              globalConfigDir: deps.globalConfigDir,
+              createEngine: deps.createEngine,
+              projectsRoot: deps.projectsRoot,
+              allowedPaths: deps.allowedPaths,
+            })
+          : await provisionMysqlProject(input, {
+              globalConfigDir: deps.globalConfigDir,
+              attach: deps.attach,
+              createEngine: deps.createEngine,
+              projectsRoot: deps.projectsRoot,
+            });
 
       res.status(201).json({
         data: {

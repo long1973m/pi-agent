@@ -189,7 +189,11 @@ export async function createDashboardServer(
   // v0.26 P1-4: 「连接即建项目」——必须挂在 createProjectContext 之前。
   // 建项目时活跃项目作用域与本次请求无关，多一次解析只会多一条失败路径；
   // 而 project-context 只豁免 /api/projects*，会把 /api/connections 卷进作用域。
-  app.use(createConnectionProvisionRouter({ globalConfigDir }));
+  app.use(createConnectionProvisionRouter({
+    globalConfigDir,
+    // v0.28：SQLite 文件路径白名单与项目注册同源（缺省 [cwd]）
+    allowedPaths: deps.allowedPaths ?? [deps.cwd],
+  }));
   // v0.19: 对话绑定 pida 启动时的会话项目，同样不经过项目作用域（切换浏览项目不影响对话）
   app.use(createChatRouter(deps.chat ?? null));
   // 其余 /api 请求解析项目作用域

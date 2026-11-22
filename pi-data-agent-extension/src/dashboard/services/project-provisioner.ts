@@ -13,6 +13,10 @@
  * 顺序不能改：先有目录和白名单，才允许 attach；先确认连得上，才写配置与注册表。
  * 任何一步失败都要把本次创建的东西回滚掉，不能留下「注册表里有一条、但打不开」的项目。
  *
+ * v0.28：SQLite 本地文件走 provisionSqliteProject，顺序与 MySQL 完全一致；
+ * 区别是白名单换成本机路径（allowedPaths）、没有密码 / connection.secret，
+ * config.json 里记源文件的精确路径供项目内 AI 工具复用。
+ *
  * 红线（沿用 v0.18 / spec §6）：
  * - 密码只出现在 attachRemote 的 secret 语句与 connection.secret 里，
  *   永不进返回值、错误信息、审计、日志
@@ -20,16 +24,18 @@
  * - 白名单 fail-closed：检查不过就是 403，不做「跳过检查」的降级
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 
 import { DuckDBEngine } from "../../engine/duckdb.js";
 import { REMOTE_DIALECTS, attachRemote } from "../../engine/remote-dialect.js";
+import { attachSqliteFile } from "../../engine/sqlite-attach.js";
 import {
   deriveAlias,
   enumerateAttachedTables,
+  normalizeAlias,
   type AttachedTable,
 } from "../../engine/attach-inspect.js";
 import { loadConfig, toSecurityConfig } from "../../config.js";
@@ -37,6 +43,7 @@ import { SecurityChecker, redactCredentials } from "../../security.js";
 import { AuditLogManager } from "../../audit-log.js";
 import { createLogger } from "../../utils/logger.js";
 import { ConnectionConfigStore, passwordStorageEnabled } from "./connection-config-store.js";
+import { isPathAllowed } from "./path-allowlist.js";
 import { ProjectRegistry, type ProjectRecord } from "./project-registry.js";
 
 const logger = createLogger("project-provisioner");
@@ -66,12 +73,27 @@ export interface ProvisionResult {
   warnings: string[];
 }
 
+/** SQLite 文件表单字段（v0.28） */
+export interface ProvisionSqliteInput {
+  name: string;
+  /** 本地 SQLite 文件的绝对 / 相对路径 */
+  filePath: string;
+  /** DuckDB schema 别名；缺省用文件名 slug */
+  alias?: string;
+  /** 本版只接受 "sqlite"；缺省视为 sqlite */
+  dialect?: string;
+}
+
 export type ProvisionErrorCode =
   | "INVALID_CONNECTION_INPUT"
   | "HOST_NOT_ALLOWED"
   | "CONNECT_FAILED"
   | "EXTENSION_UNAVAILABLE"
-  | "PROVISION_FAILED";
+  | "PROVISION_FAILED"
+  /** v0.28：SQLite 文件路径不在 allowedPaths 内 */
+  | "PATH_NOT_ALLOWED"
+  /** v0.28：SQLite 文件不存在 */
+  | "SQLITE_FILE_NOT_FOUND";
 
 /** 供给失败：路由按 code 映射状态码 */
 export class ProvisionError extends Error {
@@ -98,6 +120,13 @@ export interface ProvisionDeps {
    * 它的兄弟目录并不是项目目录。测试靠这个注入点指向临时目录。
    */
   projectsRoot?: string;
+  /**
+   * 本地文件路径白名单（v0.28，SQLite 供给用）。
+   *
+   * 与 POST /api/projects/register 同源（server.ts 传 deps.allowedPaths ?? [cwd]）。
+   * 缺省为空数组 = 拒绝一切本地文件，fail-closed。
+   */
+  allowedPaths?: string[];
 }
 
 /** 默认项目根目录 */
@@ -323,6 +352,280 @@ export async function provisionMysqlProject(
 }
 
 /**
+ * 建项目（SQLite 本地文件，v0.28）。
+ *
+ * 与 provisionMysqlProject **同一套顺序与回滚规则**（见文件头注释），
+ * 只有「白名单」这一步换成了本机文件路径：
+ *
+ * 1. 输入校验：name / filePath 非空，dialect=sqlite
+ * 2. 路径白名单（allowedPaths，fail-closed）→ 文件存在 → 是普通文件
+ * 3. 同一文件已注册过 → 复用原项目目录，不产生第二条记录
+ * 4. 建目录 → engine → 显式 INSTALL/LOAD sqlite → ATTACH READ_ONLY
+ * 5. 枚举表 → connection.json（kind=sqlite，无凭据）→ 注册表 → 审计
+ *
+ * 除 filePath 外没有密钥：不写 connection.secret。
+ */
+export async function provisionSqliteProject(
+  input: ProvisionSqliteInput,
+  deps: ProvisionDeps,
+): Promise<ProvisionResult> {
+  const projectsRoot = deps.projectsRoot ?? defaultProjectsRoot();
+  const warnings: string[] = [];
+
+  // ---- 1. 输入校验 -------------------------------------------------------
+  const name = (input.name ?? "").trim();
+  const filePath = (input.filePath ?? "").trim();
+  const dialect = (input.dialect ?? "sqlite").trim().toLowerCase();
+
+  const missing: string[] = [];
+  if (!name) missing.push("name");
+  if (!filePath) missing.push("filePath");
+  if (missing.length > 0) {
+    throw new ProvisionError("INVALID_CONNECTION_INPUT", `缺少必填字段：${missing.join(", ")}`, { missing });
+  }
+  if (dialect !== "sqlite") {
+    throw new ProvisionError(
+      "INVALID_CONNECTION_INPUT",
+      `本入口只支持 sqlite，收到 dialect="${dialect}"`,
+      { dialect },
+    );
+  }
+
+  const absoluteFilePath = resolve(filePath);
+
+  // ---- 2. 路径白名单（先于存在性检查：不给「本机有哪些文件」做探针）------
+  const allowedPaths = deps.allowedPaths ?? [];
+  if (!isPathAllowed(absoluteFilePath, allowedPaths)) {
+    throw new ProvisionError(
+      "PATH_NOT_ALLOWED",
+      `文件不在白名单内：${absoluteFilePath}`,
+      { filePath: absoluteFilePath, allowedPaths },
+    );
+  }
+
+  if (!existsSync(absoluteFilePath)) {
+    throw new ProvisionError(
+      "SQLITE_FILE_NOT_FOUND",
+      `数据库文件不存在：${absoluteFilePath}`,
+      { filePath: absoluteFilePath },
+    );
+  }
+  let isFile = false;
+  try {
+    isFile = statSync(absoluteFilePath).isFile();
+  } catch {
+    isFile = false;
+  }
+  if (!isFile) {
+    throw new ProvisionError(
+      "INVALID_CONNECTION_INPUT",
+      `不是一个文件：${absoluteFilePath}（请填写 .db / .sqlite / .sqlite3 文件路径）`,
+      { filePath: absoluteFilePath },
+    );
+  }
+  if (!looksLikeSqlite(absoluteFilePath)) {
+    // DuckDB 的 ATTACH 是惰性的：随便一个文件也能挂上，直到第一次查询才报错。
+    // 先把「不是 SQLite」挡在门口，别让用户建出一个永远打不开的项目。
+    throw new ProvisionError(
+      "INVALID_CONNECTION_INPUT",
+      `该文件不是 SQLite 数据库（文件头不是 SQLite format 3）：${absoluteFilePath}`,
+      { filePath: absoluteFilePath },
+    );
+  }
+
+  const alias = sqliteAlias(input.alias, absoluteFilePath);
+
+  // ---- 3. slug 与目录预留（同一文件复用原项目目录）-----------------------
+  let projectCwd = findSqliteProjectCwd(deps.globalConfigDir, absoluteFilePath) ?? "";
+  if (!projectCwd) {
+    for (let i = 0; i < SLUG_ATTEMPTS; i++) {
+      const candidate = join(projectsRoot, i === 0 ? slugify(name) : `${slugify(name)}-${i + 1}`);
+      if (!existsSync(candidate)) {
+        projectCwd = candidate;
+        break;
+      }
+    }
+  }
+  if (!projectCwd) {
+    throw new ProvisionError(
+      "PROVISION_FAILED",
+      `同名项目过多（已尝试 ${SLUG_ATTEMPTS} 个目录名），请换一个名字`,
+      { projectsRoot },
+    );
+  }
+  const projectDir = join(projectCwd, ".pi-data-agent");
+  const dbPath = join(projectDir, "session.duckdb");
+
+  // ---- 4. 建目录 ---------------------------------------------------------
+  let createdDir = false;
+  let engine: DuckDBEngine | null = null;
+
+  try {
+    mkdirSync(projectDir, { recursive: true });
+    createdDir = true;
+
+    // ---- 4. 项目级白名单（与 MySQL 的 allowHost 对称）--------------------
+    // 记源文件的**精确路径**：SecurityChecker.checkPath 支持文件级条目，
+    // 这样项目里的 AI 工具能重新打开这个文件，但读不到同目录的其它文件。
+    mergeAllowedPath(join(projectDir, "config.json"), absoluteFilePath);
+
+    // ---- 5. engine -------------------------------------------------------
+    engine = deps.createEngine
+      ? deps.createEngine(dbPath)
+      : new DuckDBEngine({
+          dbPath,
+          previewLimit: 100,
+          outputDir: join(projectDir, "output"),
+        });
+    await engine.init();
+
+    const installedBefore = await isExtensionInstalled(engine, "sqlite");
+
+    // ---- 6. attach READ_ONLY（显式 INSTALL/LOAD sqlite）-------------------
+    let attachResult;
+    try {
+      attachResult = await attachSqliteFile(engine, { filePath: absoluteFilePath, alias });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      if (/Failed to install\/load DuckDB extension/i.test(raw)) {
+        throw new ProvisionError("EXTENSION_UNAVAILABLE", redactCredentials(raw), {
+          guidance: "首次挂载 SQLite 需要联网安装 sqlite 扩展；离线环境请按提示预置扩展文件后重试。",
+        });
+      }
+      throw new ProvisionError(
+        "CONNECT_FAILED",
+        redactCredentials(`挂载 SQLite 文件失败：${raw}`),
+        { filePath: absoluteFilePath, alias },
+      );
+    }
+
+    // ---- 7. 枚举表 -------------------------------------------------------
+    const tables = await enumerateAttachedTables(engine, alias);
+
+    // ---- 8. 连接配置（本地文件，无凭据、不写 connection.secret）-----------
+    new ConnectionConfigStore(projectDir).save({
+      kind: "sqlite",
+      source: { dialect: "sqlite", filePath: absoluteFilePath },
+      alias: attachResult.alias,
+    });
+
+    // ---- 9. 注册表（按 projectDir 去重；同一文件复用目录 → 不重复注册）----
+    const registry = new ProjectRegistry(deps.globalConfigDir);
+    const project = registry.upsert({
+      projectDir,
+      cwd: projectCwd,
+      name,
+      kind: "sqlite",
+      source: { dialect: "sqlite", filePath: absoluteFilePath },
+    });
+
+    // ---- 10. 审计（与工具连库同一套记录）---------------------------------
+    recordSqliteProvisionAudit(projectDir, absoluteFilePath);
+
+    if (!installedBefore) warnings.push("首次连接已自动安装 sqlite 扩展");
+
+    return {
+      project,
+      endpoint: absoluteFilePath,
+      alias: attachResult.alias,
+      tables,
+      warnings,
+    };
+  } catch (err) {
+    // 回滚规则与 MySQL 分支完全一致（见 rollback 注释）
+    if (engine) {
+      await engine.close().catch((closeErr) => {
+        logger.warn(`回滚时关闭 engine 失败: ${closeErr instanceof Error ? closeErr.message : String(closeErr)}`);
+      });
+      engine = null;
+    }
+    const residual = rollback({ projectCwd, projectDir, createdDir });
+    if (residual) {
+      throw new ProvisionError(
+        "PROVISION_FAILED",
+        `建项目失败，且回滚未完成，请手动删除：${residual}`,
+        { residualPath: residual, cause: errMessage(err) },
+      );
+    }
+    throw err;
+  } finally {
+    if (engine) await engine.close().catch(() => undefined);
+  }
+}
+
+/** SQLite 文件头（前 16 字节固定为 "SQLite format 3\0"） */
+const SQLITE_MAGIC = "SQLite format 3\u0000";
+
+/**
+ * 是不是 SQLite 数据库文件。
+ *
+ * 用来在 ATTACH 之前挡住「随便一个文件」：DuckDB 的 ATTACH 惰性执行，
+ * 非 SQLite 文件也能挂上，直到第一次查询才报错。
+ */
+function looksLikeSqlite(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    // 空文件：SQLite 视为合法的空库（首次写入时才落文件头），放行
+    if (statSync(filePath).size === 0) return true;
+    // 只读 16 字节；用 openSync 避免把整个文件读进内存
+    fd = openSync(filePath, "r");
+    const buf = Buffer.alloc(16);
+    const read = readSync(fd, buf, 0, 16, 0);
+    return read === 16 && buf.toString("latin1") === SQLITE_MAGIC;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+/** SQLite 别名：显式 alias > 文件名（去扩展名）；首字符数字加 db_ 前缀 */
+function sqliteAlias(explicit: string | undefined, filePath: string): string {
+  const fromFile = basename(filePath).replace(/\.[^.]+$/, "");
+  const wanted = normalizeAlias((explicit ?? "").trim());
+  const base = wanted || normalizeAlias(fromFile) || "sqlite_db";
+  const alias = /^[0-9]/.test(base) ? `db_${base}` : base;
+  if (!alias || !/^[a-zA-Z_]/.test(alias)) {
+    throw new ProvisionError("INVALID_CONNECTION_INPUT", `schema 别名不合法：${alias}`, { alias });
+  }
+  return alias;
+}
+
+/**
+ * 同一 SQLite 文件已注册过 → 返回原项目目录，避免重复记录。
+ *
+ * 只认「目录还在」的记录：死记录交给 prune，不复用一块已经消失的路径。
+ */
+function findSqliteProjectCwd(globalConfigDir: string, absoluteFilePath: string): string | null {
+  try {
+    const registry = new ProjectRegistry(globalConfigDir);
+    const target = resolve(absoluteFilePath);
+    const hit = registry.list().find(
+      (p) => p.kind === "sqlite" && p.source?.filePath && resolve(p.source.filePath) === target,
+    );
+    if (hit && existsSync(hit.projectDir)) return dirname(hit.projectDir);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** 审计：与 connect_database 工具使用同一套 start/end，参数里没有凭据 */
+function recordSqliteProvisionAudit(projectDir: string, filePath: string): void {
+  try {
+    const audit = new AuditLogManager(projectDir);
+    const id = randomUUID();
+    audit.recordStart(id, "connect_database", {
+      db_type: "sqlite",
+      file_path: filePath,
+    });
+    audit.recordEnd({ toolCallId: id, result: "success", isError: false });
+  } catch (err) {
+    logger.warn(`写审计日志失败: ${errMessage(err)}`);
+  }
+}
+
+/**
  * 白名单合并写入。
  *
  * 只动 `dbAllowedHosts` 一个键：config.json 里还可能有人手写的 allowedPaths
@@ -357,6 +660,42 @@ export function mergeAllowedHost(configPath: string, entry: string): void {
     : [...existing, entry];
 
   parsed.dbAllowedHosts = merged;
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(configPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf-8");
+}
+
+/**
+ * 本地文件白名单合并写入（v0.28，SQLite 用）。
+ *
+ * 与 mergeAllowedHost 同一套约定：只动 `allowedPaths` 一个键，其它键（含
+ * dbAllowedHosts）原样保留；已存在（大小写 / 尾部斜杠差异之外完全相同）不重复追加。
+ */
+export function mergeAllowedPath(configPath: string, entry: string): void {
+  let parsed: Record<string, unknown> = {};
+  if (existsSync(configPath)) {
+    try {
+      const raw = JSON.parse(readFileSync(configPath, "utf-8")) as unknown;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+      throw new ProvisionError(
+        "PROVISION_FAILED",
+        `项目配置 ${configPath} 解析失败，已中止（未做任何写入）`,
+        { configPath },
+      );
+    }
+  }
+
+  const existing = Array.isArray(parsed.allowedPaths)
+    ? (parsed.allowedPaths as unknown[]).map((v) => String(v))
+    : typeof parsed.allowedPaths === "string"
+      ? [String(parsed.allowedPaths)]
+      : [];
+  const wanted = resolve(entry);
+  const merged = existing.some((v) => resolve(v) === wanted) ? existing : [...existing, wanted];
+
+  parsed.allowedPaths = merged;
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf-8");
 }

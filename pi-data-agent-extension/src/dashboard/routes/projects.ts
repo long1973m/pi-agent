@@ -22,7 +22,7 @@ import { ConnectionConfigStore, passwordStorageEnabled } from "../services/conne
 import type { ProjectEnginePool } from "../services/project-scope.js";
 import { withProjectEngine } from "../services/project-scope.js";
 import { sanitizeMessage } from "../middleware/error-handler.js";
-import { resolveRealPath } from "../../security.js";
+import { isPathAllowed } from "../services/path-allowlist.js";
 import type { DuckDBEngine } from "../../engine/duckdb.js";
 import { DASHBOARD_QUERY_TIMEOUT_MS } from "../config.js";
 
@@ -494,19 +494,6 @@ async function buildStructure(engine: DuckDBEngine, isActive: boolean): Promise<
   }
 
   return result;
-}
-
-/** 路径白名单判定（resolve + realpath 后比较，相等或在其下） */
-function isPathAllowed(target: string, allowed: string[]): boolean {
-  const norm = (p: string) => p.replace(/\/+$/, "");
-  const realTarget = resolveRealPath(target);
-  if (!realTarget) return false; // 无法解析真实路径 → fail-closed
-  const t = norm(realTarget);
-  return allowed.some((a) => {
-    const realAllowed = resolveRealPath(a) ?? resolve(a);
-    const n = norm(realAllowed);
-    return t === n || t.startsWith(`${n}/`);
-  });
 }
 
 function errMsg(err: unknown, fallback: string): string {

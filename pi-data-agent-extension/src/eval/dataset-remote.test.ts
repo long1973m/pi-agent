@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { DuckDBEngine } from "../engine/duckdb.js";
+import { linkExtensionCache } from "./helpers/duckdb-extension-cache.js";
 import { DatasetReader } from "../dashboard/services/dataset-reader.js";
 
 let dir: string;
@@ -20,6 +21,7 @@ let reader: DatasetReader;
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "v027-reader-"));
+  linkExtensionCache(dir);
   engine = new DuckDBEngine({
     dbPath: join(dir, "session.duckdb"),
     previewLimit: 100,
