@@ -8,6 +8,25 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+
+/**
+ * 扩展版本号（v0.27 P3-1：把写死的 v0.23 换成 package.json 的真实值）
+ *
+ * 相对层级已实测：`dist/dashboard/routes/health.js` 与 `src/dashboard/routes/health.ts`
+ * 到扩展根目录都是上 3 层。读失败不抛错——版本号是装饰信息，不能把 /api/config 搞挂。
+ */
+function readExtensionVersion(): string {
+  try {
+    const req = createRequire(import.meta.url);
+    const pkg = req("../../../package.json") as { version?: unknown };
+    return typeof pkg.version === "string" ? pkg.version : "";
+  } catch {
+    return "";
+  }
+}
+
+const EXTENSION_VERSION = readExtensionVersion();
 
 export function createHealthRouter(writeToken: string): Router {
   const router = Router();
@@ -29,6 +48,7 @@ export function createHealthRouter(writeToken: string): Router {
       data: {
         writeToken, // 前端需要此 token 来发送写请求
         theme: "catppuccin-mocha",
+        version: EXTENSION_VERSION,
       },
       meta: { requestId: randomUUID() },
     });

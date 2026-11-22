@@ -1579,6 +1579,7 @@
               <label class="field field-grow"><span>schema 别名</span>
                 <input class="modal-input" name="alias" type="text" placeholder="缺省用数据库名"></label>
             </div>
+            <p class="project-create-hint" id="project-create-alias-hint">别名会作为表名前缀，例如 <code>shop.orders</code>。留空则自动生成。</p>
             <label class="field-check" id="project-create-allow">
               <input type="checkbox" name="allowHost" checked>
               <span>允许该主机（仅对本项目生效）</span>
@@ -1622,6 +1623,21 @@ pi
       const form = overlay.querySelector("form");
       const errBox = overlay.querySelector(".project-create-error");
       const submitBtn = overlay.querySelector('[data-action="submit"]');
+
+      // v0.27 P3-3：别名预填数据库名 slug。
+      // 只在用户没手动改过别名时跟随库名（dirty 标记），否则会覆盖用户输入。
+      const dbInput = form.querySelector('input[name="database"]');
+      const aliasInput = form.querySelector('input[name="alias"]');
+      let aliasDirty = false;
+      const slugifyAlias = (v) => {
+        const s = String(v || "").replace(/[^A-Za-z0-9_]/g, "_").replace(/^_+|_+$/g, "");
+        if (!s) return "";
+        return /^[0-9]/.test(s) ? `db_${s}` : s;
+      };
+      aliasInput.addEventListener("input", () => { aliasDirty = aliasInput.value.trim() !== ""; });
+      dbInput.addEventListener("input", () => {
+        if (!aliasDirty) aliasInput.value = slugifyAlias(dbInput.value);
+      });
 
       // tab 切换
       overlay.addEventListener("click", (e) => {
@@ -6777,6 +6793,10 @@ pi
     try {
       const res = await api.fetch("/config");
       writeToken = res.data.writeToken;
+
+      // v0.27 P3-1：版本号来自 package.json（经 /api/config 下发），缺失就留空
+      const versionEl = document.getElementById("app-version");
+      if (versionEl && res.data.version) versionEl.textContent = `v${res.data.version}`;
 
       // 缓存口径数据（用于编辑）
       try {

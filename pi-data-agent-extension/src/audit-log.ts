@@ -252,6 +252,15 @@ export class AuditLogManager {
       }
       case "connect_database": {
         const dbType = typeof args.db_type === "string" ? args.db_type : "";
+        // v0.27 P3-2：MySQL 连接原来落盘成 `mysql —  — success`（没有 file_path），
+        // 审计里看不出连的是哪台库。补上 user@host/database。
+        // args 里本来就没有 password 字段（工具 schema 红线），这里也没机会拼进来。
+        if (dbType === "mysql") {
+          const host = typeof args.host === "string" ? args.host : "";
+          const database = typeof args.database === "string" ? args.database : "";
+          const user = typeof args.user === "string" ? args.user : "";
+          return `connect_database: mysql ${user ? user + "@" : ""}${host}/${database} — ${resultStatus}`;
+        }
         const path = typeof args.file_path === "string" ? args.file_path : "";
         return `connect_database: ${dbType} — ${path} — ${resultStatus}`;
       }
