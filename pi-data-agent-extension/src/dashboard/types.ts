@@ -116,9 +116,17 @@ export interface ChartSummary {
 
 /** 数据集列表项 */
 export interface DatasetItem {
+  /** 展示名：本地裸名，远程 `alias.table`（v0.27 D-2：与 SQL 里真正能用的名字一致） */
   name: string;
-  rowCount: number;
+  /** 远程表为 null（懒统计，v0.27 D-4），本地表为真实行数；统计失败时为 -1 */
+  rowCount: number | null;
   columnCount: number;
+  /** 是否来自 ATTACH 的远程库 */
+  remote?: boolean;
+  /** 远程表的 catalog（= 连接别名），本地表不填 */
+  catalog?: string;
+  /** 远程表在远程库内部的 schema（MySQL 库名 / SQLite 的 main） */
+  schema?: string;
 }
 
 /** 列统计信息 */

@@ -2,10 +2,14 @@
  * Dashboard — 数据集路由
  *
  * GET /api/datasets
- * GET /api/datasets/:table/preview?rows=50
- * GET /api/datasets/:table/schema
- * GET /api/datasets/:table/stats?mode=auto
- * GET /api/datasets/:table/profile   （v0.10.2 数据体检常驻化）
+ * GET /api/datasets/:table/preview?rows=50&catalog=<alias>&schema=<schema>
+ * GET /api/datasets/:table/schema?catalog=...
+ * GET /api/datasets/:table/stats?mode=auto&catalog=...
+ * GET /api/datasets/:table/profile?catalog=...   （v0.10.2 数据体检常驻化）
+ *
+ * v0.27 远程表约定（D-5）：表名路径参数保持 `/^[\w-]+$/` 不变（这是安全边界），
+ * 远程表通过 `?catalog=<alias>` 传，服务端用 listAttachedTables() 白名单校验后
+ * 自行拼限定名。放过点号 = 让 URL 能表达跨 catalog 引用，爆炸半径太大。
  */
 
 import { Router } from "express";
@@ -22,6 +26,7 @@ import { TableCardStore } from "../../table-cards/store.js";
 import { DictionaryStore } from "../services/dictionary-store.js";
 import { createLogger } from "../../utils/logger.js";
 import { scopeOf, fallbackScope } from "../middleware/project-context.js";
+import type { ProjectScope } from "../services/project-scope.js";
 
 const logger = createLogger("datasets");
 
@@ -107,10 +112,76 @@ export const cacheTesting = {
   set: setCache,
 };
 
+/** v0.27：远程表解析结果 */
+type RemoteTableResolution =
+  | { ok: true; qualified: string; catalog: string; schema: string }
+  | { ok: false; status: number; code: string; message: string };
+
 export function createDatasetsRouter(deps: DatasetDependencies): Router {
   const router = Router();
   // v0.18: 请求级作用域；未挂载中间件时（单测直接挂 router）回落到构造期 deps
   const scopeFor = (res: Response) => scopeOf(res, fallbackScope(deps));
+
+  /**
+   * 解析 `?catalog=` / `?schema=`（v0.27 P1-3）
+   *
+   * 返回值里的 `qualified` 一律取自 `listAttachedTables()` 的**库侧结果**，
+   * 不用请求里的字符串拼——这样进 SQL 的限定名永远不包含用户输入。
+   */
+  async function resolveRemoteTable(
+    engine: NonNullable<ProjectScope["engine"]>,
+    table: string,
+    catalog: string,
+    schema: string,
+  ): Promise<RemoteTableResolution> {
+    let attached: Array<{ catalog: string; schema: string; table: string; qualified: string }> = [];
+    try {
+      attached = await engine.listAttachedTables();
+    } catch {
+      attached = [];
+    }
+    const matches = attached.filter((a) => a.catalog === catalog && a.table === table);
+    if (matches.length === 0) {
+      return {
+        ok: false,
+        status: 404,
+        code: "TABLE_NOT_FOUND",
+        message: `表 ${catalog}.${table} 不存在（远程连接可能已断开）`,
+      };
+    }
+    if (!schema) {
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          status: 400,
+          code: "AMBIGUOUS_TABLE",
+          message: `表 ${table} 在 ${catalog} 下有多个 schema 同名，请带 schema 参数：${matches
+            .map((m) => m.schema)
+            .join(" / ")}`,
+        };
+      }
+      const only = matches[0];
+      return { ok: true, qualified: only.qualified, catalog: only.catalog, schema: only.schema };
+    }
+    const hit = matches.find((m) => m.schema === schema);
+    if (!hit) {
+      return {
+        ok: false,
+        status: 404,
+        code: "TABLE_NOT_FOUND",
+        message: `表 ${catalog}.${schema}.${table} 不存在`,
+      };
+    }
+    return { ok: true, qualified: hit.qualified, catalog: hit.catalog, schema: hit.schema };
+  }
+
+  /** 统一的远程解析失败响应 */
+  function sendResolutionError(res: Response, resolution: Extract<RemoteTableResolution, { ok: false }>) {
+    res.status(resolution.status).json({
+      error: { code: resolution.code, message: resolution.message },
+      meta: { requestId: randomUUID() },
+    });
+  }
 
   /** 数据集列表 */
   router.get("/api/datasets", async (_req: Request, res: Response) => {
@@ -164,8 +235,33 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
       return;
     }
 
+    // v0.27：远程表走 catalog 参数，解析出的限定名取自引擎侧，不用请求字符串拼
+    const catalog = typeof req.query.catalog === "string" ? req.query.catalog : "";
+    const schemaParam = typeof req.query.schema === "string" ? req.query.schema : "";
+    let target = table;
+    if (catalog) {
+      if (!scope.engine) {
+        res.status(503).json({
+          error: { code: "PROJECT_ENGINE_UNAVAILABLE", message: scope.degradedMessage ?? "DuckDB 引擎不可用", degraded: scope.degraded },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+      const resolution = await resolveRemoteTable(scope.engine, table, catalog, schemaParam);
+      if (!resolution.ok) {
+        sendResolutionError(res, resolution);
+        return;
+      }
+      target = resolution.qualified;
+    }
+
     try {
-      const cacheKey = getCacheKey(scope.project.id, "preview", table, { table, rows: rows || 50 });
+      const cacheKey = getCacheKey(scope.project.id, "preview", table, {
+        table,
+        rows: rows || 50,
+        catalog,
+        schema: schemaParam,
+      });
       const cached = getCache(cacheKey);
       if (cached) {
         res.json({
@@ -175,7 +271,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
         return;
       }
 
-      const result = await new DatasetReader(scope.engine).preview(table, rows);
+      const result = await new DatasetReader(scope.engine).preview(target, rows);
       setCache(cacheKey, result);
       res.json({
         data: result,
@@ -204,8 +300,27 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
       return;
     }
 
+    const catalog = typeof req.query.catalog === "string" ? req.query.catalog : "";
+    const schemaParam = typeof req.query.schema === "string" ? req.query.schema : "";
+    let target = table;
+    if (catalog) {
+      if (!scope.engine) {
+        res.status(503).json({
+          error: { code: "PROJECT_ENGINE_UNAVAILABLE", message: scope.degradedMessage ?? "DuckDB 引擎不可用", degraded: scope.degraded },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+      const resolution = await resolveRemoteTable(scope.engine, table, catalog, schemaParam);
+      if (!resolution.ok) {
+        sendResolutionError(res, resolution);
+        return;
+      }
+      target = resolution.qualified;
+    }
+
     try {
-      const cacheKey = getCacheKey(scope.project.id, "schema", table, { table });
+      const cacheKey = getCacheKey(scope.project.id, "schema", table, { table, catalog, schema: schemaParam });
       const cached = getCache(cacheKey);
       if (cached) {
         res.json({
@@ -215,7 +330,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
         return;
       }
 
-      const schema = await new DatasetReader(scope.engine).getSchema(table);
+      const schema = await new DatasetReader(scope.engine).getSchema(target);
       setCache(cacheKey, schema);
       res.json({
         data: schema,
@@ -245,8 +360,27 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
       return;
     }
 
+    const catalog = typeof req.query.catalog === "string" ? req.query.catalog : "";
+    const schemaParam = typeof req.query.schema === "string" ? req.query.schema : "";
+    let target = table;
+    if (catalog) {
+      if (!scope.engine) {
+        res.status(503).json({
+          error: { code: "PROJECT_ENGINE_UNAVAILABLE", message: scope.degradedMessage ?? "DuckDB 引擎不可用", degraded: scope.degraded },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+      const resolution = await resolveRemoteTable(scope.engine, table, catalog, schemaParam);
+      if (!resolution.ok) {
+        sendResolutionError(res, resolution);
+        return;
+      }
+      target = resolution.qualified;
+    }
+
     try {
-      const cacheKey = getCacheKey(scope.project.id, "stats", table, { table, mode });
+      const cacheKey = getCacheKey(scope.project.id, "stats", table, { table, mode, catalog, schema: schemaParam });
       const cached = getCache(cacheKey);
       if (cached) {
         res.json({
@@ -256,7 +390,7 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
         return;
       }
 
-      const result = await new DatasetReader(scope.engine).getStats(table, mode);
+      const result = await new DatasetReader(scope.engine).getStats(target, mode);
       setCache(cacheKey, result);
       res.json({
         data: result,
@@ -293,7 +427,17 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
       return;
     }
 
-    try {
+    const catalog = typeof req.query.catalog === "string" ? req.query.catalog : "";
+    const schemaParam = typeof req.query.schema === "string" ? req.query.schema : "";
+    let target = table;
+    if (catalog) {
+      const resolution = await resolveRemoteTable(scope.engine, table, catalog, schemaParam);
+      if (!resolution.ok) {
+        sendResolutionError(res, resolution);
+        return;
+      }
+      target = resolution.qualified;
+    } else {
       const tables = await scope.engine.getTables();
       if (!tables.includes(table)) {
         res.status(404).json({
@@ -302,8 +446,10 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
         });
         return;
       }
+    }
 
-      const profile = await profileTable(scope.engine, table);
+    try {
+      const profile = await profileTable(scope.engine, target);
       res.json({
         data: { profile },
         meta: { requestId: randomUUID() },
@@ -329,6 +475,9 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
    * 4. 只允许删 engine.getTables() 可见的表 —— 该列表只含 main schema，
    *    ATTACH 进来的外部库表（SQLite 及未来的 MySQL/PostgreSQL）不在其中，
    *    因此**删不到外部库**，这是刻意保留的安全边界
+   * 5. v0.27 D-6：远程表一律 fail-closed —— 即便有人手工拼出 `a.b` 或带上
+   *    `?catalog=`，也直接 400 REMOTE_READ_ONLY。连接本身是 READ_ONLY，
+   *    UI 不能给出「可删」的错觉。
    *
    * 级联清理：查询缓存 + 表卡片 + 字典条目，避免"表没了、资产还在"的孤儿态。
    * 清理单项失败不回滚 DROP（表已删，回滚反而更不一致），只记录日志并在响应中如实返回。
@@ -339,6 +488,15 @@ export function createDatasetsRouter(deps: DatasetDependencies): Router {
   router.delete("/api/datasets/:table", async (req: Request, res: Response) => {
     const scope = scopeFor(res);
     const table = req.params.table as string;
+
+    // v0.27 D-6：先于正则判断——含点号或带 catalog 参数都明确指向远程表
+    if (table.includes(".") || typeof req.query.catalog === "string") {
+      res.status(400).json({
+        error: { code: "REMOTE_READ_ONLY", message: "远程库表只读，不能在此删除" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
 
     if (!/^[\w-]+$/.test(table)) {
       res.status(400).json({

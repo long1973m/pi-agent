@@ -111,8 +111,17 @@ export function createProjectsRouter(deps: ProjectRouterDeps): Router {
     const acquired = await withProjectEngine(pool, project, async (acq) => {
       if (acq.engine) {
         try {
+          // v0.27：本地表 + ATTACH 远程表一起算。MySQL 项目的 main 通常是空的，
+          // 只数 getTables() 会让「连上库却显示 0 张表」的老问题重现。
           const tables = await acq.engine.getTables();
-          tableCount = tables.length;
+          let remote = 0;
+          try {
+            remote = (await acq.engine.listAttachedTables()).length;
+          } catch {
+            // 远程库掉线只影响这一个数，不当作整体失败
+            remote = 0;
+          }
+          tableCount = tables.length + remote;
         } catch { /* 降级 */ }
       }
       return acq;

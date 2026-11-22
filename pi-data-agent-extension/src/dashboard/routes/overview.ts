@@ -26,6 +26,7 @@ import { QueryMemoryReader } from "../services/query-memory-reader.js";
 import { MaterializationStore } from "../../materialization-store.js";
 import { SchedulerTaskStore } from "../../scheduler/task-store.js";
 import type { DashboardDependencies } from "../server.js";
+import type { DatasetItem } from "../types.js";
 
 /** 概览中的一条提醒（首页「待办」区） */
 export interface OverviewAttention {
@@ -58,7 +59,8 @@ export function createOverviewRouter(deps: DashboardDependencies): Router {
     const attention: OverviewAttention[] = [];
 
     // ---- 数据集 ----
-    let datasets: Array<{ name: string; rowCount: number; columnCount: number }> | null = null;
+    // v0.27：远程表带 `rowCount: null`（懒统计），前端显示 `—` 并跳过求和
+    let datasets: DatasetItem[] | null = null;
     try {
       datasets = await datasetReader.listDatasets();
     } catch {

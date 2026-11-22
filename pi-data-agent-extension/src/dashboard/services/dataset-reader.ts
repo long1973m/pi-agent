@@ -11,7 +11,15 @@
 import type { DuckDBEngine } from "../../engine/duckdb.js";
 import type { DatasetItem, ColumnStatsInfo } from "../types.js";
 import { PREVIEW_DEFAULT_ROWS, PREVIEW_MAX_ROWS, STATS_TIMEOUT_MS, STATS_MAX_COLUMNS, DASHBOARD_QUERY_TIMEOUT_MS } from "../config.js";
-import { quoteSqlIdentifier } from "../../utils/sql.js";
+import { quoteQualifiedIdentifier, quoteSqlIdentifier } from "../../utils/sql.js";
+
+/**
+ * 远程表 COUNT(*) 超时（v0.27 D-4）
+ *
+ * `estimated_size` 对远程表恒为 0（实测），唯一可信行数来源是真 COUNT，
+ * 而它在大表上就是全表扫描。8 秒拿不到答案就按「未知」返回，不阻塞请求。
+ */
+const REMOTE_COUNT_TIMEOUT_MS = 8000;
 
 /**
  * 数据集 Reader
@@ -24,7 +32,10 @@ export class DatasetReader {
   }
 
   /**
-   * 获取数据集列表
+   * 获取数据集列表（v0.27：本地表 + ATTACH 远程表）
+   *
+   * 本地在前、远程在后，各自按名字排序。远程表 `rowCount: null`（懒统计）——
+   * 一次性 COUNT 一个几千张表的库会把页面卡死。
    */
   async listDatasets(): Promise<DatasetItem[]> {
     if (!this.engine) throw new Error("DuckDB 引擎未初始化");
@@ -32,7 +43,7 @@ export class DatasetReader {
     const tables = await this.engine.getTables();
     const items: DatasetItem[] = [];
 
-    for (const tableName of tables) {
+    for (const tableName of [...tables].sort()) {
       try {
         const overview = await this.engine.getTableOverview(tableName);
         items.push({
@@ -43,6 +54,31 @@ export class DatasetReader {
       } catch {
         items.push({ name: tableName, rowCount: -1, columnCount: -1 });
       }
+    }
+
+    // 远程表：列数走 PRAGMA（毫秒级），行数留给点开时再算
+    let attached: Array<{ catalog: string; schema: string; table: string; qualified: string }> = [];
+    try {
+      attached = await this.engine.listAttachedTables();
+    } catch {
+      // 远程库掉线不该让整个数据页空掉：本地部分照常返回
+      attached = [];
+    }
+    for (const ref of [...attached].sort((a, b) => a.qualified.localeCompare(b.qualified))) {
+      let columnCount = -1;
+      try {
+        columnCount = (await this.engine.getSchema(ref.qualified)).length;
+      } catch {
+        // 单表读不到结构只影响这一项
+      }
+      items.push({
+        name: ref.qualified,
+        rowCount: null,
+        columnCount,
+        remote: true,
+        catalog: ref.catalog,
+        schema: ref.schema,
+      });
     }
 
     return items;
@@ -61,11 +97,8 @@ export class DatasetReader {
   }> {
     if (!this.engine) throw new Error("DuckDB 引擎未初始化");
 
-    // 表名安全：只允许已索引的表
-    const tables = await this.engine.getTables();
-    if (!tables.includes(tableName)) {
-      throw new Error(`表 "${tableName}" 不存在`);
-    }
+    // 表名安全：只允许已索引的表（本地 main 或已 ATTACH 的远程表）
+    const remote = await this.assertKnownTable(tableName);
 
     // 限制行数
     const safeRows = Math.min(Math.max(1, rows), PREVIEW_MAX_ROWS);
@@ -74,7 +107,7 @@ export class DatasetReader {
     const schema = await this.engine.getSchema(tableName);
 
     // 执行预览查询（使用安全引用）
-    const escapedTable = this.escapeIdentifier(tableName);
+    const escapedTable = this.escapeQualified(tableName);
     const result = await this.engine.query(
       `SELECT * FROM ${escapedTable} LIMIT ${safeRows}`,
       DASHBOARD_QUERY_TIMEOUT_MS,
@@ -86,13 +119,13 @@ export class DatasetReader {
       try {
         const countResult = await this.engine.query(
           `SELECT COUNT(*) AS cnt FROM ${escapedTable}`,
-          DASHBOARD_QUERY_TIMEOUT_MS,
+          remote ? REMOTE_COUNT_TIMEOUT_MS : DASHBOARD_QUERY_TIMEOUT_MS,
         );
         if (countResult.rows.length > 0) {
           totalRowCount = Number(countResult.rows[0][0]) || 0;
         }
       } catch {
-        // count 失败不阻塞
+        // count 失败不阻塞（远程表超时就是预期分支，totalRowCount 留在已返回行数）
       }
     }
 
@@ -112,10 +145,7 @@ export class DatasetReader {
   async getSchema(tableName: string): Promise<Array<{ name: string; type: string; nullable: boolean }>> {
     if (!this.engine) throw new Error("DuckDB 引擎未初始化");
 
-    const tables = await this.engine.getTables();
-    if (!tables.includes(tableName)) {
-      throw new Error(`表 "${tableName}" 不存在`);
-    }
+    await this.assertKnownTable(tableName);
 
     const schema = await this.engine.getSchema(tableName);
     return schema.map((col) => ({
@@ -139,10 +169,7 @@ export class DatasetReader {
   }> {
     if (!this.engine) throw new Error("DuckDB 引擎未初始化");
 
-    const tables = await this.engine.getTables();
-    if (!tables.includes(tableName)) {
-      throw new Error(`表 "${tableName}" 不存在`);
-    }
+    const remote = await this.assertKnownTable(tableName);
 
     const schema = await this.engine.getSchema(tableName);
 
@@ -153,7 +180,12 @@ export class DatasetReader {
       );
     }
 
-    const escapedTable = this.escapeIdentifier(tableName);
+    // 远程表没有可信的本地行数（estimated_size 恒为 0），full/approximate 都是
+    // 真扫描；D-4 的懒路径在这里落实为「一律走 sample」。auto 也降级，
+    // 因为 auto 的默认分支就是 approximate（= 全表）。
+    const effectiveMode = remote && mode === "auto" ? "sample" : mode;
+
+    const escapedTable = this.escapeQualified(tableName);
     let calculationMode: "full" | "approximate" | "sample" = "full";
     let timedOut = false;
 
@@ -162,10 +194,13 @@ export class DatasetReader {
     // 尝试带超时的统计计算
     try {
       const result = await this.withTimeout(
-        this.computeStats(this.engine, escapedTable, schema, mode),
+        this.computeStats(this.engine, escapedTable, schema, effectiveMode),
         STATS_TIMEOUT_MS
       );
       stats.push(...result);
+      // 远程表的 auto/sample 实际走的是采样统计，如实标注，不冒充全量
+      if (remote) calculationMode = "sample";
+      else if (effectiveMode === "approximate" || effectiveMode === "auto") calculationMode = "approximate";
     } catch (err) {
       if (err instanceof TimeoutError) {
         timedOut = true;
@@ -193,6 +228,30 @@ export class DatasetReader {
   // =========================================================================
   // Private
   // =========================================================================
+
+  /**
+   * 校验表名并返回是否为远程表（v0.27）
+   *
+   * 白名单 = 本地 `getTables()` ∪ 远程 `listAttachedTables().qualified`。
+   * 远程表用限定名（`alias.table`），本地表用裸名——两者不会互相覆盖，
+   * 因为裸名解析到本地、限定名解析到远程（实测见 spec §3.4）。
+   *
+   * @returns true = 远程表
+   */
+  private async assertKnownTable(tableName: string): Promise<boolean> {
+    const tables = await this.engine!.getTables();
+    if (tables.includes(tableName)) return false;
+
+    let attached: Array<{ qualified: string }> = [];
+    try {
+      attached = await this.engine!.listAttachedTables();
+    } catch {
+      attached = [];
+    }
+    if (attached.some((t) => t.qualified === tableName)) return true;
+
+    throw new Error(`表 "${tableName}" 不存在`);
+  }
 
   private async computeStats(
     engine: DuckDBEngine,
@@ -308,7 +367,17 @@ export class DatasetReader {
     return stats;
   }
 
-  /** DuckDB 标识符安全引用（R-1 收敛：实现见 utils/sql.ts 的 quoteSqlIdentifier） */
+  /**
+   * DuckDB 标识符安全引用（R-1 收敛：实现见 utils/sql.ts）
+   *
+   * v0.27：改为逐段 quote（`alias.table` → `"alias"."table"`）。对单段名与
+   * quoteSqlIdentifier 完全等价，所以本地表行为零变化；远程表才真正可用。
+   */
+  private escapeQualified(name: string): string {
+    return quoteQualifiedIdentifier(name);
+  }
+
+  /** 列名永远是单段，不需要走限定名路径 */
   private escapeIdentifier(name: string): string {
     return quoteSqlIdentifier(name);
   }

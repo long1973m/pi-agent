@@ -14,11 +14,20 @@
  */
 
 import { normalizeDuckDBTypeName, type DuckDBEngine } from "../engine/duckdb.js";
+import { quoteQualifiedIdentifier } from "../utils/sql.js";
 
 /** 缺失率阈值：>30% 需关注 */
 const MISSING_ATTENTION_THRESHOLD = 30;
 /** 缺失率阈值：>80% 严重 */
 const MISSING_SEVERE_THRESHOLD = 80;
+/**
+ * 远程表（ATTACH 进来的 MySQL 等）的扫描超时（v0.27 红线 6）
+ *
+ * 本地表的 SUMMARIZE/COUNT 是本地 IO，不需要超时；远程表的每一条都是网络 + 远端全表扫描，
+ * 必须能中断，否则一条慢查询会卡住整个单连接队列（看板与对话共用）。
+ */
+const REMOTE_PROFILE_TIMEOUT_MS = 8000;
+const REMOTE_COUNT_TIMEOUT_MS = 8000;
 /** 低基数列范围（疑似分类维度）：approx_unique ∈ [2, 20] */
 const LOW_CARDINALITY_MIN = 2;
 const LOW_CARDINALITY_MAX = 20;
@@ -111,10 +120,16 @@ export async function profileTable(
   tableName: string,
   opts?: { estimatedRowCount?: number }
 ): Promise<TableProfile> {
-  const quoted = engine.quoteIdentifier(tableName);
+  const quoted = quoteQualifiedIdentifier(tableName);
+
+  // v0.27：远程表（限定名）的 SUMMARIZE / COUNT 都是真扫远端，必须带中断超时，
+  // 否则一条慢查询会把单连接队列（看板/对话共用）一起卡住。本地表行为不变（无超时）。
+  const isRemote = tableName.includes(".");
+  const scanTimeout = isRemote ? REMOTE_PROFILE_TIMEOUT_MS : undefined;
+  const countTimeout = isRemote ? REMOTE_COUNT_TIMEOUT_MS : undefined;
 
   // 1. SUMMARIZE（一次拿到缺失率 / approx_unique / min-max / 类型）
-  const summaryResult = await engine.query(`SUMMARIZE ${quoted}`);
+  const summaryResult = await engine.query(`SUMMARIZE ${quoted}`, scanTimeout);
   const summary = parseSummaryRows(summaryResult.rows);
   if (summary.length === 0) {
     throw new Error(`Table ${tableName} has no columns to profile.`);
@@ -125,7 +140,7 @@ export async function profileTable(
   if (opts?.estimatedRowCount !== undefined && opts.estimatedRowCount >= 0) {
     rowCount = opts.estimatedRowCount;
   } else {
-    const countResult = await engine.query(`SELECT COUNT(*)::BIGINT FROM ${quoted}`);
+    const countResult = await engine.query(`SELECT COUNT(*)::BIGINT FROM ${quoted}`, countTimeout);
     rowCount = Number(countResult.rows[0]?.[0] ?? 0);
   }
 
@@ -177,7 +192,7 @@ export async function profileTable(
         (c) => `COUNT(DISTINCT ${engine.quoteIdentifier(c.columnName)})::BIGINT`
       );
       const sql = `SELECT COUNT(*)::BIGINT AS _total_, ${selectParts.join(", ")} FROM ${quoted}`;
-      const dupResult = await engine.query(sql);
+      const dupResult = await engine.query(sql, scanTimeout);
       const row = dupResult.rows[0] ?? [];
       const total = toNumber(row[0]) ?? 0;
       for (let i = 0; i < idColumns.length; i++) {

@@ -595,7 +595,10 @@
       if (stampEl) stampEl.textContent = d.generatedAt ? `更新于 ${formatDate(d.generatedAt)}` : "";
 
       const datasets = d.datasets || [];
-      const totalRows = datasets.reduce((s, t) => s + (t.rowCount > 0 ? t.rowCount : 0), 0);
+      // v0.27：远程表 rowCount 为 null（懒统计），求和时跳过；全为 null 时显示「未知」
+      const knownRows = datasets.filter((t) => typeof t.rowCount === "number" && t.rowCount > 0);
+      const totalRows = knownRows.reduce((s, t) => s + t.rowCount, 0);
+      const rowsUnknown = datasets.some((t) => t.rowCount == null) && knownRows.length === 0;
       const kn = d.knowledge || {};
       const dicts = kn.dictionaries;
       const metrics = kn.metrics;
@@ -645,7 +648,11 @@
           label: "数据集",
           value: datasets.length,
           unit: "张表",
-          sub: totalRows > 0 ? `共 ${totalRows.toLocaleString()} 行` : (d.env.engine === "ready" ? "暂无行数信息" : "引擎未就绪"),
+          sub: totalRows > 0
+            ? `共 ${totalRows.toLocaleString()} 行`
+            : rowsUnknown
+              ? "远程表行数未知"
+              : (d.env.engine === "ready" ? "暂无行数信息" : "引擎未就绪"),
           tab: "data",
         },
         {
@@ -2939,6 +2946,39 @@ pi
     currentProfile: null,
     /** 当前选中的表名（切表取消时用于回退 select 值） */
     currentTableName: null,
+    /** 当前选中表的数据集条目（v0.27：远程表要拿 catalog/schema 透传给接口） */
+    currentMeta: null,
+
+    /**
+     * v0.27：把 dataset 条目的远程身份转成查询参数。
+     *
+     * 远程表在 URL 路径里仍然只是裸表名（安全边界 `/^[\w-]+$/` 不放宽），
+     * catalog/schema 一律走查询参数，服务端再用 listAttachedTables() 白名单校验。
+     */
+    queryOf(dataset) {
+      if (!dataset || !dataset.remote || !dataset.catalog) return "";
+      const q = new URLSearchParams({ catalog: dataset.catalog });
+      if (dataset.schema) q.set("schema", dataset.schema);
+      return `?${q.toString()}`;
+    },
+
+    /** 表名 → 数据集条目（找不到时按裸名当本地表处理） */
+    metaOf(tableName) {
+      if (this.currentMeta && this.currentMeta.name === tableName) return this.currentMeta;
+      return (this.lastDatasets || []).find((d) => d.name === tableName) || null;
+    },
+
+    /**
+     * 接口路径里的表名 + 查询参数（v0.27）
+     *
+     * 展示名是 `alias.table`，但路径参数只接受 `^[\w-]+$`（D-5 的安全边界），
+     * 所以远程表要拆成「裸表名进路径 + catalog/schema 进查询参数」。
+     */
+    tableRef(tableName) {
+      const meta = this.metaOf(tableName);
+      const bare = meta?.remote ? String(meta.name).split(".").pop() : tableName;
+      return { bare, q: this.queryOf(meta) };
+    },
 
     async load() {
       showLoading("datasets-content");
@@ -2962,6 +3002,7 @@ pi
           if (profileEl) profileEl.innerHTML = '<p class="empty-state">暂无体检数据</p>';
           this.renderDetailHead(null);
           this.currentTableName = null;
+          this.currentMeta = null;
           return;
         }
 
@@ -2970,8 +3011,9 @@ pi
           .find((name) => name && datasets.some((d) => d.name === name));
 
         this.currentTableName = selected;
+        this.currentMeta = datasets.find((d) => d.name === selected) || null;
         this.renderList(datasets, selected);
-        this.renderDetailHead(datasets.find((d) => d.name === selected) || null);
+        this.renderDetailHead(this.currentMeta);
 
         const rowsSelect = document.getElementById("dataset-rows");
         const rows = rowsSelect ? rowsSelect.value : 50;
@@ -3004,8 +3046,8 @@ pi
                       role="option" aria-selected="${d.name === selected}"
                       data-table="${escapeHtml(d.name)}"
                       onclick="DatasetsModule.onPick('${escapeHtml(d.name)}')">
-                <span class="master-item-name">${escapeHtml(d.name)}</span>
-                <span class="master-item-meta num">${d.rowCount >= 0 ? Number(d.rowCount).toLocaleString() : "?"} × ${d.columnCount >= 0 ? d.columnCount : "?"}</span>
+                <span class="master-item-name ${d.remote ? "master-item-name--qualified" : ""}" title="${escapeHtml(d.name)}">${escapeHtml(d.name)}${d.remote ? ' <span class="project-kind-badge kind-mysql">远程</span>' : ""}</span>
+                <span class="master-item-meta num">${d.rowCount == null ? "—" : (d.rowCount >= 0 ? Number(d.rowCount).toLocaleString() : "?")} × ${d.columnCount >= 0 ? d.columnCount : "?"}</span>
               </button>
             </li>
           `).join("")}
@@ -3076,11 +3118,13 @@ pi
       const actionsEl = document.getElementById("dataset-detail-actions");
       if (titleEl) titleEl.textContent = meta ? meta.name : "未选择数据集";
       if (subEl) {
+        // v0.27：远程表行数懒统计（null），显示 `—` 而不是 0
         subEl.textContent = meta
-          ? `${meta.rowCount >= 0 ? Number(meta.rowCount).toLocaleString() : "?"} 行 × ${meta.columnCount >= 0 ? meta.columnCount : "?"} 列`
+          ? `${meta.rowCount == null ? "—" : (meta.rowCount >= 0 ? Number(meta.rowCount).toLocaleString() : "?")} 行 × ${meta.columnCount >= 0 ? meta.columnCount : "?"} 列`
           : "";
       }
       if (actionsEl) {
+        // 远程表只读：删除按钮不渲染，改为一枚只读徽标（D-6，不给可删的错觉）
         actionsEl.innerHTML = meta ? `
           <label class="header-field-label" for="dataset-rows">预览行数</label>
           <select class="select" id="dataset-rows" onchange="DatasetsModule.onRowsChange(this.value)">
@@ -3091,7 +3135,9 @@ pi
           </select>
           <button class="btn btn-sm btn-ghost" onclick="DatasetsModule.loadStats()">列统计</button>
           <span class="action-divider" aria-hidden="true"></span>
-          <button class="btn btn-sm btn-danger" onclick="DatasetsModule.deleteCurrent()" title="从 DuckDB 中永久删除该表">删除表</button>
+          ${meta.remote
+            ? '<span class="tag" style="background:var(--info-subtle);color:var(--info)" title="连接为 READ_ONLY，远程库表不能在本地删除">只读 · 远程库</span>'
+            : '<button class="btn btn-sm btn-danger" onclick="DatasetsModule.deleteCurrent()" title="从 DuckDB 中永久删除该表">删除表</button>'}
         ` : "";
       }
     },
@@ -3101,8 +3147,9 @@ pi
       if (tableName === this.currentTableName) return;
       const ok = await Dashboard.selectTable(tableName);
       if (ok) {
+        this.currentMeta = (this.lastDatasets || []).find((d) => d.name === tableName) || null;
         this.renderList(this.lastDatasets || [], tableName);
-        this.renderDetailHead((this.lastDatasets || []).find((d) => d.name === tableName) || null);
+        this.renderDetailHead(this.currentMeta);
       }
     },
 
@@ -3111,11 +3158,14 @@ pi
     },
 
     /**
-     * 删除当前选中的表（v0.12）
+     * 删除当前选中的表（v0.12；v0.27 远程表 fail-closed）
      *
      * DROP TABLE 不可逆，故前端走 showConfirm 强确认，后端另要求 body.confirm === 表名，
      * 双重防误触。删表只作用于 DuckDB main schema（外部 ATTACH 库不在可选列表里），
      * 源文件与 SQL 历史保留。
+     *
+     * v0.27：远程表在详情头部就不渲染删除按钮，这里再加一道——按钮之外的入口
+     * （控制台、脚本）也不能把远程表当本地表删。
      *
      * 删除后联动：清 localStorage 选中态 → 重载列表 → 跟随到剩余首表
      * （表卡片/字段字典分区同步切过去，避免仍指向已删表）。
@@ -3127,11 +3177,18 @@ pi
         return;
       }
 
+      if (this.metaOf(table)?.remote) {
+        showToast("远程库表只读，不能删除", "warning");
+        return;
+      }
+
       // 有未保存的字典/卡片编辑时，删表会让这些编辑失去目标——复用既有丢弃语义
       if (!(await EditGuard.confirmDiscard("删除表将丢失未保存的修改，确定继续？"))) return;
 
       const meta = (this.lastDatasets || []).find((d) => d.name === table);
-      const sizeHint = meta ? `${meta.rowCount} 行 × ${meta.columnCount} 列` : "规模未知";
+      const sizeHint = meta
+        ? `${meta.rowCount == null ? "行数未知（远程表）" : meta.rowCount + " 行"} × ${meta.columnCount} 列`
+        : "规模未知";
 
       const ok = await showConfirm(
         `确定要永久删除数据表「${table}」吗？`,
@@ -3211,8 +3268,10 @@ pi
       const container = document.getElementById("dataset-profile");
       if (!container) return;
       container.innerHTML = '<p class="empty-state">体检数据加载中…</p>';
+      const q = this.queryOf(this.metaOf(tableName));
+      const { bare } = this.tableRef(tableName);
       try {
-        const res = await api.fetch(`/datasets/${encodeURIComponent(tableName)}/profile`);
+        const res = await api.fetch(`/datasets/${encodeURIComponent(bare)}/profile${q}`);
         this.currentProfile = res.data.profile;
         this.renderProfileCard(tableName);
       } catch {
@@ -3224,8 +3283,10 @@ pi
       showLoading("dataset-preview");
       // v0.10 A-3: 预览头部显示表卡片 summary 一行（无卡片显示占位提示）
       renderDatasetCardSummary(tableName);
+      const { bare, q } = this.tableRef(tableName);
+      const sep = q ? "&" : "?";
       try {
-        const res = await api.fetch(`/datasets/${encodeURIComponent(tableName)}/preview?rows=${rows}`);
+        const res = await api.fetch(`/datasets/${encodeURIComponent(bare)}/preview${q}${sep}rows=${rows}`);
         const { columns, rows: data, totalRowCount, returnedRows, calculationMode } = res.data;
 
         const modeTag = calculationMode === "full" ? "" : `<span class="tag" style="background:var(--warning-subtle);color:var(--warning);margin-left:4px">${calculationMode}</span>`;
@@ -3252,8 +3313,10 @@ pi
       const tableName = this.currentTableName;
       if (!tableName) return;
       showLoading("dataset-stats");
+      const { bare, q } = this.tableRef(tableName);
+      const sep = q ? "&" : "?";
       try {
-        const res = await api.fetch(`/datasets/${encodeURIComponent(tableName)}/stats?mode=auto`);
+        const res = await api.fetch(`/datasets/${encodeURIComponent(bare)}/stats${q}${sep}mode=auto`);
         const { stats, calculationMode, timedOut } = res.data;
 
         const modeLabel = calculationMode === "full" ? "全量" : calculationMode === "approximate" ? "近似" : "抽样";
