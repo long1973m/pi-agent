@@ -23,7 +23,7 @@ import { mkdirSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { totalmem } from "node:os";
 import { createLogger } from "../utils/logger.js";
-import { quoteSqlIdentifier } from "../utils/sql.js";
+import { quoteQualifiedIdentifier, quoteSqlIdentifier } from "../utils/sql.js";
 import type {
   QueryResult,
   ColumnInfo,
@@ -79,6 +79,23 @@ export interface QueryLimitOptions {
 
 /** DuckDB 引擎 */
 const logger = createLogger("duckdb");
+
+/**
+ * 通过 ATTACH 挂进来的表（v0.27 P0）
+ *
+ * 与 `getTables()` 刻意分开：后者语义固定为「本地 main 表」，有 17 个调用点
+ * （prompt 注入、字典、指纹、删除白名单……），改它会把影响面扩散到全系统。
+ */
+export interface AttachedTableRef {
+  /** DuckDB 连接别名（远程库的 catalog 名） */
+  catalog: string;
+  /** 远程库内部的 schema（MySQL 的 database 名 / SQLite 的 "main"） */
+  schema: string;
+  /** 裸表名 */
+  table: string;
+  /** 可直接写进 SQL 的限定名：`${catalog}.${table}` */
+  qualified: string;
+}
 
 export class DuckDBEngine {
   private config: DuckDBEngineConfig;
@@ -494,6 +511,40 @@ export class DuckDBEngine {
     });
   }
 
+  /**
+   * 列出所有 ATTACH 进来的表（v0.27 P0，不改 getTables 的语义）
+   *
+   * 口径说明（实测，见 spec §3.2）：
+   * - ATTACH 之后远程表的 `table_catalog` = 连接别名，`table_schema` = 远程库内部的
+   *   数据库名（MySQL 是库名，SQLite 是 "main"），与本地 main 表完全不同；
+   * - 每个 MySQL catalog 都自带一整套 `information_schema`（84 张），必须显式排除，
+   *   「放宽 filter」是不够的；
+   * - `system` / `temp` 是 DuckDB 内部 catalog，`current_database()` 是本地库文件名，
+   *   三者一起排除后剩下的才是用户真正挂上的远程表。
+   *
+   * 不用 `duckdb_tables()`：它同样会把 84 张系统表吐出来，还得再过滤一遍。
+   */
+  async listAttachedTables(timeoutMs?: number): Promise<AttachedTableRef[]> {
+    this.ensureInitialized();
+    return this.runExclusive(async () => {
+      return this.runWithTimeout(this.metadataTimeout(timeoutMs), async () => {
+        const reader = await this.connection!.runAndReadAll(
+          `SELECT table_catalog, table_schema, table_name
+             FROM information_schema.tables
+            WHERE table_schema <> 'information_schema'
+              AND table_catalog NOT IN ('system', 'temp', current_database())
+            ORDER BY table_catalog, table_name`,
+        );
+        return reader.getRowsJson().map((row) => {
+          const catalog = String(row[0]);
+          const schema = String(row[1]);
+          const table = String(row[2]);
+          return { catalog, schema, table, qualified: `${catalog}.${table}` };
+        });
+      });
+    });
+  }
+
   /** 获取表结构 */
   async getSchema(tableName: string, timeoutMs?: number): Promise<ColumnInfo[]> {
     this.ensureInitialized();
@@ -510,7 +561,7 @@ export class DuckDBEngine {
     return this.runExclusive(async () => {
       return this.runWithTimeout(this.metadataTimeout(timeoutMs), async () => {
         const reader = await this.connection!.runAndReadAll(
-          `SELECT * FROM ${this.quoteIdentifier(tableName)} LIMIT ${limit}`
+          `SELECT * FROM ${quoteQualifiedIdentifier(tableName)} LIMIT ${limit}`
         );
         return reader.getRowsJson();
       });
@@ -557,7 +608,7 @@ export class DuckDBEngine {
         } else {
           // 回退到精确 COUNT(*)
           const countResult = await this.connection!.runAndReadAll(
-            `SELECT COUNT(*)::BIGINT FROM ${this.quoteIdentifier(tableName)}`
+            `SELECT COUNT(*)::BIGINT FROM ${quoteQualifiedIdentifier(tableName)}`
           );
           rowCount = Number(countResult.getRowsJson()[0][0]);
         }
@@ -565,7 +616,7 @@ export class DuckDBEngine {
         // 若 estimated_size 不可用，回退到精确 COUNT(*)
         try {
           const countResult = await this.connection!.runAndReadAll(
-            `SELECT COUNT(*)::BIGINT FROM ${this.quoteIdentifier(tableName)}`
+            `SELECT COUNT(*)::BIGINT FROM ${quoteQualifiedIdentifier(tableName)}`
           );
           rowCount = Number(countResult.getRowsJson()[0][0]);
         } catch {
@@ -591,7 +642,7 @@ export class DuckDBEngine {
       return this.runWithTimeout(this.metadataTimeout(timeoutMs), async () => {
         const schema = await this.getSchemaInternal(tableName);
         const countResult = await this.connection!.runAndReadAll(
-          `SELECT COUNT(*) FROM ${this.quoteIdentifier(tableName)}`
+          `SELECT COUNT(*) FROM ${quoteQualifiedIdentifier(tableName)}`
         );
 
         const countRows = countResult.getRowsJson();

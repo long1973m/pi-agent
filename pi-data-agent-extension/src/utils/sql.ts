@@ -23,3 +23,23 @@ export function quoteSqlIdentifier(name: string): string {
   }
   return `"${name.replace(/"/g, '""')}"`;
 }
+
+/**
+ * 限定名安全引用：按 "." 切段后逐段 quote。
+ *
+ * 为什么必须逐段：`quoteSqlIdentifier("alias.customers")` 会产出
+ * `"alias.customers"`——一个名字里带点的**单个**标识符，DuckDB 会去找一张
+ * 叫 `alias.customers` 的表并报 Catalog Error（v0.27 实测）。远程表只有
+ * 写成 `"alias"."customers"` 才能解析。
+ *
+ * 只用于「catalog.table」这类限定名；单段名字仍走 quoteSqlIdentifier。
+ * 段数上限 3（catalog.schema.table），空段一律拒绝——`a..b` 这种形态
+ * 拼进 SQL 只是无害的语法错误，但说明上游拼错了，早报错比晚报错好。
+ */
+export function quoteQualifiedIdentifier(name: string): string {
+  const parts = name.split(".");
+  if (parts.length > 3 || parts.some((p) => p.length === 0)) {
+    throw new Error(`Invalid qualified identifier: ${JSON.stringify(name)}`);
+  }
+  return parts.map(quoteSqlIdentifier).join(".");
+}
