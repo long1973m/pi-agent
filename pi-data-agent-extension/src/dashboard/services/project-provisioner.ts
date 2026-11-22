@@ -664,13 +664,41 @@ export function mergeAllowedHost(configPath: string, entry: string): void {
   writeFileSync(configPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf-8");
 }
 
+/** 从配置对象里宽松读出 `allowedPaths`（数组 / 单个字符串 / 缺失三种写法） */
+export function readAllowedPaths(parsed: Record<string, unknown>): string[] {
+  const raw = parsed.allowedPaths;
+  if (Array.isArray(raw)) return raw.map((v) => String(v));
+  if (typeof raw === "string") return [raw];
+  return [];
+}
+
+/**
+ * 从配置文件读出 `allowedPaths`（v0.28 任务 2）。
+ *
+ * 只读场景：文件不存在或内容损坏一律返回 []，由调用方按 fail-closed 处理；
+ * 真正的写入走 mergeAllowedPath（损坏时会拒绝覆盖并报错）。
+ */
+export function readAllowedPathsFromConfig(configPath: string): string[] {
+  if (!existsSync(configPath)) return [];
+  try {
+    const raw = JSON.parse(readFileSync(configPath, "utf-8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+    return readAllowedPaths(raw as Record<string, unknown>);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * 本地文件白名单合并写入（v0.28，SQLite 用）。
  *
  * 与 mergeAllowedHost 同一套约定：只动 `allowedPaths` 一个键，其它键（含
- * dbAllowedHosts）原样保留；已存在（大小写 / 尾部斜杠差异之外完全相同）不重复追加。
+ * dbAllowedHosts）原样保留；已存在（尾部斜杠 / 相对路径归一后相同）不重复追加。
+ *
+ * 返回是否真的新追加了一条——v0.28 任务 2 的「允许读取此文件」接口要把这个
+ * 结果回给前端（幂等调用不能谎报新增）。
  */
-export function mergeAllowedPath(configPath: string, entry: string): void {
+export function mergeAllowedPath(configPath: string, entry: string): { added: boolean; count: number } {
   let parsed: Record<string, unknown> = {};
   if (existsSync(configPath)) {
     try {
@@ -681,23 +709,23 @@ export function mergeAllowedPath(configPath: string, entry: string): void {
     } catch {
       throw new ProvisionError(
         "PROVISION_FAILED",
-        `项目配置 ${configPath} 解析失败，已中止（未做任何写入）`,
+        `配置 ${configPath} 解析失败，已中止（未做任何写入）`,
         { configPath },
       );
     }
   }
 
-  const existing = Array.isArray(parsed.allowedPaths)
-    ? (parsed.allowedPaths as unknown[]).map((v) => String(v))
-    : typeof parsed.allowedPaths === "string"
-      ? [String(parsed.allowedPaths)]
-      : [];
+  const existing = readAllowedPaths(parsed);
   const wanted = resolve(entry);
-  const merged = existing.some((v) => resolve(v) === wanted) ? existing : [...existing, wanted];
+  const duplicate = existing.some((v) => resolve(v) === wanted);
+  const merged = duplicate ? existing : [...existing, wanted];
 
-  parsed.allowedPaths = merged;
-  mkdirSync(dirname(configPath), { recursive: true });
-  writeFileSync(configPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf-8");
+  if (!duplicate) {
+    parsed.allowedPaths = merged;
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf-8");
+  }
+  return { added: !duplicate, count: merged.length };
 }
 
 /** 审计：与 connect_database 工具使用同一套 start/end，参数里没有密码 */

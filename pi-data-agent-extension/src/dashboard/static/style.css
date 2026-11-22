@@ -3375,6 +3375,21 @@ body {
   white-space: pre-wrap;
 }
 
+/* v0.28 任务 2：白名单拒绝的「给出路」块——路径 + 说明 + 授权按钮 */
+.project-create-error-text {
+  margin: 0 0 var(--space-2);
+  word-break: break-all;
+}
+
+.project-create-error .project-create-hint {
+  margin: 0 0 var(--space-2);
+  white-space: normal;
+}
+
+.project-create-error .btn {
+  margin-top: var(--space-1);
+}
+
 .project-create-form .modal-footer,
 .project-create-empty .modal-footer {
   margin: 0 calc(var(--space-5) * -1);

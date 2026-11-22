@@ -1761,16 +1761,46 @@ pi
         submitBtn.disabled = true;
         const originalText = submitBtn.textContent;
         submitBtn.textContent = "连接中…";
-        try {
-          const res = await api.fetch("/connections", { method: "POST", body: JSON.stringify(body) });
+
+        /** 真正提交一次；成功/失败都交给调用方处理 */
+        const postOnce = async (payload) => {
+          const res = await api.fetch("/connections", { method: "POST", body: JSON.stringify(payload) });
           const d = res.data || {};
           closeOverlay();
           await this.load();
           if (d.project?.id) await this.select(d.project.id);
           const n = d.tables?.length ?? 0;
-          showToast(`已连接「${body.name}」，共 ${n} 张表`, "success");
+          showToast(`已连接「${payload.name}」，共 ${n} 张表`, "success");
           for (const w of d.warnings || []) showToast(w, "info");
+        };
+
+        try {
+          await postOnce(body);
         } catch (err) {
+          // v0.28 任务 2：白名单拒绝时给出路——用户亲手填了路径就是一次显式同意，
+          // 点按钮 → 写进全局 allowedPaths → 自动重试，不必让用户再点一次提交。
+          if (err.code === "PATH_NOT_ALLOWED" && currentDialect === "sqlite") {
+            const rejected = err.data?.error?.details?.filePath || body.filePath;
+            this.renderAllowPathPrompt(errBox, rejected, async () => {
+              submitBtn.disabled = true;
+              submitBtn.textContent = "授权中…";
+              try {
+                await api.fetch("/connections/sqlite/allow-path", {
+                  method: "POST",
+                  body: JSON.stringify({ filePath: rejected }),
+                });
+                submitBtn.textContent = "连接中…";
+                await postOnce(body);
+              } catch (allowErr) {
+                this.renderCreateError(errBox, allowErr);
+                submitBtn.disabled = false;
+                submitBtn.textContent = originalText;
+              }
+            });
+            submitBtn.disabled = false;
+            submitBtn.textContent = originalText;
+            return;
+          }
           this.renderCreateError(errBox, err);
           submitBtn.disabled = false;
           submitBtn.textContent = originalText;
@@ -1817,6 +1847,39 @@ pi
       }
       box.textContent = text;
       box.hidden = false;
+    },
+
+    /**
+     * v0.28 任务 2：白名单拒绝给出路。
+     *
+     * 展示被拒路径 + 一个「允许读取此文件并重试」按钮；点下去调用
+     * POST /connections/sqlite/allow-path，成功后由 onAllow 重新提交表单。
+     * 用 DOM 节点拼装（不用 innerHTML），路径里的特殊字符不会被当成标签。
+     */
+    renderAllowPathPrompt(box, filePath, onAllow) {
+      box.textContent = "";
+      box.hidden = false;
+
+      const p = document.createElement("p");
+      p.className = "project-create-error-text";
+      p.textContent = `该文件不在允许访问的目录内：${filePath || "（未提供路径）"}`;
+      box.appendChild(p);
+
+      const note = document.createElement("p");
+      note.className = "project-create-hint";
+      note.textContent = "允许后，这个项目里的分析功能可以只读访问该文件；不会改动原文件。";
+      box.appendChild(note);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm btn-primary";
+      btn.textContent = "允许读取此文件并重试";
+      btn.addEventListener("click", () => {
+        btn.disabled = true;
+        btn.textContent = "授权中…";
+        onAllow();
+      });
+      box.appendChild(btn);
     },
 
     openRegisterHint() {

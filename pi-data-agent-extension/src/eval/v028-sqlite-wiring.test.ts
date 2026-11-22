@@ -133,6 +133,151 @@ describe("v0.28 POST /api/connections 按 dialect 分发", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 1b. 允许读取此文件（v0.28 任务 2）
+// ---------------------------------------------------------------------------
+
+const allowDirs: string[] = [];
+afterEach(() => {
+  for (const d of allowDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function makeAllowRes() {
+  const res = {
+    statusCode: 200,
+    body: undefined as unknown,
+    status(code: number) {
+      res.statusCode = code;
+      return res;
+    },
+    json(payload: unknown) {
+      res.body = payload;
+      return res;
+    },
+  };
+  return res as unknown as Response & { statusCode: number; body: any };
+}
+
+async function invokeAllow(router: Router, body: unknown) {
+  const stack = (router as unknown as { stack: any[] }).stack;
+  const layer = stack.find(
+    (l) => l.route?.path === "/api/connections/sqlite/allow-path" && l.route.methods?.post,
+  );
+  if (!layer) throw new Error("POST /api/connections/sqlite/allow-path not mounted");
+  const req = {
+    method: "POST", path: "/api/connections/sqlite/allow-path",
+    params: {}, query: {}, body, headers: {},
+  } as unknown as Request;
+  const res = makeAllowRes();
+  for (const entry of layer.route.stack) {
+    await entry.handle(req, res, (err?: unknown) => { if (err) throw err; });
+  }
+  return { statusCode: res.statusCode, body: res.body };
+}
+
+function readGlobalConfig(dir: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(join(dir, "config.json"), "utf-8")) as Record<string, unknown>;
+}
+
+describe("v0.28 POST /api/connections/sqlite/allow-path", () => {
+  it("首次允许 → added=true，全局 config 出现精确路径；重复允许 → added=false 且不重复", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-allow-"));
+    allowDirs.push(dir);
+    const configDir = join(dir, "cfg");
+    mkdirSync(configDir, { recursive: true });
+    // 预先放一个其它键：写白名单不能把它覆盖掉
+    writeFileSync(
+      join(configDir, "config.json"),
+      JSON.stringify({ dbAllowedHosts: ["db.example.com:3306"], previewLimit: 77 }),
+      "utf-8",
+    );
+    const dbFile = join(dir, "shop.db");
+    writeFileSync(dbFile, "SQLite format 3\0", "utf-8");
+
+    const router = createConnectionProvisionRouter({ globalConfigDir: configDir });
+
+    const first = await invokeAllow(router, { filePath: dbFile });
+    expect(first.statusCode).toBe(200);
+    expect(first.body.data.added).toBe(true);
+    expect(first.body.data.filePath).toBe(dbFile);
+    expect(first.body.data.allowedPathsCount).toBe(1);
+    // 响应不回传完整白名单
+    expect(JSON.stringify(first.body)).not.toContain("db.example.com");
+
+    let cfg = readGlobalConfig(configDir);
+    expect(cfg.allowedPaths).toEqual([dbFile]);
+    expect(cfg.dbAllowedHosts).toEqual(["db.example.com:3306"]);
+    expect(cfg.previewLimit).toBe(77);
+
+    const second = await invokeAllow(router, { filePath: dbFile });
+    expect(second.statusCode).toBe(200);
+    expect(second.body.data.added).toBe(false);
+    expect(second.body.data.allowedPathsCount).toBe(1);
+    cfg = readGlobalConfig(configDir);
+    expect((cfg.allowedPaths as string[]).length).toBe(1);
+  });
+
+  it("文件不存在 → 404 SQLITE_FILE_NOT_FOUND", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-allow-miss-"));
+    allowDirs.push(dir);
+    const router = createConnectionProvisionRouter({ globalConfigDir: join(dir, "cfg") });
+    const { statusCode, body } = await invokeAllow(router, { filePath: join(dir, "nope.db") });
+    expect(statusCode).toBe(404);
+    expect(body.error.code).toBe("SQLITE_FILE_NOT_FOUND");
+  });
+
+  it("传目录 → 400 INVALID_CONNECTION_INPUT", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-allow-dir-"));
+    allowDirs.push(dir);
+    const sub = join(dir, "adir");
+    mkdirSync(sub);
+    const router = createConnectionProvisionRouter({ globalConfigDir: join(dir, "cfg") });
+    const { statusCode, body } = await invokeAllow(router, { filePath: sub });
+    expect(statusCode).toBe(400);
+    expect(body.error.code).toBe("INVALID_CONNECTION_INPUT");
+  });
+
+  it("空路径 → 400", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-allow-empty-"));
+    allowDirs.push(dir);
+    const router = createConnectionProvisionRouter({ globalConfigDir: join(dir, "cfg") });
+    const { statusCode } = await invokeAllow(router, { filePath: "   " });
+    expect(statusCode).toBe(400);
+  });
+
+  it("授权后重新提交表单即通过白名单（读全局 config，不需重启）", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-allow-retry-"));
+    allowDirs.push(dir);
+    const configDir = join(dir, "cfg");
+    mkdirSync(configDir, { recursive: true });
+    const dbFile = join(dir, "shop.db");
+    writeFileSync(dbFile, "SQLite format 3\0", "utf-8");
+
+    const seen: Array<{ allowedPaths?: string[] }> = [];
+    const router = createConnectionProvisionRouter({
+      globalConfigDir: configDir,
+      allowedPaths: [join(dir, "elsewhere")],
+      provisionSqlite: (async (input: Record<string, unknown>, deps: { allowedPaths?: string[] }) => {
+        seen.push({ allowedPaths: deps.allowedPaths });
+        return {
+          project: {
+            id: "prj_r", name: String(input.name), cwd: dir, projectDir: join(dir, ".pi-data-agent"),
+            kind: "sqlite", source: { dialect: "sqlite", filePath: dbFile },
+            createdAt: "2026-01-01T00:00:00.000Z", lastOpenedAt: "2026-01-01T00:00:00.000Z",
+          },
+          endpoint: dbFile, alias: "shop",
+          tables: [], warnings: [],
+        };
+      }) as never,
+    });
+
+    await invokeAllow(router, { filePath: dbFile });
+    const { statusCode } = await invoke(router, { dialect: "sqlite", name: "本地库", filePath: dbFile });
+    expect(statusCode).toBe(201);
+    expect(seen[0].allowedPaths).toContain(dbFile);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 2. 池内重开 SQLite 项目（真机 ATTACH）
 // ---------------------------------------------------------------------------
 
@@ -279,5 +424,12 @@ describe("v0.28 连接数据库入口（静态检查）", () => {
     expect(appJs).toContain('code === "SQLITE_FILE_NOT_FOUND"');
     expect(appJs).toContain('code === "PATH_NOT_ALLOWED"');
     expect(appJs).toContain("数据库文件不存在");
+  });
+
+  it("白名单拒绝给出路：授权按钮 → allow-path → 自动重试", () => {
+    expect(appJs).toContain('"/connections/sqlite/allow-path"');
+    expect(appJs).toContain("允许读取此文件并重试");
+    expect(appJs).toContain("可以只读访问该文件；不会改动原文件");
+    expect(appJs).toContain("renderAllowPathPrompt");
   });
 });

@@ -19,6 +19,8 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
+import { lstatSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { loadConfig } from "../../config.js";
 import { getActiveRemoteConnections } from "../../engine/remote-dialect.js";
 import { redactCredentials } from "../../security.js";
@@ -26,8 +28,10 @@ import { sanitizeMessage } from "../middleware/error-handler.js";
 import type { ProjectScope } from "../services/project-scope.js";
 import {
   ProvisionError,
+  mergeAllowedPath,
   provisionMysqlProject,
   provisionSqliteProject,
+  readAllowedPathsFromConfig,
   type ProvisionDeps,
   type ProvisionMysqlInput,
   type ProvisionSqliteInput,
@@ -152,6 +156,86 @@ export function createConnectionProvisionRouter(deps: {
   const router = Router();
   const provisionSqlite = deps.provisionSqlite ?? provisionSqliteProject;
 
+  /**
+   * v0.28 任务 2：把用户手填的 SQLite 文件路径加进全局白名单。
+   *
+   * 原则：白名单仍然 fail-closed，但「用户在界面上亲手填了这个路径」就是一次
+   * 显式同意。所以这里只接受**已存在的普通文件**、只记**精确路径**（不记目录），
+   * 且写进全局 config.json 的 allowedPaths。
+   *
+   * 写令牌与 Origin 校验由全局中间件负责，路由内不重复实现。
+   */
+  router.post("/api/connections/sqlite/allow-path", (req: Request, res: Response) => {
+    const raw = (req.body as Record<string, unknown> | null | undefined)?.filePath;
+    const filePath = typeof raw === "string" ? raw.trim() : "";
+    if (!filePath) {
+      res.status(400).json({
+        error: { code: "INVALID_CONNECTION_INPUT", message: "缺少必填字段：filePath" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    const absolute = resolve(filePath);
+
+    // 先 lstat 判断：符号链接指向目录时，stat 会「是目录」，但用户填的是链接本身，
+    // 两种都要拒绝——白名单只收录真实存在的普通文件。
+    let isRegularFile = false;
+    try {
+      const st = lstatSync(absolute);
+      isRegularFile = st.isFile() || (st.isSymbolicLink() && statSync(absolute).isFile());
+    } catch {
+      res.status(404).json({
+        error: {
+          code: "SQLITE_FILE_NOT_FOUND",
+          message: `数据库文件不存在：${absolute}`,
+          details: { filePath: absolute },
+        },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+    if (!isRegularFile) {
+      res.status(400).json({
+        error: {
+          code: "INVALID_CONNECTION_INPUT",
+          message: `不是一个文件：${absolute}（请填写 .db / .sqlite / .sqlite3 文件路径）`,
+          details: { filePath: absolute },
+        },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    try {
+      const globalConfigPath = join(deps.globalConfigDir, "config.json");
+      const result = mergeAllowedPath(globalConfigPath, absolute);
+      res.json({
+        data: { filePath: absolute, added: result.added, allowedPathsCount: result.count },
+        meta: { requestId: randomUUID() },
+      });
+    } catch (err) {
+      if (err instanceof ProvisionError) {
+        res.status(STATUS_BY_CODE[err.code] ?? 500).json({
+          error: {
+            code: err.code,
+            message: redactCredentials(err.message),
+            details: redactDetails(err.details),
+          },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+      res.status(500).json({
+        error: {
+          code: "PROVISION_FAILED",
+          message: sanitizeMessage(err instanceof Error ? err.message : "写入白名单失败"),
+        },
+        meta: { requestId: randomUUID() },
+      });
+    }
+  });
+
   router.post("/api/connections", async (req: Request, res: Response) => {
     const dialect = dialectOf(req.body);
     const input = pickProvisionInput(req.body);
@@ -164,7 +248,12 @@ export function createConnectionProvisionRouter(deps: {
               globalConfigDir: deps.globalConfigDir,
               createEngine: deps.createEngine,
               projectsRoot: deps.projectsRoot,
-              allowedPaths: deps.allowedPaths,
+              // v0.28 任务 2：每次请求重新读全局 config.json——用户刚通过
+              // allow-path 授权的路径，重试时立刻生效，不必重启 Dashboard。
+              allowedPaths: [
+                ...(deps.allowedPaths ?? []),
+                ...readAllowedPathsFromConfig(join(deps.globalConfigDir, "config.json")),
+              ],
             })
           : await provisionMysqlProject(input, {
               globalConfigDir: deps.globalConfigDir,
