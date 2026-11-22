@@ -20,6 +20,7 @@ import {
   CALIBER_CHAR_BUDGET,
   type NavCardInfo,
   type NavContextParts,
+  type NavRemoteTableInfo,
   type PinnedQueryInfo,
   type MetricInjectionInfo,
 } from "../navigation/nav-context.js";
@@ -45,6 +46,11 @@ export interface PromptEngineLike {
     tableName: string,
     timeoutMs?: number,
   ): Promise<{ name: string; rowCount: number; columnCount: number }>;
+  /**
+   * v0.27：ATTACH 进来的远程表（可选——老的假引擎/单测不必实现，
+   * 缺这个能力时导航段就只是没有远程表，不会报错）。
+   */
+  listAttachedTables?(): Promise<Array<{ catalog: string; schema: string; table: string; qualified: string }>>;
 }
 
 /** 表卡片存储的最小接口 */
@@ -149,6 +155,7 @@ const EMPTY_NAV_PARTS: NavContextParts = {
   collapsed: false,
   tableTruncated: false,
   tableCount: 0,
+  remoteCount: 0,
   pinnedTotal: 0,
   metricsTotal: 0,
 };
@@ -316,7 +323,19 @@ async function buildNavParts(runtime: PromptRuntime | null): Promise<NavContextP
 
   try {
     const tables = await engine.getTables();
-    if (tables.length === 0) return EMPTY_NAV_PARTS;
+
+    // v0.27 P2：远程表只要名字，不 COUNT。失败（远程库掉线）静默跳过，
+    // 不能让远程的一次网络抖动把整个导航段清空。
+    let remoteTables: NavRemoteTableInfo[] = [];
+    try {
+      const attached = engine.listAttachedTables ? await engine.listAttachedTables() : [];
+      remoteTables = attached.map((t) => ({ catalog: t.catalog, qualified: t.qualified }));
+    } catch {
+      remoteTables = [];
+    }
+
+    // 本地 main 与远程表都为空才是真空——MySQL 项目的本地侧通常就是空的
+    if (tables.length === 0 && remoteTables.length === 0) return EMPTY_NAV_PARTS;
 
     const overviews = await Promise.all(
       tables.map((t: string) => engine.getTableOverview(t).catch(() => null)),
@@ -345,7 +364,7 @@ async function buildNavParts(runtime: PromptRuntime | null): Promise<NavContextP
         }))
       : [];
 
-    return renderNavContextParts({ tables: navTables, cards, pinned, metrics });
+    return renderNavContextParts({ tables: navTables, cards, pinned, metrics, remoteTables });
   } catch {
     return EMPTY_NAV_PARTS;
   }

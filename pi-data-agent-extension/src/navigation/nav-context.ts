@@ -32,6 +32,21 @@ export interface NavTableInfo {
   columnCount: number;
 }
 
+/**
+ * 远程表输入（v0.27 P2，来自 engine.listAttachedTables）
+ *
+ * 只带名字：远程表行数要真 COUNT，不能进导航层预算。
+ */
+export interface NavRemoteTableInfo {
+  /** 连接别名（catalog） */
+  catalog: string;
+  /** `alias.table` */
+  qualified: string;
+}
+
+/** 远程表注入条数上限（spec D-7：只要名字，最多 20 张） */
+export const REMOTE_TABLES_INJECTION_LIMIT = 20;
+
 /** 导航层卡片输入（来自 TableCardStore） */
 export interface NavCardInfo {
   summary?: string;
@@ -133,6 +148,32 @@ export interface NavContextInput {
   cards: Map<string, NavCardInfo>;
   pinned?: PinnedQueryInfo[];
   metrics?: MetricInjectionInfo[];
+  /** v0.27：ATTACH 进来的远程表（只注入名字，不 COUNT） */
+  remoteTables?: NavRemoteTableInfo[];
+}
+
+/**
+ * 远程表小节（v0.27 P2）
+ *
+ * 为什么只给名字不给行数：`NAV_CHAR_BUDGET = 1600` 是 P-02/03/04 共享的预算，
+ * 远程表的行数要真 COUNT 才有意义，把它塞进常驻注入既慢又挤占本地表的空间。
+ * 表名本身才是模型写 SQL 必需的信息。
+ */
+export function renderRemoteTablesSection(remote: NavRemoteTableInfo[]): string {
+  if (remote.length === 0) return "";
+  const shown = remote.slice(0, REMOTE_TABLES_INJECTION_LIMIT);
+  const byCatalog = new Map<string, string[]>();
+  for (const t of shown) {
+    const list = byCatalog.get(t.catalog) ?? [];
+    list.push(t.qualified);
+    byCatalog.set(t.catalog, list);
+  }
+  const blocks = [...byCatalog.entries()].map(
+    ([catalog, names]) =>
+      `远程库 ${catalog}（只读，别名作表名前缀）：\n  ${names.join(", ")}`,
+  );
+  const omitted = remote.length - shown.length;
+  return `\n\n### 远程表\n${blocks.join("\n")}${omitted > 0 ? `\n… 等 ${remote.length} 张` : ""}`;
 }
 
 /**
@@ -155,6 +196,8 @@ export interface NavContextParts {
   /** 表清单文本是否被硬截断（极端长文本的防御分支） */
   tableTruncated: boolean;
   tableCount: number;
+  /** v0.27：注入的远程表总数（不是实际列出的条数） */
+  remoteCount: number;
   /** 传入的 pinned 总数（不是实际列出的条数） */
   pinnedTotal: number;
   /** 传入的指标总数（不是实际列出的条数） */
@@ -175,8 +218,27 @@ export function renderNavContextParts(input: NavContextInput): NavContextParts {
   const { tables, cards } = input;
   const pinnedTotal = input.pinned?.length ?? 0;
   const metricsTotal = input.metrics?.length ?? 0;
+  const remote = input.remoteTables ?? [];
+  const remoteSection = renderRemoteTablesSection(remote);
 
   if (!tables || tables.length === 0) {
+    // v0.27：MySQL 项目的 main 通常是空的，全部数据都在远程表上。
+    // 「没本地表就不注入任何东西」会让表单建出来的项目在 AI 眼里依然是空项目。
+    if (remoteSection) {
+      const text = `\n\n## Data Navigation${remoteSection}`;
+      return {
+        table: text,
+        pinned: renderPinnedSection(input.pinned ?? []),
+        metrics: renderMetricsSection(input.metrics ?? []),
+        text: text + renderPinnedSection(input.pinned ?? []) + renderMetricsSection(input.metrics ?? []),
+        collapsed: false,
+        tableTruncated: false,
+        tableCount: 0,
+        remoteCount: remote.length,
+        pinnedTotal,
+        metricsTotal,
+      };
+    }
     return {
       table: "",
       pinned: "",
@@ -185,6 +247,7 @@ export function renderNavContextParts(input: NavContextInput): NavContextParts {
       collapsed: false,
       tableTruncated: false,
       tableCount: 0,
+      remoteCount: 0,
       pinnedTotal,
       metricsTotal,
     };
@@ -235,14 +298,22 @@ export function renderNavContextParts(input: NavContextInput): NavContextParts {
   // 表清单部分（header + body）在扣除 pinned/指标预留后的预算内硬截断（防御极端长文本）
   const tableDetail = truncateToBudgetDetailed(header + tableBody, Math.max(tableBudget, header.length + 1));
 
+  // v0.27：远程表追加在本地清单之后，只用**剩余**预算——截断发生在这一段末尾，
+  // 永远不能挤掉本地表（本地表才是裸名 SQL 的落脚点）。
+  const remaining = Math.max(0, tableBudget - tableDetail.text.length);
+  const remoteDetail = remaining > 0
+    ? truncateToBudgetDetailed(remoteSection, remaining)
+    : { text: "", truncated: remoteSection.length > 0 };
+
   return {
-    table: tableDetail.text,
+    table: tableDetail.text + remoteDetail.text,
     pinned: pinnedSection,
     metrics: metricsSection,
-    text: tableDetail.text + pinnedSection + metricsSection,
+    text: tableDetail.text + remoteDetail.text + pinnedSection + metricsSection,
     collapsed,
-    tableTruncated: tableDetail.truncated,
+    tableTruncated: tableDetail.truncated || remoteDetail.truncated,
     tableCount: tables.length,
+    remoteCount: remote.length,
     pinnedTotal,
     metricsTotal,
   };
