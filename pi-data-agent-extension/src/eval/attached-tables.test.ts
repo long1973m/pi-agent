@@ -37,12 +37,15 @@ beforeAll(async () => {
   await engine.exec(`ATTACH '${sqlitePath}' AS sdb (TYPE SQLITE)`);
   await engine.exec("CREATE TABLE sdb.demo (id INTEGER, name VARCHAR)");
   await engine.exec("INSERT INTO sdb.demo VALUES (1, 'Alpha')");
-});
+  // 显式 60s：这里要 INSTALL/LOAD sqlite 扩展 + ATTACH，全量并发跑（108 个文件）时
+  // 会超过 vitest 默认的 10s hook 超时——单独跑 4s、并发跑能到十几秒。
+  // 同批的 dataset-remote / dataset-remote-route 都写了 60_000，这个文件漏了。
+}, 60_000);
 
 afterAll(async () => {
   await engine.close();
   rmSync(dir, { recursive: true, force: true });
-});
+}, 30_000);
 
 describe("listAttachedTables", () => {
   it("列出 ATTACH 进来的表，schema 是库内 schema，qualified 是 catalog.table", async () => {
