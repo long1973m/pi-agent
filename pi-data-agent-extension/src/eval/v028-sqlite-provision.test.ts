@@ -116,9 +116,11 @@ describe("v0.28 provisionSqliteProject 成功路径", () => {
     expect(existsSync(join(projectDir, "connection.secret"))).toBe(false);
     expect(conn.passwordStored).toBe(false);
 
-    // 项目级白名单：记源文件精确路径，项目内 AI 工具能重新打开它
+    // 项目级白名单：项目工作目录 + 源文件精确路径。
+    // 项目配置在 loadConfig 里是**覆盖**默认值（默认 [cwd]），所以必须显式写上
+    // 项目目录本身，否则 SQLite 项目读不到自己 outputs/ 下的产物。
     const cfg = JSON.parse(readFileSync(join(projectDir, "config.json"), "utf-8"));
-    expect(cfg.allowedPaths).toEqual([sandbox.filePath]);
+    expect(cfg.allowedPaths).toEqual([dirname(projectDir), sandbox.filePath]);
 
     // 审计与工具连库同一套记录，不含凭据
     const audit = readFileSync(join(projectDir, "audit.log"), "utf-8");
@@ -357,4 +359,85 @@ describe("v0.28 provisionSqliteProject 真机 ATTACH", () => {
     expect(conn?.alias).toBe("shop");
     expect(statSync(sandbox.filePath).isFile()).toBe(true);
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// v0.28 复核修补：项目白名单不能丢「项目自己的目录」
+// ---------------------------------------------------------------------------
+
+describe("v0.28 复核：项目级 allowedPaths 语义", () => {
+  it("SQLite 项目既能读源文件，也能读项目自己的目录", async () => {
+    const sandbox = makeSandbox();
+    const result = await provisionSqliteProject(
+      { name: "白名单", filePath: sandbox.filePath },
+      {
+        globalConfigDir: sandbox.globalConfigDir,
+        projectsRoot: sandbox.projectsRoot,
+        allowedPaths: [sandbox.dataDir],
+        createEngine: fakeEngineFactory(),
+      },
+    );
+
+    const cfg = JSON.parse(readFileSync(join(result.project.projectDir, "config.json"), "utf-8"));
+    // 顺序稳定：先项目目录，再源文件
+    expect(cfg.allowedPaths[0]).toBe(result.project.cwd);
+    expect(cfg.allowedPaths[1]).toBe(sandbox.filePath);
+
+    // 真正的问题：loadConfig 用项目配置**覆盖**默认值 [cwd]。
+    // 只写源文件路径 → 项目读不到自己的 output/，本地项目该有的能力没了。
+    const { loadConfig } = await import("../config.js");
+    const loaded = loadConfig({ cwd: result.project.cwd });
+    expect(loaded.allowedPaths).toContain(result.project.cwd);
+    expect(loaded.allowedPaths).toContain(sandbox.filePath);
+  }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// v0.28 复核修补：首次安装提示以共享缓存为准
+// ---------------------------------------------------------------------------
+
+describe("v0.28 复核：首次安装提示看共享缓存", () => {
+  const prevEnv = process.env.PI_DATA_AGENT_EXTENSION_DIR;
+  afterEach(() => {
+    if (prevEnv === undefined) delete process.env.PI_DATA_AGENT_EXTENSION_DIR;
+    else process.env.PI_DATA_AGENT_EXTENSION_DIR = prevEnv;
+  });
+
+  it("缓存里已有扩展 → 不提示首次安装", async () => {
+    const sandbox = makeSandbox();
+    const cache = join(sandbox.root, "extcache");
+    mkdirSync(join(cache, "v1.5.4", "osx_arm64"), { recursive: true });
+    // 真实文件名带 _scanner 后缀，别用 sqlite.duckdb_extension 图省事
+    writeFileSync(join(cache, "v1.5.4", "osx_arm64", "sqlite_scanner.duckdb_extension"), "");
+    process.env.PI_DATA_AGENT_EXTENSION_DIR = cache;
+
+    const result = await provisionSqliteProject(
+      { name: "有缓存", filePath: sandbox.filePath },
+      {
+        globalConfigDir: sandbox.globalConfigDir,
+        projectsRoot: sandbox.projectsRoot,
+        allowedPaths: [sandbox.dataDir],
+        createEngine: fakeEngineFactory(),
+      },
+    );
+    expect(result.warnings.join("")).not.toContain("首次连接已自动安装");
+  });
+
+  it("缓存为空 → 提示首次安装（帮助用户理解那几秒等待）", async () => {
+    const sandbox = makeSandbox();
+    const cache = join(sandbox.root, "extcache-empty");
+    mkdirSync(cache, { recursive: true });
+    process.env.PI_DATA_AGENT_EXTENSION_DIR = cache;
+
+    const result = await provisionSqliteProject(
+      { name: "无缓存", filePath: sandbox.filePath },
+      {
+        globalConfigDir: sandbox.globalConfigDir,
+        projectsRoot: sandbox.projectsRoot,
+        allowedPaths: [sandbox.dataDir],
+        createEngine: fakeEngineFactory(),
+      },
+    );
+    expect(result.warnings.join("")).toContain("首次连接已自动安装");
+  });
 });

@@ -24,12 +24,24 @@
  * - 白名单 fail-closed：检查不过就是 403，不做「跳过检查」的降级
  */
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 
-import { DuckDBEngine } from "../../engine/duckdb.js";
+import { DuckDBEngine, resolveExtensionDirectory } from "../../engine/duckdb.js";
 import { REMOTE_DIALECTS, attachRemote } from "../../engine/remote-dialect.js";
 import { attachSqliteFile } from "../../engine/sqlite-attach.js";
 import {
@@ -259,8 +271,9 @@ export async function provisionMysqlProject(
         });
     await engine.init();
 
-    // 只有「之前没装过」才提示首次安装，避免每次连接都报同一句
-    const installedBefore = await isExtensionInstalled(engine, "mysql");
+    // 只有「之前没装过」才提示首次安装，避免每次连接都报同一句。
+    // 与 SQLite 分支同口径：扩展装进共享缓存后，判断依据是缓存目录而非本次 engine。
+    const extensionCached = hasCachedExtension(resolveExtensionDirectory(), "mysql");
 
     // ---- 7. attach READ_ONLY ----------------------------------------------
     let attachResult;
@@ -317,8 +330,8 @@ export async function provisionMysqlProject(
     // ---- 11. 审计（与工具连库同一套记录，不含密码）------------------------
     recordProvisionAudit(projectDir, { host, port, database, user });
 
-    if (!installedBefore) {
-      warnings.push("首次连接已自动安装 mysql 扩展");
+    if (!extensionCached) {
+      warnings.push("首次连接已自动安装 mysql 扩展，之后的新项目会复用这份缓存");
     }
     if (!passwordStorageEnabled()) {
       warnings.push(
@@ -467,6 +480,11 @@ export async function provisionSqliteProject(
     // ---- 4. 项目级白名单（与 MySQL 的 allowHost 对称）--------------------
     // 记源文件的**精确路径**：SecurityChecker.checkPath 支持文件级条目，
     // 这样项目里的 AI 工具能重新打开这个文件，但读不到同目录的其它文件。
+    //
+    // 同时补上项目自己的工作目录：loadConfig 里项目配置是**覆盖**默认值
+    // （默认是 [cwd]），只写文件路径会让 SQLite 项目丢掉「能读本项目目录」
+    // 这一本地项目本来就有的能力（output/、导出的报告全读不到）。
+    mergeAllowedPath(join(projectDir, "config.json"), projectCwd);
     mergeAllowedPath(join(projectDir, "config.json"), absoluteFilePath);
 
     // ---- 5. engine -------------------------------------------------------
@@ -479,7 +497,10 @@ export async function provisionSqliteProject(
         });
     await engine.init();
 
-    const installedBefore = await isExtensionInstalled(engine, "sqlite");
+    // 扩展现在装到共享缓存里（v0.28 任务 3），所以「这台机器上装过没有」要看
+    // 缓存目录，而不是这次 engine 的 duckdb_extensions()——后者在 SET
+    // extension_directory 之后仍可能报未安装，导致每个新项目都误报「首次安装」。
+    const extensionCached = hasCachedExtension(resolveExtensionDirectory(), "sqlite");
 
     // ---- 6. attach READ_ONLY（显式 INSTALL/LOAD sqlite）-------------------
     let attachResult;
@@ -522,7 +543,7 @@ export async function provisionSqliteProject(
     // ---- 10. 审计（与工具连库同一套记录）---------------------------------
     recordSqliteProvisionAudit(projectDir, absoluteFilePath);
 
-    if (!installedBefore) warnings.push("首次连接已自动安装 sqlite 扩展");
+    if (!extensionCached) warnings.push("首次连接已自动安装 sqlite 扩展，之后的新项目会复用这份缓存");
 
     return {
       project,
@@ -776,17 +797,46 @@ function rollback(input: { projectCwd: string; projectDir: string; createdDir: b
   }
 }
 
-/** 扩展是否已安装（查询失败按「未安装」处理，只影响一句提示文案） */
-async function isExtensionInstalled(engine: DuckDBEngine, name: string): Promise<boolean> {
+/**
+ * 共享扩展缓存里是否已有该扩展（只看有没有落盘的文件）。
+ *
+ * 为什么不用 `duckdb_extensions()`：v0.28 任务 3 之后扩展装在共享目录，
+ * 新建的 engine 还没 LOAD 过时，这张表仍会报「未安装」，于是每个新项目
+ * 都会重复提示「首次安装」。缓存在不在，看文件最直接。
+ *
+ * 查不到目录 / 没有文件 → false（只影响一句提示文案，不影响功能）。
+ */
+function hasCachedExtension(extDir: string | null, name: string): boolean {
+  if (!extDir) return false;
   try {
-    const r = await engine.query(
-      `SELECT installed FROM duckdb_extensions() WHERE extension_name = '${name.replace(/'/g, "''")}'`,
-      5_000,
-    );
-    return r.rows.length > 0 && Boolean(r.rows[0][0]);
+    // 目录结构：<extDir>/<duckdb 版本>/<平台>/<name>.duckdb_extension
+    for (const version of readdirSync(extDir)) {
+      const versionDir = join(extDir, version);
+      let platforms: string[] = [];
+      try {
+        platforms = readdirSync(versionDir);
+      } catch {
+        continue;
+      }
+      for (const platform of platforms) {
+        const platformDir = join(versionDir, platform);
+        let files: string[] = [];
+        try {
+          files = readdirSync(platformDir);
+        } catch {
+          continue;
+        }
+        // 真实文件名带后缀：sqlite → sqlite_scanner.duckdb_extension
+        // （mysql → mysql_scanner.duckdb_extension），所以按前后缀判断。
+        if (files.some((f) => f.startsWith(name) && f.endsWith(".duckdb_extension"))) {
+          return true;
+        }
+      }
+    }
   } catch {
     return false;
   }
+  return false;
 }
 
 function errMessage(err: unknown): string {
