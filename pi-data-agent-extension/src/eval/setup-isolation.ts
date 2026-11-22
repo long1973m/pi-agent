@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 
 const originalCwd = process.cwd();
 const originalHome = process.env.HOME;
+const originalExtensionDir = process.env.PI_DATA_AGENT_EXTENSION_DIR;
 const sandbox = mkdtempSync(join(tmpdir(), "pda-vitest-"));
 const sandboxHome = join(sandbox, "home");
 const fixturesDir = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
@@ -45,6 +46,18 @@ if (originalHome && existsSync(join(originalHome, ".duckdb"))) {
     // 链接失败只影响速度
   }
 }
+// v0.28 任务 3：引擎现在优先用 PI_DATA_AGENT_EXTENSION_DIR 作为扩展缓存目录。
+// 测试里显式指到沙箱 HOME 下那份真实缓存（上面已把 ~/.duckdb 链进沙箱），
+// 否则每个测试文件都会在沙箱 ~/.pi-data-agent/extensions 里重新下载。
+// 没有真实缓存时也显式设置：宁可让测试走一次网络，也不要写进用户真实 HOME。
+{
+  const cachedExtensions = join(sandboxHome, ".duckdb", "extensions");
+  const targetDir = existsSync(cachedExtensions)
+    ? cachedExtensions
+    : join(sandbox, ".pi-data-agent", "extensions");
+  mkdirSync(targetDir, { recursive: true });
+  process.env.PI_DATA_AGENT_EXTENSION_DIR = targetDir;
+}
 // 大多数脚本式测试从 src/eval/fixtures 读样例数据；把该目录显式加入白名单，
 // 既不放开整个仓库，也不再依赖「测试恰好从仓库根目录启动」。
 writeFileSync(
@@ -59,5 +72,7 @@ afterAll(() => {
   process.chdir(originalCwd);
   if (originalHome === undefined) delete process.env.HOME;
   else process.env.HOME = originalHome;
+  if (originalExtensionDir === undefined) delete process.env.PI_DATA_AGENT_EXTENSION_DIR;
+  else process.env.PI_DATA_AGENT_EXTENSION_DIR = originalExtensionDir;
   rmSync(sandbox, { recursive: true, force: true });
 });

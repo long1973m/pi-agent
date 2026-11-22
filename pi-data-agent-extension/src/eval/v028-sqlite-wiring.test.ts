@@ -260,11 +260,16 @@ describe("v0.28 POST /api/connections/sqlite/allow-path", () => {
         seen.push({ allowedPaths: deps.allowedPaths });
         return {
           project: {
-            id: "prj_r", name: String(input.name), cwd: dir, projectDir: join(dir, ".pi-data-agent"),
-            kind: "sqlite", source: { dialect: "sqlite", filePath: dbFile },
-            createdAt: "2026-01-01T00:00:00.000Z", lastOpenedAt: "2026-01-01T00:00:00.000Z",
+            id: `prj_${seen.length}`,
+            name: String(input.name),
+            cwd: dir,
+            projectDir: join(dir, `.pi-data-agent-${seen.length}`),
+            kind: "sqlite",
+            source: { dialect: "sqlite", filePath: String(input.filePath) },
+            createdAt: "2026-01-01T00:00:00.000Z",
+            lastOpenedAt: "2026-01-01T00:00:00.000Z",
           },
-          endpoint: dbFile, alias: "shop",
+          endpoint: String(input.filePath), alias: "shop",
           tables: [], warnings: [],
         };
       }) as never,

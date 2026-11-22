@@ -21,7 +21,7 @@ import {
 } from "@duckdb/node-api";
 import { mkdirSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { totalmem } from "node:os";
+import { homedir, totalmem } from "node:os";
 import { createLogger } from "../utils/logger.js";
 import { quoteQualifiedIdentifier, quoteSqlIdentifier } from "../utils/sql.js";
 import type {
@@ -68,6 +68,28 @@ const DEFAULT_MAX_RESULT_ROWS = 200_000;
 const DEFAULT_MAX_RESULT_BYTES = 256 * 1024 * 1024;
 const DEFAULT_METADATA_TIMEOUT_MS = 30_000;
 const DEFAULT_THREADS = 4;
+
+/**
+ * DuckDB 扩展缓存目录（v0.28 任务 3）。
+ *
+ * 为什么要有：引擎把 `home_directory` 指到项目目录，DuckDB 于是把扩展装进
+ * `<项目目录>/.duckdb/extensions/`。每个新项目都是空目录，`INSTALL sqlite/mysql`
+ * 会重新联网下载（实测 6~10 秒，第二个项目一样慢）。
+ *
+ * 取值：`PI_DATA_AGENT_EXTENSION_DIR`（环境变量，测试与高级用户可覆盖）
+ * → 否则 `~/.pi-data-agent/extensions`。
+ * 目录不存在则创建；创建失败返回 null，调用方不设置该参数（退回旧行为）。
+ */
+export function resolveExtensionDirectory(): string | null {
+  try {
+    const fromEnv = process.env.PI_DATA_AGENT_EXTENSION_DIR?.trim();
+    const dir = fromEnv || join(homedir(), ".pi-data-agent", "extensions");
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch {
+    return null;
+  }
+}
 
 /** 单次查询的可选上限 */
 export interface QueryLimitOptions {
@@ -160,6 +182,18 @@ export class DuckDBEngine {
       await this.connection.run(`SET home_directory = '${homeDir.replace(/'/g, "''")}'`);
     } catch {
       // 某些 DuckDB 版本可能不支持此设置，忽略
+    }
+
+    // v0.28 任务 3：扩展装到共享缓存目录，避免每个新项目都重新联网 INSTALL。
+    // 目录创建失败 / SET 不被支持时静默退回旧行为（home_directory 下的 .duckdb），
+    // 绝不能因为这条优化让引擎起不来。
+    const extDir = resolveExtensionDirectory();
+    if (extDir) {
+      try {
+        await this.connection.run(`SET extension_directory = '${extDir.replace(/'/g, "''")}'`);
+      } catch {
+        // 旧版本 DuckDB 或目录不可写：保持默认查找路径
+      }
     }
 
     await this.applyRuntimeSettings(settings);
