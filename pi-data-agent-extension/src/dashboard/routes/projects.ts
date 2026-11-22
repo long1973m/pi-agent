@@ -26,6 +26,14 @@ import { resolveRealPath } from "../../security.js";
 import type { DuckDBEngine } from "../../engine/duckdb.js";
 import { DASHBOARD_QUERY_TIMEOUT_MS } from "../config.js";
 
+/**
+ * 结构树里远程表的 COUNT(*) 超时。
+ *
+ * 远程 COUNT 是真扫远端（DuckDB→MySQL 网络往返 + 远端执行），不能按本地 IO 的
+ * 30s 预算算；拿不到就降级为行数未知，不拖住整个结构树请求。
+ */
+const REMOTE_STRUCTURE_COUNT_TIMEOUT_MS = 8000;
+
 export interface ProjectRouterDeps {
   registry: ProjectRegistry;
   pool: ProjectEnginePool;
@@ -471,7 +479,10 @@ async function buildStructure(engine: DuckDBEngine, isActive: boolean): Promise<
         counted++;
         try {
           const ref = kind === "local" ? `"${name.replace(/"/g, '""')}"` : `"${db.schema.replace(/"/g, '""')}"."${name.replace(/"/g, '""')}"`;
-          const c = await engine.query(`SELECT COUNT(*) FROM ${ref}`, DASHBOARD_QUERY_TIMEOUT_MS);
+          const c = await engine.query(
+            `SELECT COUNT(*) FROM ${ref}`,
+            kind === "remote" ? REMOTE_STRUCTURE_COUNT_TIMEOUT_MS : DASHBOARD_QUERY_TIMEOUT_MS,
+          );
           rowCount = Number(c.rows[0]?.[0] ?? -1);
         } catch { /* 降级 */ }
       }

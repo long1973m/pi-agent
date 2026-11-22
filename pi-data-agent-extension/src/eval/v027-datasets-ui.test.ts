@@ -50,4 +50,19 @@ describe("v0.27 数据页远程表（静态检查）", () => {
     expect(css).toMatch(/\.master-item-name--qualified \{[\s\S]{0,120}white-space: normal/);
     expect(css).toMatch(/\.master-item-name--qualified \{[\s\S]{0,160}overflow-wrap: anywhere/);
   });
+
+  it("切项目时 currentMeta 与其它数据页缓存一起清空", () => {
+    expect(appJs).toMatch(
+      /DatasetsModule\.currentTableName = null;\s*\n\s*DatasetsModule\.currentProfile = null;\s*\n\s*DatasetsModule\.currentMeta = null;/,
+    );
+  });
+
+  it("远程表名不再拼进内联 onclick，改用 data-table", () => {
+    expect(appJs).toContain('onclick="DatasetsModule.onPick(this.dataset.table)"');
+    expect(appJs).not.toMatch(/DatasetsModule\.onPick\('/);
+  });
+
+  it("预览行数未知（-1）显示「总数未知」，不打印假的精确数", () => {
+    expect(appJs).toContain('totalRowCount < 0 ? "总数未知"');
+  });
 });

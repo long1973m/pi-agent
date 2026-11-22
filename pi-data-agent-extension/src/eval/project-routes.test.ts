@@ -14,6 +14,7 @@ import type { Router } from "express";
 import { createProjectsRouter } from "../dashboard/routes/projects.js";
 import { ProjectRegistry, makeProjectId } from "../dashboard/services/project-registry.js";
 import type { ProjectEnginePool } from "../dashboard/services/project-scope.js";
+import { DASHBOARD_QUERY_TIMEOUT_MS } from "../dashboard/config.js";
 
 const dirs: string[] = [];
 
@@ -279,5 +280,53 @@ describe("v0.26 POST /api/projects/prune", () => {
     expect(body.error.code).toBe("PRUNE_BACKUP_FAILED");
     // 一个都没删
     expect(registry.list()).toHaveLength(1);
+  });
+});
+
+describe("v0.27.1 结构树 COUNT 超时", () => {
+  it("远程 schema 用 8s，本地仍用 DASHBOARD_QUERY_TIMEOUT_MS", async () => {
+    const { root, globalConfigDir } = sandbox;
+    const registry = new ProjectRegistry(globalConfigDir);
+    const project = registerLive(registry, root, "live");
+
+    const calls: Array<{ sql: string; timeout?: number }> = [];
+    const engine = {
+      async query(sql: string, timeout?: number) {
+        calls.push({ sql, timeout });
+        if (/current_database\(\)/.test(sql)) return { rows: [["session"]] };
+        if (/duckdb_databases\(\)/.test(sql)) {
+          return { rows: [["session", "duckdb"], ["remote_alias", "mysql"]] };
+        }
+        if (/information_schema\.tables/.test(sql)) {
+          return { rows: sql.includes("'remote_alias'") ? [["orders"]] : [["local_only"]] };
+        }
+        if (/information_schema\.columns/.test(sql)) return { rows: [["id", "INTEGER"]] };
+        if (/COUNT\(\*\)/.test(sql)) return { rows: [[5]] };
+        return { rows: [] };
+      },
+    };
+    const pool = {
+      acquire: async () => ({ engine }),
+      release: () => {},
+    } as unknown as ProjectEnginePool;
+
+    const router = createProjectsRouter({
+      registry,
+      pool,
+      activeProjectId: project.id,
+      allowedPaths: [process.cwd()],
+    });
+
+    const { statusCode, body } = await invoke(router, "get", "/api/projects/:id/structure", {
+      params: { id: project.id },
+    });
+    expect(statusCode).toBe(200);
+    expect(body.data.schemas).toHaveLength(2);
+
+    const counts = calls.filter((c) => /COUNT\(\*\)/.test(c.sql));
+    const remote = counts.find((c) => c.sql.includes("remote_alias"));
+    const local = counts.find((c) => !c.sql.includes("remote_alias"));
+    expect(remote?.timeout).toBe(8000);
+    expect(local?.timeout).toBe(DASHBOARD_QUERY_TIMEOUT_MS);
   });
 });

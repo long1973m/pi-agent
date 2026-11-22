@@ -66,6 +66,71 @@ describe("DatasetReader.listDatasets（v0.27）", () => {
   });
 });
 
+/**
+ * v0.27.1：远程预览 COUNT 超时后不能把「本页行数」伪装成总数。
+ * 这里注入假引擎，让 COUNT(*) 必抛错，只验证降级结果的形状。
+ */
+function makeFakeEngine(opts: {
+  tables: string[];
+  attached: Array<{ catalog: string; schema: string; table: string; qualified: string }>;
+  previewRows: unknown[][];
+}): DuckDBEngine {
+  return {
+    async getTables() { return opts.tables; },
+    async listAttachedTables() { return opts.attached; },
+    async getSchema() { return [{ name: "id", type: "INTEGER", nullable: true }]; },
+    async query(sql: string) {
+      if (/COUNT\(\*\)/i.test(sql)) throw new Error("count timeout");
+      return { rows: opts.previewRows };
+    },
+  } as unknown as DuckDBEngine;
+}
+
+describe("DatasetReader.preview COUNT 失败（v0.27.1）", () => {
+  it("远程表 COUNT 超时 → totalRowCount = -1（未知），不冒充总数", async () => {
+    const engine = makeFakeEngine({
+      tables: [],
+      attached: [{ catalog: "sdb", schema: "main", table: "demo", qualified: "sdb.demo" }],
+      previewRows: [[1], [2]],
+    });
+    const result = await new DatasetReader(engine).preview("sdb.demo", 2);
+    expect(result.totalRowCount).toBe(-1);
+    expect(result.returnedRows).toBe(2);
+    expect(result.calculationMode).toBe("full");
+  });
+
+  it("本地表 COUNT 失败保持既有降级（总数 = 已返回行数）", async () => {
+    const engine = makeFakeEngine({
+      tables: ["local_only"],
+      attached: [],
+      previewRows: [[1], [2]],
+    });
+    const result = await new DatasetReader(engine).preview("local_only", 2);
+    expect(result.totalRowCount).toBe(2);
+  });
+});
+
+describe("DatasetReader.getStats 远程表 mode=full（v0.27.1）", () => {
+  it("不只是标签写 sample，实际执行的 SQL 也是采样", async () => {
+    const sqls: string[] = [];
+    const engine = {
+      async getTables() { return []; },
+      async listAttachedTables() {
+        return [{ catalog: "sdb", schema: "main", table: "demo", qualified: "sdb.demo" }];
+      },
+      async getSchema() { return [{ name: "id", type: "INTEGER", nullable: true }]; },
+      async query(sql: string) {
+        sqls.push(sql);
+        return { rows: [[3, 0, 3, 1, 3, 2]] };
+      },
+    } as unknown as DuckDBEngine;
+
+    const result = await new DatasetReader(engine).getStats("sdb.demo", "full");
+    expect(result.calculationMode).toBe("sample");
+    expect(sqls.some((s) => /USING SAMPLE/i.test(s))).toBe(true);
+  });
+});
+
 describe("DatasetReader 限定名路径（v0.27）", () => {
   it("preview 用限定名能查到远程数据", async () => {
     const result = await reader.preview("sdb.demo", 2);

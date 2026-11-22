@@ -120,3 +120,48 @@ describe("P3-3 表单别名预填（静态检查）", () => {
     expect(appJs).toContain("别名会作为表名前缀");
   });
 });
+
+describe("v0.27.1 内联 onclick 参数转义（jsArg）", () => {
+  /** 从真实 app.js 里抽出 escapeHtml + jsArg 两个实现执行，避免测一份复制品 */
+  function loadJsArg(): (v: unknown) => string {
+    const esc = appJs.match(/function escapeHtml\(str\) \{[\s\S]*?\n  \}/);
+    const arg = appJs.match(/const jsArg = \(v\) =>[^\n]*;/);
+    expect(esc).toBeTruthy();
+    expect(arg).toBeTruthy();
+    // eslint-disable-next-line no-new-func
+    return new Function(`${esc![0]}\n${arg![0]}\nreturn jsArg;`)() as (v: unknown) => string;
+  }
+
+  /** 模拟浏览器：HTML 实体先解码，再交给 JS 解析 */
+  function decodeEntities(s: string): string {
+    return s
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'");
+  }
+
+  it("单引号不再能终结 JS 字符串，且往返后是原字符串", () => {
+    const jsArg = loadJsArg();
+    const encoded = jsArg("a'b");
+    expect(encoded).not.toContain("'");
+    expect(JSON.parse(decodeEntities(encoded))).toBe("a'b");
+  });
+
+  it("双引号 / 反斜杠 / 尖括号也能往返", () => {
+    const jsArg = loadJsArg();
+    const tricky = `x"y'z\\w</script>`;
+    expect(JSON.parse(decodeEntities(jsArg(tricky)))).toBe(tricky);
+  });
+
+  it("表名走 data-table，不在 onclick 里拼字符串", () => {
+    expect(appJs).toContain('onclick="DatasetsModule.onPick(this.dataset.table)"');
+    expect(appJs).not.toMatch(/DatasetsModule\.onPick\('/);
+  });
+
+  it("字典页的远程列名全部走 jsArg", () => {
+    const count = (appJs.match(/jsArg\(col\.name\)/g) || []).length;
+    expect(count).toBeGreaterThanOrEqual(6);
+  });
+});

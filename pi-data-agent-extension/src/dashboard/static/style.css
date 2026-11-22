@@ -2623,9 +2623,18 @@ body {
 /* v0.27: 远程表名是 `alias.table`，比本地名长得多；省略号会把表名截没，
    所以允许换行（而不是截断）——用户要能一眼看到自己该在 SQL 里写什么。 */
 .master-item-name--qualified {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
   white-space: normal;
   overflow-wrap: anywhere;
   line-height: 1.35;
+}
+
+/* 文本是匿名 flex item，允许收缩并换行；徽标整体不拆、不被压扁 */
+.master-item-name--qualified > .project-kind-badge {
+  flex: 0 0 auto;
+  margin-top: 1px;
 }
 
 .master-item.active .master-item-name { color: var(--brand-hover); }

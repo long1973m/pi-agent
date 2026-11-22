@@ -145,6 +145,10 @@
     return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
+  // 把任意字符串安全地嵌进内联 onclick 的 JS 字面量：
+  // JSON.stringify 负责加引号和转义反斜杠/引号，escapeHtml 负责属性层的 & 和 "
+  const jsArg = (v) => escapeHtml(JSON.stringify(String(v ?? "")));
+
   function formatDate(iso) {
     if (!iso) return "-";
     try {
@@ -1440,6 +1444,7 @@
       // 清理跨项目的模块缓存，避免看到上一个项目的数据
       DatasetsModule.currentTableName = null;
       DatasetsModule.currentProfile = null;
+      DatasetsModule.currentMeta = null;
       DatasetsModule.lastDatasets = null;
       window._tableCardsCache = null;
       window._metricsCache = null;
@@ -2309,7 +2314,7 @@ pi
                           <div style="display:flex;gap:4px;align-items:center">
                             ${confLabel ? `<span class="tag ${confClass}">${confLabel}</span>` : ""}
                             <span style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:80px" title="${escapeHtml(col.suggestion.meaning || "")}">${escapeHtml(col.suggestion.meaning || "")}</span>
-                            <button class="btn btn-sm" style="font-size:10px;padding:1px 4px" onclick="event.stopPropagation();DictionariesModule.toggleEvidence('${escapeHtml(col.name)}')">详情</button>
+                            <button class="btn btn-sm" style="font-size:10px;padding:1px 4px" onclick="event.stopPropagation();DictionariesModule.toggleEvidence(${jsArg(col.name)})">详情</button>
                           </div>
                           <div id="evidence-detail-${escapeHtml(col.name)}" style="display:none;font-size:10px;color:var(--muted);padding:4px;background:var(--surface2);border-radius:4px;margin-top:2px">
                             ${col.suggestion.evidence && col.suggestion.evidence.length > 0 ? `
@@ -2335,14 +2340,14 @@ pi
                     <td>
                       <div style="display:flex;gap:4px;flex-wrap:wrap">
                         ${hasSuggestion ? `
-                          <button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="event.stopPropagation();DictionariesModule.reviewColumn('${escapeHtml(col.name)}','confirm')">确认</button>
-                          <button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="event.stopPropagation();DictionariesModule.reviewColumn('${escapeHtml(col.name)}','correct')">修正</button>
-                          <button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="event.stopPropagation();DictionariesModule.reviewColumn('${escapeHtml(col.name)}','uncertain')">不确定</button>
+                          <button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="event.stopPropagation();DictionariesModule.reviewColumn(${jsArg(col.name)},'confirm')">确认</button>
+                          <button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="event.stopPropagation();DictionariesModule.reviewColumn(${jsArg(col.name)},'correct')">修正</button>
+                          <button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="event.stopPropagation();DictionariesModule.reviewColumn(${jsArg(col.name)},'uncertain')">不确定</button>
                         ` : ""}
                         ${editing
-                          ? `<button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="DictionariesModule.saveColumn('${escapeHtml(col.name)}')">保存</button>
+                          ? `<button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="DictionariesModule.saveColumn(${jsArg(col.name)})">保存</button>
                              <button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="DictionariesModule.cancelRowEdit()">取消</button>`
-                          : `<button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="DictionariesModule.startEdit('${escapeHtml(col.name)}')">修改</button>`}
+                          : `<button class="btn btn-sm" style="font-size:11px;padding:1px 6px" onclick="DictionariesModule.startEdit(${jsArg(col.name)})">修改</button>`}
                       </div>
                     </td>
                   </tr>
@@ -3061,7 +3066,7 @@ pi
               <button class="master-item ${d.name === selected ? "active" : ""}"
                       role="option" aria-selected="${d.name === selected}"
                       data-table="${escapeHtml(d.name)}"
-                      onclick="DatasetsModule.onPick('${escapeHtml(d.name)}')">
+                      onclick="DatasetsModule.onPick(this.dataset.table)">
                 <span class="master-item-name ${d.remote ? "master-item-name--qualified" : ""}" title="${escapeHtml(d.name)}">${escapeHtml(d.name)}${d.remote ? ' <span class="project-kind-badge kind-mysql">远程</span>' : ""}</span>
                 <span class="master-item-meta num">${d.rowCount == null ? "—" : (d.rowCount >= 0 ? Number(d.rowCount).toLocaleString() : "?")} × ${d.columnCount >= 0 ? d.columnCount : "?"}</span>
               </button>
@@ -3309,7 +3314,7 @@ pi
 
         const html = `
           <div style="color:var(--muted);font-size:12px;margin-bottom:8px">
-            ${returnedRows} 行 / ${totalRowCount} 行${modeTag}
+            ${returnedRows} 行 / ${totalRowCount < 0 ? "总数未知" : `${totalRowCount} 行`}${modeTag}
           </div>
           <div class="table-container">
             <table class="data-table">

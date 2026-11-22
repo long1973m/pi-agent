@@ -125,7 +125,10 @@ export class DatasetReader {
           totalRowCount = Number(countResult.rows[0][0]) || 0;
         }
       } catch {
-        // count 失败不阻塞（远程表超时就是预期分支，totalRowCount 留在已返回行数）
+        // count 失败不阻塞。远程表超时是预期分支：本页行数不是总数，
+        // 用 -1 明确表示「未知」，避免前端显示一个看似精确、其实错误的总数。
+        // 本地表保持原有降级（留在已返回行数）。
+        if (remote) totalRowCount = -1;
       }
     }
 
@@ -181,9 +184,9 @@ export class DatasetReader {
     }
 
     // 远程表没有可信的本地行数（estimated_size 恒为 0），full/approximate 都是
-    // 真扫描；D-4 的懒路径在这里落实为「一律走 sample」。auto 也降级，
-    // 因为 auto 的默认分支就是 approximate（= 全表）。
-    const effectiveMode = remote && mode === "auto" ? "sample" : mode;
+    // 真扫描；D-4 的懒路径在这里落实为「一律走 sample」。auto/full/approximate
+    // 都降级——不管调用方传什么，远程表都不做全表统计。
+    const effectiveMode = remote ? "sample" : mode;
 
     const escapedTable = this.escapeQualified(tableName);
     let calculationMode: "full" | "approximate" | "sample" = "full";
@@ -198,7 +201,8 @@ export class DatasetReader {
         STATS_TIMEOUT_MS
       );
       stats.push(...result);
-      // 远程表的 auto/sample 实际走的是采样统计，如实标注，不冒充全量
+      // 远程表一律走采样统计（生效模式就是 sample，见 effectiveMode），
+      // 标签如实反映执行方式，不是「美化」
       if (remote) calculationMode = "sample";
       else if (effectiveMode === "approximate" || effectiveMode === "auto") calculationMode = "approximate";
     } catch (err) {
