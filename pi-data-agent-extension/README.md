@@ -2,7 +2,7 @@
 
 基于 [Pi Extension API](https://pi.dev) + DuckDB 的数据分析智能体扩展：让 Pi 具备加载数据、SQL 查询、可视化、生成报告的完整分析能力，并以数据字典、查询记忆、表卡片三层知识库沉淀分析资产。
 
-当前版本：**v0.23.0**（2026-11-04）。v0.23 起 Dashboard 变成工作台：查询 Tab 直接跑只读 SQL 并可存口径/固定看板，定时任务与告警可在面板内管理；数据接入补齐多 Sheet / 编码 / 多文件 / zip·gz / JSON flatten。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)。
+当前版本：**v0.29.0**（2026-11-23）。v0.29 起网页端可以自己加项目：填 MySQL / SQLite，或把一个已有文件夹直接登记成项目；项目之间切换后在行内点「打开」，会为那个项目另起一个面板（对话跟着项目走）。v0.23 起 Dashboard 已是工作台：查询 Tab 直接跑只读 SQL 并可存口径/固定看板，定时任务与告警可在面板内管理；数据接入支持多 Sheet / 编码 / 多文件 / zip·gz / JSON flatten。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)。
 
 ## 功能概览
 
@@ -102,7 +102,7 @@ Python 绘图依赖见 `requirements.txt`（matplotlib / pandas / seaborn / nump
 ## 测试
 
 ```bash
-npm test            # 全量（vitest；2026-10-11 实测 58 文件 / 420 用例：419 passed | 1 skipped，skip 项为缺 Python 绘图依赖时的明确提示）
+npm test            # 全量（vitest；2026-11-23 实测 114 文件 / 1043 用例：1042 passed | 1 skipped，skip 项为缺 Python 绘图依赖时的明确提示）
 npm run test:watch  # watch 模式
 npm run test:coverage
 ```
@@ -181,6 +181,11 @@ pi-data-agent-extension/
 
 ## 版本历史
 
+- **v0.29**：网页端建项目（本地文件夹 / MySQL / SQLite 统一入口）+ 切换项目直接开新面板；`pida` 安装方式改为「本地目录安装 + 包装脚本」，避免 `npm install -g` 带出第二个 `pi`。
+- **v0.28**：连接数据库入口可见化、SQLite 文件连接与路径白名单授权、共享 DuckDB 扩展缓存。
+- **v0.27**：远程表在工作台可见（数据页 / AI 上下文 / 版本号动态化）。
+- **v0.26**：连接即建项目、项目清单治理。
+- **v0.25**：上下文注入重构（九段类型 / 检查器 / 常驻条）。
 - **v0.23**：工作台化（查询 Tab / 定时任务与告警管理面）、真实数据接入（多 Sheet/编码/多文件/zip·gz/JSON flatten）、Excel 多 Sheet 导出。
 
 各版本执行规范与交付评审见 `../specs/` 与本目录 `v0.*-REVIEW-REPORT.md` / `v0.*-DELIVERY-REPORT.md`；跨版本欠账统一收录在 `../specs/BACKLOG.md`。
