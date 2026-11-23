@@ -66,33 +66,29 @@ npm run build
 pi -e /path/to/pi-data-agent-extension/dist/index.js
 ```
 
-**面板直启（v0.19，推荐日常使用）**：
+**面板直启（推荐日常使用）**：
+
+`pida` 是 Pi 的扩展入口，**必须跑在 Pi 里**，所以先装扩展、再给短命令入口：
 
 ```bash
-# 不安装直接跑（注意带 -p 指定包名：npm 上已有同名包 pida）
-npx -p pi-data-agent-extension pida
+# 1) 把扩展装进 Pi（二选一）
+pi install npm:pi-data-agent-extension
+pi install /path/to/pi-data-agent-extension
 
-# 或全局安装后直接 pida
-npm install -g pi-data-agent-extension
-pida
+# 2) 让 pida 随手可敲（pi install 不会把 bin 放进 PATH）
+printf '#!/bin/sh\nexec "$HOME/.pi/agent/npm/node_modules/.bin/pida" "$@"\n' \
+  > ~/.local/bin/pida && chmod +x ~/.local/bin/pida
 ```
 
-在项目目录执行即可直接打开本地面板，不进入 TUI。常用参数 `pida --help`（`--port`、`--no-open`、`--session`、`--cwd`、`--model`）；`Ctrl+C` 退出时会关闭 DuckDB 连接并释放文件锁。TUI 里的 `/dashboard` 行为不变。
+之后在任意项目目录敲 `pida` 即可打开本地面板，不进入 TUI。常用参数 `pida --help`（`--port`、`--no-open`、`--session`、`--cwd`、`--model`）；`Ctrl+C` 退出时会关闭 DuckDB 连接并释放文件锁。TUI 里的 `/dashboard` 行为不变，`pi -e <本包>/dist/index.js` 也可以只在这一次会话里带扩展。
 
-> **别用 `npm install -g` 来拿 `pida`。** 本包的 `@earendil-works/pi-coding-agent` 在
-> v0.29.1 之前是普通 peer dependency，npm 7+ 会自动装一份，于是全局多出第二个 `pi`，
-> 还会覆盖你已经装好的那个。**v0.29.1 起改成 optional peer，npm 不再自动安装它**；
-> 万一你还是用 npm 装了，`pida` 会直接告诉你怎么装对，而不是抛模块找不到的堆栈。
+> **别用 `npm install -g pi-data-agent-extension` 或 `npx -p pi-data-agent-extension pida`。**
+> `pida` 依赖 Pi 运行时（`@earendil-works/pi-coding-agent`），而它被声明成 optional peer：
+> npm 不会替你装，于是 `pida` 起不来。早期版本里它是普通 peer，npm 会顺手装一份，
+> 结果是全局多出第二个 `pi` 并覆盖你已有的那个——两种情况都别走 npm 这条路。
+> 走 npm 装的话，`pida` 会直接打印正确装法再退出，不会抛模块找不到的堆栈。
 >
-> 只 `pi install` 的话，bin 会被链到 `~/.pi/agent/npm/node_modules/.bin/pida`
-> （不进 PATH）。想要随手能敲，加一个包装脚本即可：
->
-> ```bash
-> printf '#!/bin/sh\nexec "$HOME/.pi/agent/npm/node_modules/.bin/pida" "$@"\n' \
->   > ~/.local/bin/pida && chmod +x ~/.local/bin/pida
-> ```
->
-> 之后升级只有一条命令：`pi update`。一份 Pi、一份扩展。
+> 升级：`pi update`（一份 Pi、一份扩展）；本地目录安装则 `git pull && npm run build`。
 
 **网页端加项目（v0.29）**：面板左上角项目菜单里「＋ 连接数据库」可以填 MySQL / SQLite，
 「＋ 添加文件夹」把已有目录登记成项目；切换项目后在行内点「打开」，会为那个项目另起一个
