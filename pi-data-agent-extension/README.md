@@ -79,9 +79,10 @@ pida
 
 在项目目录执行即可直接打开本地面板，不进入 TUI。常用参数 `pida --help`（`--port`、`--no-open`、`--session`、`--cwd`、`--model`）；`Ctrl+C` 退出时会关闭 DuckDB 连接并释放文件锁。TUI 里的 `/dashboard` 行为不变。
 
-> **别用 `npm install -g` 来拿 `pida`。** 本包的 `@earendil-works/pi-coding-agent` 是
-> `peerDependencies: "*"`，npm 7+ 会自动装一份 peer，于是全局多出第二个 `pi`，
-> 还会覆盖你已经装好的那个。
+> **别用 `npm install -g` 来拿 `pida`。** 本包的 `@earendil-works/pi-coding-agent` 在
+> v0.29.1 之前是普通 peer dependency，npm 7+ 会自动装一份，于是全局多出第二个 `pi`，
+> 还会覆盖你已经装好的那个。**v0.29.1 起改成 optional peer，npm 不再自动安装它**；
+> 万一你还是用 npm 装了，`pida` 会直接告诉你怎么装对，而不是抛模块找不到的堆栈。
 >
 > 只 `pi install` 的话，bin 会被链到 `~/.pi/agent/npm/node_modules/.bin/pida`
 > （不进 PATH）。想要随手能敲，加一个包装脚本即可：

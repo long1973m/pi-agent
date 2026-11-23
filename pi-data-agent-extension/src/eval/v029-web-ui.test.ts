@@ -15,6 +15,9 @@ const staticDir = join(dirname(fileURLToPath(import.meta.url)), "..", "dashboard
 const appJs = readFileSync(join(staticDir, "app.js"), "utf-8");
 const indexHtml = readFileSync(join(staticDir, "index.html"), "utf-8");
 const css = readFileSync(join(staticDir, "style.css"), "utf-8");
+const pkg = JSON.parse(
+  readFileSync(join(staticDir, "..", "..", "..", "package.json"), "utf-8"),
+) as { version: string };
 
 describe("v0.29 本地文件夹项目入口", () => {
   it("建项目弹窗里有「本地文件夹」tab", () => {
@@ -93,7 +96,10 @@ describe("v0.29 面板回报自己的 projectId", () => {
   });
 
   it("index.html 的静态资源版本号已随本次改动更新", () => {
-    // 改了 app.js / style.css 却没 bump ?v= 会让用户拿到旧缓存
-    expect(indexHtml).toMatch(/app\.js\?v=0\.29\.0/);
+    // 改了 app.js / style.css 却没 bump ?v= 会让用户拿到旧缓存。
+    // 与 package.json 对账，避免每发一版就来改一次字面量。
+    const escaped = pkg.version.replace(/\./g, "\\.");
+    expect(indexHtml).toMatch(new RegExp(`app\\.js\\?v=${escaped}`));
+    expect(indexHtml).toMatch(new RegExp(`style\\.css\\?v=${escaped}`));
   });
 });
