@@ -1276,7 +1276,7 @@
     deadCount: 0,
     /** 项目菜单搜索词（纯前端过滤，不请求后端） */
     filter: "",
-    /** 打开项目弹窗的 tab（v0.26 P1-5 加入；P0 只有「回终端」说明） */
+    /** 打开项目弹窗的 tab（v0.26 P1-5 加入；v0.29 起 folder 也是常规入口） */
     createTab: "connect",
 
     async load() {
@@ -1360,6 +1360,9 @@
                 ${isSession ? '<span class="tag status-user-confirmed">对话中</span>' : ""}
               </span>
             </button>
+            ${isSession ? "" : `<button class="project-menu-open" title="在这个项目里打开面板（可继续对话）"
+                     aria-label="在项目 ${escapeHtml(p.name)} 里打开"
+                     onclick="event.stopPropagation(); ProjectsModule.openInProject('${p.id}', this)">打开</button>`}
             ${p.isActive ? "" : `<button class="project-menu-remove" title="从列表移除（不删数据）"
                      aria-label="移除项目 ${escapeHtml(p.name)}"
                      onclick="event.stopPropagation(); ProjectsModule.removeFromRow(this, '${p.id}')">移除</button>`}
@@ -1403,7 +1406,7 @@
       el.hidden = false;
       el.innerHTML = `
         <strong>正在浏览「${escapeHtml(cur.name)}」</strong>
-        <span>对话仍在「${escapeHtml(session.name)}」。切回终端进入该项目，才能在对话里继续分析它。</span>
+        <span>对话仍在「${escapeHtml(session.name)}」。要在这个项目里继续对话，点项目菜单里的「打开」，会为它另起一个面板。</span>
       `;
     },
 
@@ -1551,6 +1554,46 @@
      *
      * 密码红线：不放 localStorage / sessionStorage / URL；提交失败后清空密码框。
      */
+    /**
+     * v0.29：在另一个项目里打开面板。
+     *
+     * 面板的对话绑定在启动时的项目上，「切换浏览」只换得到数据、换不到对话。
+     * 所以这里请服务端为该项目起一个独立面板进程（先放掉它持有的 DuckDB 句柄），
+     * 拿到地址后直接跳过去。等它起来可能要十几秒（要加载扩展 + 打开 DuckDB）。
+     *
+     * 放在 openCreateDialog 之前（而不是错误渲染函数附近）：`connection-form-ui`
+     * 的静态检查把 openCreateDialog ~ openRegisterHint 之间当作「表单块」，
+     * 这块里不该出现 location 赋值。
+     */
+    async openInProject(projectId, btn) {
+      const p = this.projects.find((x) => x.id === projectId);
+      this.closeMenu();
+      if (!p) return;
+
+      if (btn) { btn.disabled = true; btn.textContent = "启动中…"; }
+      showToast(`正在「${p.name}」里启动面板，首次启动需要十几秒…`, "info");
+
+      try {
+        const res = await api.fetch(`/projects/${encodeURIComponent(projectId)}/launch`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        const url = res.data?.url;
+        if (!url) throw new Error("服务端没有返回地址");
+        window.location.href = url;
+      } catch (err) {
+        if (btn) { btn.disabled = false; btn.textContent = "打开"; }
+        showToast(err.message || "打开项目失败", "error");
+        // 失败原因往往需要用户看到完整命令，直接摊在弹窗里
+        showConfirm(err.message || "打开项目失败", {
+          title: "无法在这个项目里打开面板",
+          confirmText: "知道了",
+          cancelText: "",
+          detail: "可以在终端里手动执行：pida --cwd \"" + (p.cwd || "") + "\"",
+        });
+      }
+    },
+
     openCreateDialog(initialTab = "connect") {
       this.closeMenu();
       if (document.querySelector(".modal-overlay.project-create-overlay")) return; // 防重复打开
@@ -1562,6 +1605,7 @@
           <div class="modal-header"><h3>连接数据库</h3></div>
           <div class="project-create-tabs">
             <button type="button" class="project-create-tab active" data-tab="connect">连接数据库</button>
+            <button type="button" class="project-create-tab" data-tab="folder">本地文件夹</button>
             <button type="button" class="project-create-tab" data-tab="empty">新建空项目</button>
           </div>
           <form class="project-create-form" data-pane="connect" autocomplete="off">
@@ -1618,6 +1662,23 @@
               <button type="submit" class="btn btn-sm btn-primary" data-action="submit">连接并建项目</button>
             </div>
           </form>
+          <div class="project-create-empty" data-pane="folder" hidden>
+            <div class="modal-body">
+              <p>把一个已有的文件夹登记成项目。文件夹里的 CSV / Excel / Parquet 都能直接用，数据留在原地不动。</p>
+              <form class="project-folder-form" autocomplete="off">
+                <label class="field"><span>项目名称 <em>必填</em></span>
+                  <input class="modal-input" name="name" type="text" placeholder="例如：2026 年度报销分析" required></label>
+                <label class="field"><span>文件夹路径 <em>必填</em></span>
+                  <input class="modal-input" name="folderPath" type="text" placeholder="/Users/xxx/我的数据"></label>
+                <p class="project-create-hint">会在该文件夹下建一个 <code>.pi-data-agent</code> 目录存放分析产物，不会改动或删除你原有的文件。</p>
+                <div class="project-create-error" hidden></div>
+                <div class="modal-footer">
+                  <button type="button" class="btn btn-sm" data-action="cancel">取消</button>
+                  <button type="submit" class="btn btn-sm btn-primary" data-folder-submit>添加项目</button>
+                </div>
+              </form>
+            </div>
+          </div>
           <div class="project-create-empty" data-pane="empty" hidden>
             <div class="modal-body">
               <p>新建空项目需要先准备一个目录，然后在终端里操作：</p>
@@ -1731,6 +1792,73 @@ pi
         overlay.querySelector(`.project-create-tab[data-tab="${initialTab}"]`)?.click();
       }
 
+      // ---- v0.29：本地文件夹项目 -------------------------------------------
+      const folderForm = overlay.querySelector(".project-folder-form");
+      if (folderForm) {
+        const folderErr = folderForm.querySelector(".project-create-error");
+        const folderSubmit = folderForm.querySelector("[data-folder-submit]");
+
+        /** 真正提交一次；成功/失败都交给调用方处理 */
+        const postFolder = async (payload) => {
+          const res = await api.fetch("/connections", { method: "POST", body: JSON.stringify(payload) });
+          const d = res.data || {};
+          closeOverlay();
+          await this.load();
+          if (d.project?.id) await this.select(d.project.id);
+          showToast(`已添加项目「${payload.name}」`, "success");
+          for (const w of d.warnings || []) showToast(w, "info");
+        };
+
+        folderForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          if (folderSubmit.disabled) return;
+          folderErr.hidden = true;
+          folderErr.textContent = "";
+
+          const fd = new FormData(folderForm);
+          const body = {
+            name: String(fd.get("name") || "").trim(),
+            folderPath: String(fd.get("folderPath") || "").trim(),
+            dialect: "folder",
+          };
+
+          folderSubmit.disabled = true;
+          const originalText = folderSubmit.textContent;
+          folderSubmit.textContent = "添加中…";
+
+          try {
+            await postFolder(body);
+          } catch (err) {
+            // 与 SQLite 同一条出路：用户亲手填的路径 = 一次显式同意
+            if (err.code === "PATH_NOT_ALLOWED") {
+              const rejected = err.data?.error?.details?.folderPath || body.folderPath;
+              this.renderAllowFolderPrompt(folderErr, rejected, async () => {
+                folderSubmit.disabled = true;
+                folderSubmit.textContent = "授权中…";
+                try {
+                  await api.fetch("/connections/folder/allow-path", {
+                    method: "POST",
+                    body: JSON.stringify({ folderPath: rejected }),
+                  });
+                  folderSubmit.textContent = "添加中…";
+                  await postFolder(body);
+                } catch (allowErr) {
+                  this.renderCreateError(folderErr, allowErr);
+                  folderSubmit.disabled = false;
+                  folderSubmit.textContent = originalText;
+                }
+              });
+              folderSubmit.disabled = false;
+              folderSubmit.textContent = originalText;
+              return;
+            }
+            this.renderCreateError(folderErr, err);
+            folderSubmit.disabled = false;
+            folderSubmit.textContent = originalText;
+          }
+        });
+      }
+
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
         if (submitBtn.disabled) return; // 防重复提交
@@ -1842,6 +1970,15 @@ pi
           ? `当前白名单：${errData.allowedPaths.join("、")}`
           : "当前白名单为空（拒绝一切本地文件）";
         text = `该文件不在允许访问的目录内。把文件放到白名单目录下，或修改配置的 allowedPaths。${allow}`;
+      } else if (code === "FOLDER_NOT_FOUND") {
+        const p = errData.folderPath ? `\n找不到：${errData.folderPath}` : "";
+        text = `文件夹不存在，请检查路径是否正确。${p}`;
+      } else if (code === "PROJECT_DIR_MISSING") {
+        text = `项目目录已不存在，无法打开：${errData.cwd || ""}。可以从列表移除这条记录。`;
+      } else if (code === "LAUNCH_TIMEOUT") {
+        text = `面板启动超时。${err.message}`;
+      } else if (code === "LAUNCH_FAILED") {
+        text = `面板启动失败。${err.message}`;
       } else if (code === "PROVISION_FAILED" && errData.residualPath) {
         text = `${err.message}\n残留目录：${errData.residualPath}`;
       }
@@ -1882,23 +2019,56 @@ pi
       box.appendChild(btn);
     },
 
+    /**
+     * v0.29：「本地文件夹」被白名单拒绝时的出路。
+     *
+     * 与文件版的关键区别：目录条目在 isPathAllowed 里代表「该目录及其子目录」，
+     * 授权面比单文件大得多，所以文案必须说清这一点，不能照抄文件版的措辞。
+     */
+    renderAllowFolderPrompt(box, folderPath, onAllow) {
+      box.textContent = "";
+      box.hidden = false;
+
+      const p = document.createElement("p");
+      p.className = "project-create-error-text";
+      p.textContent = `该文件夹不在允许访问的范围内：${folderPath || "（未提供路径）"}`;
+      box.appendChild(p);
+
+      const note = document.createElement("p");
+      note.className = "project-create-hint";
+      note.textContent =
+        "允许后，这个文件夹及其子目录会对所有项目开放读权限（仅读，不改动文件）。";
+      box.appendChild(note);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm btn-primary";
+      btn.textContent = "允许访问此文件夹并重试";
+      btn.addEventListener("click", () => {
+        btn.disabled = true;
+        btn.textContent = "授权中…";
+        onAllow();
+      });
+      box.appendChild(btn);
+    },
+
     openRegisterHint() {
       this.closeMenu();
       showConfirm(
-        "新建项目需要先准备项目目录，然后在终端里操作。",
+        "可以在这里直接添加项目，不必回终端。",
         {
           title: "如何新建项目",
-          confirmText: "复制命令",
+          confirmText: "打开表单",
           cancelText: "关闭",
           detail: [
-            "1. 新建目录并进入：mkdir -p ~/work/my-project && cd ~/work/my-project",
-            "2. 启动 pi 并加载本扩展，在该目录下说「连接 MySQL …」或「加载 data.csv」",
-            "3. 执行 /dashboard，该项目会自动出现在左侧项目列表",
+            "「连接数据库」：填 MySQL 信息或选一个 SQLite 文件，连上即建项目。",
+            "「本地文件夹」：把一个已有文件夹登记成项目，里面的 CSV / Excel 直接用。",
+            "「新建空项目」：先在终端建目录，再启动面板。",
             "",
-            "项目 = 一个数据源。一个 MySQL 库、一个 SQLite 文件、或一批本地文件表各成一个项目。",
+            "项目 = 一个数据源。一个 MySQL 库、一个 SQLite 文件、或一个数据文件夹各成一个项目。",
           ].join("\n"),
         }
-      ).then((ok) => { if (ok) copyToClipboard("mkdir -p ~/work/my-project && cd ~/work/my-project && pi"); });
+      ).then((ok) => { if (ok) this.openCreateDialog("folder"); });
     },
 
     /** 显示 engine 降级横幅（PROJECT_ENGINE_UNAVAILABLE 时由 api 层调用） */

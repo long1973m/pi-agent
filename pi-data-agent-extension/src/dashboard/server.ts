@@ -209,7 +209,7 @@ export async function createDashboardServer(
   app.use(createSqlRunnerRouter(deps));
 
   // ======== API 路由 ========
-  app.use(createHealthRouter(writeToken));
+  app.use(createHealthRouter(writeToken, activeProjectId));
   // v0.12 M-8: 连接视图（活跃远程连接 + 白名单，只读无需写令牌）
   app.use(createConnectionsRouter(deps.cwd));
   // v0.17: 概览聚合（首页一次拉齐全项目状态） + 定时任务只读清单

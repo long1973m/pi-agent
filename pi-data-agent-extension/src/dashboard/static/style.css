@@ -3252,6 +3252,31 @@ body {
   .project-menu-remove { opacity: 1; }
 }
 
+/* v0.29：在别的项目里打开面板（换项目继续对话的唯一入口） */
+.project-menu-open {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: none;
+  background: none;
+  color: var(--accent, #7c9cf5);
+  font-size: 11px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+
+.project-menu-row:hover .project-menu-open,
+.project-menu-open:focus-visible { opacity: 1; }
+
+.project-menu-open:disabled { cursor: default; color: var(--text-low); }
+
+@media (hover: none) {
+  .project-menu-open { opacity: 1; }
+}
+
 .project-prune-btn { color: var(--warning); }
 
 /* v0.28：侧栏常驻「连接数据库」入口（对话项目菜单之外的第二个发现路径） */
@@ -3397,6 +3422,19 @@ body {
   bottom: 0;
   background: var(--surface-1);
 }
+
+/* v0.29：本地文件夹表单——外壳复用 .modal-body 的内边距，这里只补字段排版 */
+.project-folder-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.project-folder-form .field { display: flex; flex-direction: column; gap: 4px; }
+.project-folder-form .field > span { font-size: 12px; color: var(--text-mid); }
+.project-folder-form .field > span em { font-style: normal; color: var(--danger, #e5484d); }
+.project-folder-form .field .modal-input { margin-top: 0; }
 
 /* 浏览项目 ≠ 对话项目：常驻提示 */
 .project-mismatch {

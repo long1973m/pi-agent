@@ -29,6 +29,7 @@ import type { ProjectScope } from "../services/project-scope.js";
 import {
   ProvisionError,
   mergeAllowedPath,
+  provisionFolderProject,
   provisionMysqlProject,
   provisionSqliteProject,
   readAllowedPathsFromConfig,
@@ -112,9 +113,13 @@ function pickSqliteProvisionInput(body: unknown): ProvisionSqliteInput {
 }
 
 /** 表单里的方言（缺省 mysql，与 v0.26 老客户端兼容） */
-function dialectOf(body: unknown): "mysql" | "sqlite" {
+/** v0.29：按 dialect 分发；folder 是本地文件夹项目，其余非 sqlite 一律走 MySQL */
+function dialectOf(body: unknown): "mysql" | "sqlite" | "folder" {
   const raw = (body as Record<string, unknown> | null)?.dialect;
-  return typeof raw === "string" && raw.trim().toLowerCase() === "sqlite" ? "sqlite" : "mysql";
+  const v = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (v === "sqlite") return "sqlite";
+  if (v === "folder") return "folder";
+  return "mysql";
 }
 
 /** ProvisionError → HTTP 状态码 */
@@ -123,6 +128,7 @@ const STATUS_BY_CODE: Record<string, number> = {
   HOST_NOT_ALLOWED: 403,
   PATH_NOT_ALLOWED: 403,
   SQLITE_FILE_NOT_FOUND: 404,
+  FOLDER_NOT_FOUND: 404,
   CONNECT_FAILED: 502,
   EXTENSION_UNAVAILABLE: 503,
   PROVISION_FAILED: 500,
@@ -152,6 +158,8 @@ export function createConnectionProvisionRouter(deps: {
   allowedPaths?: ProvisionDeps["allowedPaths"];
   /** 测试注入点；缺省调用真实 provisionSqliteProject */
   provisionSqlite?: typeof provisionSqliteProject;
+  /** v0.29：测试注入点；缺省调用真实 provisionFolderProject */
+  provisionFolder?: typeof provisionFolderProject;
 }): Router {
   const router = Router();
   const provisionSqlite = deps.provisionSqlite ?? provisionSqliteProject;
@@ -236,6 +244,69 @@ export function createConnectionProvisionRouter(deps: {
     }
   });
 
+  /**
+   * v0.29：把用户手填的**文件夹**加进全局白名单（「添加本地文件夹项目」用）。
+   *
+   * 和 SQLite 那条同源同规则：只接受已存在的真实路径，用户亲手填了就是显式同意。
+   * 区别是这里收的是目录——目录条目在 isPathAllowed 里代表「该目录及其子目录」，
+   * 授权面比文件大，所以前端的文案必须写清「整台机器共享」。
+   */
+  router.post("/api/connections/folder/allow-path", (req: Request, res: Response) => {
+    const raw = (req.body as Record<string, unknown> | null | undefined)?.folderPath;
+    const folderPath = typeof raw === "string" ? raw.trim() : "";
+    if (!folderPath) {
+      res.status(400).json({
+        error: { code: "INVALID_CONNECTION_INPUT", message: "缺少必填字段：folderPath" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    const absolute = resolve(folderPath);
+    let isRealDirectory = false;
+    try {
+      const st = lstatSync(absolute);
+      isRealDirectory = st.isDirectory() || (st.isSymbolicLink() && statSync(absolute).isDirectory());
+    } catch {
+      res.status(404).json({
+        error: {
+          code: "FOLDER_NOT_FOUND",
+          message: `目录不存在：${absolute}`,
+          details: { folderPath: absolute },
+        },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+    if (!isRealDirectory) {
+      res.status(400).json({
+        error: {
+          code: "INVALID_CONNECTION_INPUT",
+          message: `不是一个文件夹：${absolute}`,
+          details: { folderPath: absolute },
+        },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    try {
+      const result = mergeAllowedPath(join(deps.globalConfigDir, "config.json"), absolute);
+      res.json({
+        data: { folderPath: absolute, added: result.added, allowedPathsCount: result.count },
+        meta: { requestId: randomUUID() },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: {
+          code: "PROVISION_FAILED",
+          message: sanitizeMessage(err instanceof Error ? err.message : "写入白名单失败"),
+        },
+        meta: { requestId: randomUUID() },
+      });
+    }
+  });
+
   router.post("/api/connections", async (req: Request, res: Response) => {
     const dialect = dialectOf(req.body);
     const input = pickProvisionInput(req.body);
@@ -255,6 +326,22 @@ export function createConnectionProvisionRouter(deps: {
                 ...readAllowedPathsFromConfig(join(deps.globalConfigDir, "config.json")),
               ],
             })
+          : dialect === "folder"
+          ? await (deps.provisionFolder ?? provisionFolderProject)(
+              {
+                name: String((req.body as Record<string, unknown>)?.name ?? ""),
+                folderPath: String((req.body as Record<string, unknown>)?.folderPath ?? ""),
+              },
+              {
+                globalConfigDir: deps.globalConfigDir,
+                createEngine: deps.createEngine,
+                // 同 SQLite：每次重读全局白名单，folder/allow-path 授权立即可用
+                allowedPaths: [
+                  ...(deps.allowedPaths ?? []),
+                  ...readAllowedPathsFromConfig(join(deps.globalConfigDir, "config.json")),
+                ],
+              },
+            )
           : await provisionMysqlProject(input, {
               globalConfigDir: deps.globalConfigDir,
               attach: deps.attach,

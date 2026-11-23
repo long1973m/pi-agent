@@ -28,7 +28,7 @@ function readExtensionVersion(): string {
 
 const EXTENSION_VERSION = readExtensionVersion();
 
-export function createHealthRouter(writeToken: string): Router {
+export function createHealthRouter(writeToken: string, projectId = ""): Router {
   const router = Router();
 
   /** 健康检查 */
@@ -49,6 +49,9 @@ export function createHealthRouter(writeToken: string): Router {
         writeToken, // 前端需要此 token 来发送写请求
         theme: "catppuccin-mocha",
         version: EXTENSION_VERSION,
+        // v0.29：本面板绑定的项目。启动器靠它对账，避免把「端口上随便一个面板」
+        // 误认成目标项目的面板（端口可能被别的实例抢先占用）。
+        projectId,
       },
       meta: { requestId: randomUUID() },
     });

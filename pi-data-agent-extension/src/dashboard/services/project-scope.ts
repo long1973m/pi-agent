@@ -242,6 +242,32 @@ export class ProjectEnginePool {
     return null;
   }
 
+  /**
+   * 主动关闭某个项目的 engine（v0.29）。
+   *
+   * 用途：要在另一个进程里为该项目起面板时，必须先把本进程的 DuckDB 句柄放掉，
+   * 否则新进程会撞上「DuckDB 单写者锁」。
+   *
+   * 有在途请求时不动它——那些请求结束后 release() 会自然关闭。
+   */
+  async closeProject(projectId: string): Promise<void> {
+    if (this.current?.projectId === projectId) {
+      await this.closeCurrentAsync();
+      return;
+    }
+    for (const entry of [...this.retired]) {
+      if (entry.projectId !== projectId) continue;
+      if (entry.inUse > 0) return;
+      this.retired.delete(entry);
+      clearTimeout(entry.timer);
+      try {
+        await entry.engine.close();
+      } catch (err) {
+        logger.warn(`关闭项目 engine 失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
   /** 关闭当前池内 engine（幂等） */
   closeCurrent(): void {
     void this.closeCurrentAsync();

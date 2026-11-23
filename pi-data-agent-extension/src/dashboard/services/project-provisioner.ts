@@ -96,6 +96,13 @@ export interface ProvisionSqliteInput {
   dialect?: string;
 }
 
+/** 本地文件夹表单字段（v0.29） */
+export interface ProvisionFolderInput {
+  name: string;
+  /** 已有文件夹路径（绝对 / 相对均可；相对路径按进程 cwd 解析） */
+  folderPath: string;
+}
+
 export type ProvisionErrorCode =
   | "INVALID_CONNECTION_INPUT"
   | "HOST_NOT_ALLOWED"
@@ -105,7 +112,9 @@ export type ProvisionErrorCode =
   /** v0.28：SQLite 文件路径不在 allowedPaths 内 */
   | "PATH_NOT_ALLOWED"
   /** v0.28：SQLite 文件不存在 */
-  | "SQLITE_FILE_NOT_FOUND";
+  | "SQLITE_FILE_NOT_FOUND"
+  /** v0.29：文件夹项目要登记的目录不存在 */
+  | "FOLDER_NOT_FOUND";
 
 /** 供给失败：路由按 code 映射状态码 */
 export class ProvisionError extends Error {
@@ -574,6 +583,140 @@ export async function provisionSqliteProject(
   }
 }
 
+/**
+ * v0.29 — 把一个**已有文件夹**登记成项目。
+ *
+ * 和 mysql / sqlite 供给器的根本区别：项目目录就是这个文件夹本身
+ * （沿用「一个项目 = <cwd>/.pi-data-agent/」的约定），不在 projectsRoot 下造 slug。
+ * 由此带来两条硬规则：
+ *
+ * 1. **回滚绝不能删 projectCwd**——那删的是用户自己的文件。只删本次新建的
+ *    `.pi-data-agent` 目录。
+ * 2. **文件夹已经是别的类型项目时，保留原 kind / source**。否则把一个 SQLite
+ *    项目「重新登记」成 local，连接信息就丢了。
+ *
+ * 不写 config.json：loadConfig 的默认 allowedPaths 就是 [cwd]，而这里 cwd 正是
+ * 项目目录，默认值已经覆盖。写反而会覆盖默认（v0.28 踩过一次）。
+ */
+export async function provisionFolderProject(
+  input: ProvisionFolderInput,
+  deps: ProvisionDeps,
+): Promise<ProvisionResult> {
+  const warnings: string[] = [];
+
+  // ---- 1. 输入校验 -------------------------------------------------------
+  const name = (input.name ?? "").trim();
+  const folderPath = (input.folderPath ?? "").trim();
+  const missing: string[] = [];
+  if (!name) missing.push("name");
+  if (!folderPath) missing.push("folderPath");
+  if (missing.length > 0) {
+    throw new ProvisionError("INVALID_CONNECTION_INPUT", `缺少必填字段：${missing.join(", ")}`, { missing });
+  }
+
+  const projectCwd = resolve(folderPath);
+
+  // ---- 2. 路径白名单（先于存在性检查：不给「本机有哪些目录」做探针）------
+  const allowedPaths = deps.allowedPaths ?? [];
+  if (!isPathAllowed(projectCwd, allowedPaths)) {
+    throw new ProvisionError("PATH_NOT_ALLOWED", `目录不在白名单内：${projectCwd}`, {
+      folderPath: projectCwd,
+      allowedPaths,
+    });
+  }
+
+  if (!existsSync(projectCwd)) {
+    throw new ProvisionError("FOLDER_NOT_FOUND", `目录不存在：${projectCwd}`, { folderPath: projectCwd });
+  }
+  let isDirectory = false;
+  try {
+    isDirectory = statSync(projectCwd).isDirectory();
+  } catch {
+    isDirectory = false;
+  }
+  if (!isDirectory) {
+    throw new ProvisionError(
+      "INVALID_CONNECTION_INPUT",
+      `不是一个文件夹：${projectCwd}（如果要连 SQLite 文件，请用「SQLite 文件」类型）`,
+      { folderPath: projectCwd },
+    );
+  }
+  // 根目录登记成项目意味着往 "/" 里写 .pi-data-agent，没有任何合理场景
+  if (dirname(projectCwd) === projectCwd) {
+    throw new ProvisionError("INVALID_CONNECTION_INPUT", "不能把文件系统根目录登记为项目", {
+      folderPath: projectCwd,
+    });
+  }
+
+  const projectDir = join(projectCwd, ".pi-data-agent");
+  const dbPath = join(projectDir, "session.duckdb");
+
+  // 已有连接配置就沿用：文件夹可能是之前从 MySQL / SQLite 建出来的项目
+  const existing = new ConnectionConfigStore(projectDir).read();
+  // 「已经是项目」有两个信号：库文件在，或连接配置在（后者更早，且不依赖本次 init）
+  const alreadyProject = existsSync(dbPath) || existing !== null;
+  let createdDir = false;
+  let engine: DuckDBEngine | null = null;
+
+  try {
+    // ---- 3. 目录 ---------------------------------------------------------
+    createdDir = !existsSync(projectDir);
+    mkdirSync(projectDir, { recursive: true });
+
+    // ---- 4. engine（建出空的 session.duckdb，项目才可被面板打开）---------
+    // 面板的引擎池拒绝打开没有 session.duckdb 的项目（见 project-scope.ts），
+    // 所以这一步不是可有可无的「预热」，而是让项目可用的必要条件。
+    engine = deps.createEngine
+      ? deps.createEngine(dbPath)
+      : new DuckDBEngine({
+          dbPath,
+          previewLimit: 100,
+          outputDir: join(projectDir, "output"),
+        });
+    await engine.init();
+    await engine.close();
+    engine = null;
+
+    // ---- 5. 注册表 -------------------------------------------------------
+    const registry = new ProjectRegistry(deps.globalConfigDir);
+    const project = registry.upsert({
+      projectDir,
+      cwd: projectCwd,
+      name,
+      kind: existing?.kind ?? "local",
+      source: existing?.source,
+    });
+
+    if (alreadyProject) {
+      warnings.push(
+        existing
+          ? `该文件夹已经是 ${existing.kind} 项目，已重新登记并保留原数据源`
+          : "该文件夹已经是项目，已重新登记",
+      );
+    }
+
+    return { project, endpoint: projectCwd, alias: "", tables: [], warnings };
+  } catch (err) {
+    if (engine) {
+      await engine.close().catch((closeErr) => {
+        logger.warn(`回滚时关闭 engine 失败: ${closeErr instanceof Error ? closeErr.message : String(closeErr)}`);
+      });
+      engine = null;
+    }
+    const residual = rollbackFolderProject({ projectDir, createdDir });
+    if (residual) {
+      throw new ProvisionError(
+        "PROVISION_FAILED",
+        `登记项目失败，且回滚未完成，请手动删除：${residual}`,
+        { residualPath: residual, cause: errMessage(err) },
+      );
+    }
+    throw err;
+  } finally {
+    if (engine) await engine.close().catch(() => undefined);
+  }
+}
+
 /** SQLite 文件头（前 16 字节固定为 "SQLite format 3\0"） */
 const SQLITE_MAGIC = "SQLite format 3\u0000";
 
@@ -794,6 +937,26 @@ function rollback(input: { projectCwd: string; projectDir: string; createdDir: b
   } catch (err) {
     logger.warn(`回滚失败，残留 ${projectCwd}: ${errMessage(err)}`);
     return projectCwd;
+  }
+}
+
+/**
+ * 回滚文件夹项目的登记。
+ *
+ * **绝不删 projectCwd**：那里是用户自己的文件。只删本次新建的 `.pi-data-agent`。
+ * 目录原本就存在时什么都不做——里面可能已经有诊断数据。
+ *
+ * @returns 残留路径（回滚失败时非空）
+ */
+function rollbackFolderProject(input: { projectDir: string; createdDir: boolean }): string | null {
+  const { projectDir, createdDir } = input;
+  if (!createdDir) return null;
+  try {
+    rmSync(projectDir, { recursive: true, force: true });
+    return null;
+  } catch (err) {
+    logger.warn(`回滚失败，残留 ${projectDir}: ${errMessage(err)}`);
+    return projectDir;
   }
 }
 

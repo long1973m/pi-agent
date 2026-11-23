@@ -23,6 +23,7 @@ import type { ProjectEnginePool } from "../services/project-scope.js";
 import { withProjectEngine } from "../services/project-scope.js";
 import { sanitizeMessage } from "../middleware/error-handler.js";
 import { isPathAllowed } from "../services/path-allowlist.js";
+import { ProjectLaunchError, launchProjectDashboard } from "../services/project-launcher.js";
 import type { DuckDBEngine } from "../../engine/duckdb.js";
 import { DASHBOARD_QUERY_TIMEOUT_MS } from "../config.js";
 
@@ -40,6 +41,8 @@ export interface ProjectRouterDeps {
   activeProjectId: string;
   /** 允许注册的路径白名单（与 config.allowedPaths 同源） */
   allowedPaths: string[];
+  /** v0.29：测试注入点；缺省调用真实 launchProjectDashboard */
+  launchProject?: typeof launchProjectDashboard;
 }
 
 /** 结构树节点 */
@@ -328,6 +331,60 @@ export function createProjectsRouter(deps: ProjectRouterDeps): Router {
     } catch (err) {
       res.status(500).json({
         error: { code: "PROJECT_PRUNE_ERROR", message: errMsg(err, "清理失效项目失败") },
+        meta: { requestId: randomUUID() },
+      });
+    }
+  });
+
+  /**
+   * v0.29：在指定项目里打开面板（写令牌）。
+   *
+   * 面板的对话绑定在启动时的项目上，切浏览项目跨不过去，所以这里为该注册项目
+   * 起一个独立的面板进程，返回地址由前端跳转。
+   *
+   * 两条前置条件必须按顺序做，否则新进程会启动失败：
+   * 1. 目录还在（注册表可能有死条目）
+   * 2. 先放掉本进程持有该项目的 DuckDB 句柄——DuckDB 是单写者
+   *
+   * 路径只取自注册表；请求体里没有、也不会接受任何路径。
+   */
+  router.post("/api/projects/:id/launch", writeTokenGuard, async (req: Request, res: Response) => {
+    const id = String(req.params.id ?? "");
+    const project = registry.get(id);
+    if (!project) {
+      res.status(404).json({
+        error: { code: "PROJECT_NOT_FOUND", message: "项目不存在" },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+    if (!existsSync(project.cwd)) {
+      res.status(409).json({
+        error: {
+          code: "PROJECT_DIR_MISSING",
+          message: `项目目录已不存在：${project.cwd}`,
+          details: { cwd: project.cwd },
+        },
+        meta: { requestId: randomUUID() },
+      });
+      return;
+    }
+
+    try {
+      // 必须等关闭完成：新进程抢锁时若旧句柄还在，会直接失败
+      await pool.closeProject(project.id);
+      const launched = await (deps.launchProject ?? launchProjectDashboard)(project);
+      res.json({ data: launched, meta: { requestId: randomUUID() } });
+    } catch (err) {
+      if (err instanceof ProjectLaunchError) {
+        res.status(503).json({
+          error: { code: err.code, message: err.message },
+          meta: { requestId: randomUUID() },
+        });
+        return;
+      }
+      res.status(500).json({
+        error: { code: "PROJECT_LAUNCH_ERROR", message: errMsg(err, "启动项目面板失败") },
         meta: { requestId: randomUUID() },
       });
     }
