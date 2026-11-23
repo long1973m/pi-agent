@@ -79,6 +79,24 @@ pida
 
 在项目目录执行即可直接打开本地面板，不进入 TUI。常用参数 `pida --help`（`--port`、`--no-open`、`--session`、`--cwd`、`--model`）；`Ctrl+C` 退出时会关闭 DuckDB 连接并释放文件锁。TUI 里的 `/dashboard` 行为不变。
 
+> **别用 `npm install -g` 来拿 `pida`。** 本包的 `@earendil-works/pi-coding-agent` 是
+> `peerDependencies: "*"`，npm 7+ 会自动装一份 peer，于是全局多出第二个 `pi`，
+> 还会覆盖你已经装好的那个。
+>
+> 只 `pi install` 的话，bin 会被链到 `~/.pi/agent/npm/node_modules/.bin/pida`
+> （不进 PATH）。想要随手能敲，加一个包装脚本即可：
+>
+> ```bash
+> printf '#!/bin/sh\nexec "$HOME/.pi/agent/npm/node_modules/.bin/pida" "$@"\n' \
+>   > ~/.local/bin/pida && chmod +x ~/.local/bin/pida
+> ```
+>
+> 之后升级只有一条命令：`pi update`。一份 Pi、一份扩展。
+
+**网页端加项目（v0.29）**：面板左上角项目菜单里「＋ 连接数据库」可以填 MySQL / SQLite，
+「＋ 添加文件夹」把已有目录登记成项目；切换项目后在行内点「打开」，会为那个项目另起一个
+面板（对话跟着项目走，切浏览只换数据不换对话）。
+
 Python 绘图依赖见 `requirements.txt`（matplotlib / pandas / seaborn / numpy / scipy），安装：`pip install -r requirements.txt`。测试继承调用方 PATH，不再注入个人虚拟环境；缺依赖时相关用例会明确 skip 并打印安装命令（不再伪装成测试失败）。历史依赖版本矩阵冲突仍见 `../specs/BACKLOG.md`，本次未验证全新安装。
 
 ## 测试
