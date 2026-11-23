@@ -27,3 +27,8 @@ vitest.config.ts.timestamp-*.mjs
 
 # benchmark 原始数据集（公开可下载，体积大；校验哈希见各 gold.json meta.sha256）
 benchmarks/*/data/
+
+# 内部执行规范与交接文档（含真实库名/验收细节，不入公开仓库）
+# 文件仍在本地磁盘，只是不跟踪。需要查阅时直接看文件即可。
+specs/*-EXECUTION_SPEC.md
+specs/*-HANDOFF.md
