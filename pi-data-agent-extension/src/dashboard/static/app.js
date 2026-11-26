@@ -5632,6 +5632,20 @@ pi
   }
 
   /**
+   * v0.31 AC-3：渲染答案卡。
+   * 实现在 answer-card.js（可单测），这里只转发；缺失时静默降级为空串。
+   */
+  function renderAnswerCards(cards, options) {
+    if (!Array.isArray(cards) || cards.length === 0) return "";
+    if (!window.AnswerCardView) return "";
+    try {
+      return window.AnswerCardView.renderAll(cards, options);
+    } catch {
+      return "";
+    }
+  }
+
+  /**
    * 受限 Markdown：实现在 markdown.js（可单测的安全边界），这里只做转发。
    * 任何模型提供的 HTML 都会先转义，只放开受限语法。
    */
@@ -5951,9 +5965,12 @@ pi
           ? `<details class="chat-thinking"><summary>思考过程</summary><div class="chat-thinking-body">${escapeHtml(item.thinking)}</div></details>`
           : "";
         const error = item.error ? `<div class="chat-error">${escapeHtml(item.error)}</div>` : "";
+        // v0.31 AC-3：卡片由后端构造，这里只渲染；正文说什么是模型的事
+        const cards = renderAnswerCards(item.cards);
         return `<div class="chat-msg chat-msg-assistant" data-id="${id}">
           ${thinking}
           <div class="chat-bubble md">${renderMarkdownSafe(item.text || "")}${item.streaming ? '<span class="chat-cursor"></span>' : ""}</div>
+          ${cards}
           ${error}
           <span class="chat-msg-time">${chatTime(item.at)}</span>
         </div>`;
@@ -5976,13 +5993,15 @@ pi
             : "";
         }).join("");
         const imagesBlock = toolImages ? `<div class="chat-thumbs">${toolImages}</div>` : "";
+        // v0.31 AC-3：工具条目自己也带卡（折叠在详情里，不抢正文）
+        const toolCard = renderAnswerCards(tool.card ? [tool.card] : null);
         return `<div class="chat-msg chat-msg-tool" data-id="${id}">
           <details class="chat-tool">
             <summary>
               <span class="chat-tool-name">${escapeHtml(tool.name || "工具")}</span>
               <span class="chat-tool-status ${statusClass}">${status}</span>
             </summary>
-            ${args}${result}${imagesBlock}
+            ${args}${result}${imagesBlock}${toolCard}
           </details>
         </div>`;
       }

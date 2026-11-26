@@ -4969,3 +4969,154 @@ body.drawer-open .sidebar { overflow: hidden; }
   .context-section-meta { margin-left: 0; flex-basis: 100%; }
   .context-strip-link { display: none; }
 }
+
+/* ========================================================================
+ * v0.31 AC-3 — 答案卡
+ *
+ * 卡片由后端代码构造，未识别字段不渲染。这里只管视觉层级：
+ * 口径在头，结论在中，确定性检查与注意事项在下，原始细节折叠。
+ * ======================================================================== */
+
+.ac-card {
+  margin-top: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--text-mid);
+}
+
+.chat-msg-assistant .ac-card { max-width: 100%; }
+.chat-msg-tool .ac-card { margin: var(--space-2) var(--space-3) var(--space-3); }
+
+.ac-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.ac-outlet { font-size: 11px; color: var(--text-low); letter-spacing: 0.02em; }
+
+.ac-kind {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+}
+.ac-kind-strong { color: var(--success); background: var(--success-subtle); border-color: rgba(63, 214, 143, 0.3); }
+.ac-kind-weak { color: var(--warning); background: var(--warning-subtle); border-color: rgba(245, 176, 77, 0.3); }
+
+.ac-name { font-size: 12px; color: var(--text-high); font-weight: 600; }
+.ac-gran { font-size: 11px; color: var(--text-low); }
+.ac-stale { font-size: 11px; color: var(--danger); background: var(--danger-subtle); padding: 1px 6px; border-radius: var(--radius-sm); }
+.ac-spacer { flex: 1; }
+.ac-time { font-size: 11px; color: var(--text-low); font-variant-numeric: tabular-nums; }
+
+.ac-headline {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-3) var(--space-2);
+}
+.ac-headline-value {
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--text-high);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.ac-headline-unit { font-size: 13px; color: var(--text-mid); }
+.ac-headline-label { font-size: 12px; color: var(--text-low); }
+
+.ac-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 0 var(--space-3) var(--space-2);
+}
+.ac-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  max-width: 100%;
+}
+.ac-chip-k { font-size: 11px; color: var(--text-low); white-space: nowrap; }
+.ac-chip-v { font-size: 11px; color: var(--text-mid); word-break: break-word; }
+
+.ac-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 0 var(--space-3) var(--space-3);
+}
+.ac-check {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+}
+.ac-check-pass { color: var(--success); background: var(--success-subtle); }
+.ac-check-warn { color: var(--warning); background: var(--warning-subtle); }
+.ac-check-fail { color: var(--danger); background: var(--danger-subtle); }
+
+.ac-caveats {
+  margin: 0 var(--space-3) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-left: 2px solid var(--warning);
+  background: var(--warning-subtle);
+  border-radius: var(--radius-sm);
+}
+.ac-caveats-title { font-size: 11px; color: var(--warning); font-weight: 600; }
+.ac-caveats ul { margin: 4px 0 0; padding-left: 18px; }
+.ac-caveats li { font-size: 11px; color: var(--text-mid); line-height: 1.6; }
+
+.ac-details { border-top: 1px solid var(--border-subtle); }
+.ac-details > summary {
+  padding: var(--space-2) var(--space-3);
+  font-size: 11px;
+  color: var(--text-low);
+  cursor: pointer;
+  user-select: none;
+}
+.ac-details > summary:hover { color: var(--text-mid); background: var(--hover-tint); }
+.ac-list { margin: 0; padding: 0 var(--space-3) var(--space-2) 30px; }
+.ac-list li { font-size: 11px; color: var(--text-mid); line-height: 1.6; }
+
+.ac-table-wrap { overflow-x: auto; padding: 0 var(--space-3) var(--space-3); }
+.ac-table {
+  border-collapse: collapse;
+  font-size: 11px;
+  width: 100%;
+}
+.ac-table th,
+.ac-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  white-space: nowrap;
+}
+.ac-table th { color: var(--text-low); font-weight: 500; position: sticky; top: 0; background: var(--surface-1); }
+.ac-table td { color: var(--text-mid); font-variant-numeric: tabular-nums; }
+.ac-table tbody tr:hover td { background: var(--hover-tint); }
+
+.ac-sql {
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--surface-deep);
+  color: var(--text-mid);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
