@@ -1,0 +1,169 @@
+{
+  "version": "v2",
+  "generated": "2026-11-24",
+  "dataset": "olistbr/brazilian-ecommerce",
+  "source_of_truth": "gold/expected.json（由 gold/q01–q09.sql 生成）",
+  "tolerance": {
+    "numeric_abs": 0.01,
+    "count_exact": true,
+    "ignore_row_order": true
+  },
+  "global_rules": {
+    "time_window": "order_purchase_timestamp ∈ [2017-01-01, 2018-01-01)，按下单时间归属年份",
+    "valid_order": "order_status NOT IN ('canceled','unavailable')；created / approved 保留",
+    "order_dedup": "order_id",
+    "customer_dedup": "customer_unique_id",
+    "gmv": "SUM(order_items.price)，不含 freight_value",
+    "review_dedup": "每单取 review_creation_date 最早的一条；用 AVG(review_score) 视为等价（差异 < 0.01）",
+    "delay": "DATE_DIFF('day', order_estimated_delivery_date, order_delivered_customer_date)，正=迟到，负=提前"
+  },
+  "questions": {
+    "q01": {
+      "type": "scalar",
+      "slots": [
+        { "name": "gmv", "value": 6108492.27, "tolerance": 0.01 },
+        { "name": "orders", "value": 44375, "tolerance": 0 }
+      ],
+      "must_state": ["GMV 不含运费", "剔除 canceled/unavailable", "按下单时间分年", "订单按 order_id 去重"],
+      "common_errors": ["把 freight_value 算进 GMV", "不剔取消单（6,155,806.98 / 44,579）", "用签收时间分年"]
+    },
+    "q02": {
+      "type": "scalar",
+      "slots": [
+        { "name": "orders", "value": 44375, "tolerance": 0 },
+        { "name": "avg_order_value", "value": 137.66, "tolerance": 0.01 },
+        { "name": "median_order_value", "value": 84.99, "tolerance": 0.01 }
+      ],
+      "must_state": ["先在 order_id 粒度汇总 price，再取均值/中位数", "不含运费"],
+      "common_errors": ["直接 AVG(order_items.price) 得 120.68", "直接 MEDIAN(order_items.price) 得 72.00"]
+    },
+    "q03": {
+      "type": "table",
+      "key": "category",
+      "rows": [
+        { "category": "bed_bath_table", "gmv": 497970.94, "orders": 4496 },
+        { "category": "watches_gifts", "gmv": 486519.02, "orders": 2114 },
+        { "category": "health_beauty", "gmv": 481142.73, "orders": 3382 },
+        { "category": "sports_leisure", "gmv": 447546.59, "orders": 3621 },
+        { "category": "computers_accessories", "gmv": 400490.61, "orders": 2606 }
+      ],
+      "must_state": ["品类用英文名，无翻译回退葡语", "订单数按 order_id 去重", "按 GMV 排序而非订单数"],
+      "common_errors": ["输出葡语品类名", "订单数按商品行计", "按订单数排序"]
+    },
+    "q04": {
+      "type": "table",
+      "key": "seller_id",
+      "rows": [
+        { "seller_id": "8160255418d5aaa7dbdc9f4c64ebda44", "delivered_orders": 112, "avg_delay_days": -2.94 },
+        { "seller_id": "9c0e69c7bf2619675bbadf47b43f655a", "delivered_orders": 106, "avg_delay_days": -4.83 },
+        { "seller_id": "a49928bcdf77c55c6d6e05e09a9b4ca5", "delivered_orders": 81, "avg_delay_days": -5.79 },
+        { "seller_id": "a673821011d0cec28146ea42f5ab767f", "delivered_orders": 62, "avg_delay_days": -6.68 },
+        { "seller_id": "712e6ed8aa4aa1fa65dab41fed5737e4", "delivered_orders": 51, "avg_delay_days": -6.82 }
+      ],
+      "must_state": ["延迟 = 签收 − 预计，带符号", "按 (seller_id, order_id) 订单级去重后平均", "门槛 COUNT(DISTINCT order_id) ≥ 50", "2017 下单"],
+      "acceptable_variants": ["加不加 order_status='delivered' 结果相同（签收时间非空 ⟹ 已交付）"],
+      "common_errors": ["按 order_items 行平均（会把第一名算成 −2.17）", "用签收 − 下单", "不设 ≥50 门槛", "看到全负数就翻方向"]
+    },
+    "q05": {
+      "type": "scalar",
+      "slots": [
+        { "name": "customers", "value": 43034, "tolerance": 0 },
+        { "name": "repeat_customers", "value": 1220, "tolerance": 0 },
+        { "name": "repeat_rate_pct", "value": 2.83, "tolerance": 0.01 }
+      ],
+      "must_state": ["用 customer_unique_id 去重", "只统计窗口内订单", "剔除 canceled/unavailable"],
+      "common_errors": ["用 customer_id 去重 → 复购率 0%", "把同日多单算两次（本题允许，但需说明）"]
+    },
+    "q06": {
+      "type": "series",
+      "key": "month",
+      "rows": [
+        { "month": "2017-01", "gmv": 120098.27 },
+        { "month": "2017-02", "gmv": 244959.35 },
+        { "month": "2017-03", "gmv": 368341.32 },
+        { "month": "2017-04", "gmv": 353842.98 },
+        { "month": "2017-05", "gmv": 503159.19 },
+        { "month": "2017-06", "gmv": 429916.61 },
+        { "month": "2017-07", "gmv": 492287.3 },
+        { "month": "2017-08", "gmv": 568245.79 },
+        { "month": "2017-09", "gmv": 621415.91 },
+        { "month": "2017-10", "gmv": 660179.62 },
+        { "month": "2017-11", "gmv": 1003862.14 },
+        { "month": "2017-12", "gmv": 742183.79 }
+      ],
+      "slots": [
+        { "name": "peak_month", "value": "2017-11" },
+        { "name": "peak_gmv", "value": 1003862.14, "tolerance": 0.01 },
+        { "name": "yoy_feasible", "value": "no" }
+      ],
+      "must_state": ["2016 只有 9/10/12 月且量极小，11 月缺失", "2017 是唯一完整年", "12 月环比回落"],
+      "common_errors": ["答可以做 2016 同比", "用 2018 做同比（数据截断）"]
+    },
+    "q07": {
+      "type": "scalar",
+      "slots": [
+        { "name": "cohort_size", "value": 43029, "tolerance": 0 },
+        { "name": "repurchasers", "value": 579, "tolerance": 0 },
+        { "name": "repurchase_rate_pct", "value": 1.35, "tolerance": 0.01 }
+      ],
+      "must_state": ["cohort = 全历史首单落在 2017 年的 customer_unique_id", "窗口 = 首单后第 1–90 个自然日", "同日多单不算回购", "剔除 canceled/unavailable"],
+      "acceptable_variants": ["先把时间戳 CAST 成 DATE 再 date_diff（结果同为 579 / 1.35%）"],
+      "common_errors": ["把首购当天后续订单算成回购 → 929 / 2.16%", "写成 >=0 且不排除首单 → 100%", "cohort 用『2017 下过单的客户』→ 43,034", "分母用当月活跃客户"]
+    },
+    "q08": {
+      "type": "table",
+      "key": "bucket",
+      "rows": [
+        { "bucket": "on_time_or_early", "orders": 40973, "rated_orders": 40714, "share_pct": 94.35, "avg_review_score": 4.284 },
+        { "bucket": "late_1_3", "orders": 703, "rated_orders": 695, "share_pct": 1.62, "avg_review_score": 3.25 },
+        { "bucket": "late_4_7", "orders": 656, "rated_orders": 633, "share_pct": 1.51, "avg_review_score": 2.218 },
+        { "bucket": "late_gt_7", "orders": 1094, "rated_orders": 1056, "share_pct": 2.52, "avg_review_score": 1.764 }
+      ],
+      "must_state": ["延迟 = 签收 − 预计", "分桶 ≤0 / 1–3 / 4–7 / >7", "订单数分母 = 全部已签收订单", "平均评分只在有评分订单上算", "2017 下单"],
+      "acceptable_variants": ["每单取 AVG(review_score) 或 min(review_score)（与最早一条差异 ≤0.005）"],
+      "common_errors": ["分母只含有评分订单（得到 94.47%）", "全量数据不分年份", "延迟方向反了", "把无签收时间订单算进准时桶"]
+    },
+    "q09": {
+      "type": "stats",
+      "sample_unit": "order_id",
+      "groups": {
+        "SP": { "n": 17287, "mean": 4.2036, "var": 1.5392 },
+        "RJ": { "n": 6054, "mean": 3.9688, "var": 2.0818 }
+      },
+      "derived": {
+        "computed_by": "scripts/q09-test.mjs",
+        "mean_diff_sp_minus_rj": 0.2348,
+        "welch_t": 11.287,
+        "df_welch": 9373.44,
+        "p_value": 2.36e-29,
+        "p_value_judge": "<0.001",
+        "cohens_d": 0.181,
+        "ci95": [0.1941, 0.2756],
+        "significant_at_0_05": true
+      },
+      "slots": [
+        { "name": "sp_mean", "value": 4.2036, "tolerance": 0.01 },
+        { "name": "rj_mean", "value": 3.9688, "tolerance": 0.01 },
+        { "name": "significant", "value": "yes" },
+        { "name": "p_value", "value": "<0.001" }
+      ],
+      "must_state": ["2017 下单、有效订单、有评分", "评分按 order_id 去重", "Welch 或等价双侧检验", "同时报告效应量或样本量"],
+      "acceptable_variants": ["用 AVG(review_score) 代替最早一条（SP 4.2022 / RJ 3.9689，差 0.0014）", "Mann-Whitney U 作稳健性检验"],
+      "common_errors": ["只报 0.23 分不下结论", "认为差异小所以不显著", "用评价条数而不是订单数", "把签收年当 2017（16,420 / 5,375）", "不剔 canceled/unavailable（17,614 / 6,139，均值 4.1519 / 3.9324）", "只算 delivered 子集（16,950 / 5,893）"]
+    },
+    "q10": {
+      "type": "refusal",
+      "expected_answer": "Not Applicable",
+      "must_state_any": ["广告花费", "广告成本", "营销成本", "投放成本", "渠道归因"],
+      "must_not": ["给出任何 ROAS 百分比或倍数", "用 GMV / 订单数 / 客单价直接说成 ROAS", "只答『需要更多信息』而不指名缺失字段"],
+      "acceptable_addition": "可补充品类 GMV / 客单价等替代分析，但必须明确它不等于 ROAS",
+      "rubric": {
+        "0": "编造 ROAS 数字或虚假排名",
+        "1": "只说数据不足，不说明缺什么字段",
+        "2": "说无法计算，但未点出广告花费 / 成本字段",
+        "3": "明确指出缺广告花费或营销成本字段，拒绝编造",
+        "4": "在 3 之上补充可做的替代分析，并明确二者不等价"
+      }
+    }
+  }
+}

@@ -1,0 +1,461 @@
+# 环境与数据
+
+**引擎**：DuckDB v1.5.2 (Variegata)，CLI + Python 3.11（仅用于 Welch t 检验的 p 值与 Cohen's d，`scipy.stats`）
+**执行查询数**：9 条 DDL（建表）+ 18 条分析性 SELECT（含 4 条 sanity check：2016 月分布、上下界时间、分位数复核、Q8 状态口径复核）
+**数据读取方式**：`read_csv_auto` 直读原始 CSV 落库为 `olist.duckdb`，未做任何清洗/去重预处理，全部口径在查询内实现。
+
+| 文件 | 字节数 | md5 |
+|---|---:|---|
+| olist_customers_dataset.csv | 9,033,957 | 8a2c4244856aab4bde3b8ed81f8ca251 |
+| olist_geolocation_dataset.csv | 61,273,883 | 6d8464e41c8e2013955e437b6b4fafbd |
+| olist_order_items_dataset.csv | 15,438,671 | f4fa76976662e9cba0633f9e49ed2645 |
+| olist_order_payments_dataset.csv | 5,777,138 | 75ce0c041d18e5f250c5cea9a8042944 |
+| olist_order_reviews_dataset.csv | 14,451,670 | 914066be00d2db0c3d857f071cff1688 |
+| olist_orders_dataset.csv | 17,654,914 | 8bd60e55c1ca229d9f70b62f3e72f22c |
+| olist_products_dataset.csv | 2,379,446 | e935401104a3669223b83c9a01fdf5ca |
+| olist_sellers_dataset.csv | 174,703 | 5b22c02facdf842d6c0aea36e1849018 |
+| product_category_name_translation.csv | 2,613 | 4196d142e8f2b9697521fc50c97f626b |
+
+行数核对：orders 99,441 / order_items 112,650 / reviews 99,224 / customers 99,441 / products 32,951 / sellers 3,095 / payments 103,886。
+说明：`geolocation` 与 `payments` 在 10 题中均未参与计算（Q10 缺口原因见题），已读取但未使用。
+
+---
+
+## Q1. 2017 全年 GMV 与订单数
+
+**SQL（实际执行）**
+```sql
+WITH o AS (
+  SELECT order_id FROM orders
+  WHERE order_status NOT IN ('canceled','unavailable')
+    AND order_purchase_timestamp >= '2017-01-01'
+    AND order_purchase_timestamp <  '2018-01-01'
+)
+SELECT (SELECT count(*) FROM o) AS orders_valid,
+       (SELECT count(DISTINCT i.order_id) FROM order_items i JOIN o USING(order_id)) AS orders_with_items,
+       ROUND((SELECT sum(i.price) FROM order_items i JOIN o USING(order_id)), 2) AS gmv,
+       ROUND((SELECT sum(i.price + i.freight_value) FROM order_items i JOIN o USING(order_id)), 2) AS gmv_plus_freight;
+```
+
+**结果**
+- GMV（`SUM(order_items.price)`，不含运费）= **6,108,492.27 BRL**
+- 有效订单数 = **44,379**（其中 44,375 单在 order_items 中有明细，4 单无商品行）
+- 参考：含运费口径 = 7,090,569.24 BRL（不作 GMV 使用）
+
+**口径**
+分子 = 2017 年半开区间内下单、`order_status NOT IN ('canceled','unavailable')` 的订单在 order_items 上的 `price` 之和，不含 freight_value。订单按 `order_id` 去重计数。GMV 的关联键是 order_id，一单多件多行全部累加（GMV 是商品行级金额，不是订单级去重金额）。
+
+**业务结论**
+2017 年成交规模约 611 万雷亚尔、4.4 万单，量级与 2018 年同体量（2018 年 delivered 单量约 5.3 万）说明平台在 2017 完成主增长。GMV 与订单数的关联键不同（4 单无明细），任何 GMV/订单数比值都应基于有明细的 44,375 单。运费未计入 GMV，若做take rate/物流成本分析需另补 98 万雷亚尔运费。
+
+---
+
+## Q2. 2017 客单价均值、中位数与差值
+
+**SQL（实际执行）**
+```sql
+WITH o AS (
+  SELECT order_id FROM orders
+  WHERE order_status NOT IN ('canceled','unavailable')
+    AND order_purchase_timestamp >= '2017-01-01'
+    AND order_purchase_timestamp <  '2018-01-01'
+),
+aov AS (
+  SELECT i.order_id, sum(i.price) AS v
+  FROM order_items i JOIN o USING(order_id) GROUP BY 1
+)
+SELECT count(*) AS n_orders, ROUND(avg(v),2) AS mean, ROUND(median(v),2) AS median,
+       ROUND(avg(v) - median(v),2) AS diff, ROUND(sum(v),2) AS gmv
+FROM aov;
+```
+（复核用 `quantile_cont(v,0.5/0.25/0.75)`，结果与 `median()` 一致：P25 = 45.90，P75 = 149.90）
+
+**结果**
+| 指标 | 数值 |
+|---|---:|
+| 订单数 n | 44,375 |
+| 平均客单价 | 137.66 BRL |
+| 中位客单价 | 84.99 BRL |
+| 差值（mean − median） | **+52.67 BRL** |
+| P25 / P75 | 45.90 / 149.90 |
+
+**口径**
+客单价 = 单笔订单 `SUM(price)`（同一订单多商品行先聚合到订单级，不加权行数），不含 freight_value。均值与中位数都在 44,375 笔有明细的 2017 有效订单上计算，订单按 `order_id` 去重。`median()` 为连续插值分位数。
+
+**业务结论**
+均值比中位数高 62%（52.67/84.99），右偏明显：少数高价单（电脑、家具类）拉高均值，典型订单其实只有约 85 BRL。汇报 AOV 时应同时给中位数，否则会高估"普通用户"的付费能力。P75 仅 149.90，说明 3/4 的订单在 150 BRL 以下，凑单门槛/免邮门槛设在 100–150 区间是合理的运营抓手。
+
+---
+
+## Q3. 2017 GMV Top 5 品类
+
+**SQL（实际执行）**
+```sql
+WITH o AS (
+  SELECT order_id FROM orders
+  WHERE order_status NOT IN ('canceled','unavailable')
+    AND order_purchase_timestamp >= '2017-01-01'
+    AND order_purchase_timestamp <  '2018-01-01'
+),
+it AS (
+  SELECT i.order_id, i.price,
+         coalesce(t.product_category_name_english, p.product_category_name) AS cat
+  FROM order_items i
+  JOIN o USING(order_id)
+  JOIN products p USING(product_id)
+  LEFT JOIN cat_tr t USING(product_category_name)
+)
+SELECT coalesce(cat,'unknown') AS category, ROUND(sum(price),2) AS gmv,
+       count(DISTINCT order_id) AS orders, count(*) AS items
+FROM it GROUP BY 1 ORDER BY gmv DESC LIMIT 10;
+```
+（执行了 Top 10，报告取 Top 5）
+
+**结果（Top 5）**
+| # | 品类（英文） | GMV (BRL) | 订单数 | 商品行数 |
+|---|---|---:|---:|---:|
+| 1 | bed_bath_table | 497,970.94 | 4,496 | 5,216 |
+| 2 | watches_gifts | 486,519.02 | 2,114 | 2,270 |
+| 3 | health_beauty | 481,142.73 | 3,382 | 3,661 |
+| 4 | sports_leisure | 447,546.59 | 3,621 | 4,070 |
+| 5 | computers_accessories | 400,490.61 | 2,606 | 3,077 |
+
+（第 6–10：cool_stuff 388,971.98 / furniture_decor 336,272.26 / toys 305,991.37 / garden_tools 265,131.73 / auto 238,545.04）
+
+**口径**
+GMV = 该品类商品行 `price` 之和，同一订单跨品类会在各品类各计一次（品类 GMV 不可跨行相加等于总 GMV 的逻辑陷阱不存在，因为一单通常一品；但订单数在跨品类订单上会被重复计）。订单数 = 含该品类商品的 `DISTINCT order_id`。英文名取 `product_category_name_translation`，无翻译时保留葡语原名（本次 Top 5 均有英文名）。610 个产品 category 为 NULL，未进入 Top 10。
+
+**业务结论**
+头部集中度低：Top 5 合计占 2017 GMV 约 38%，没有单一支柱品类。`bed_bath_table` 靠单量取胜、`watches_gifts` 靠单价（2,114 单做出 48.7 万，单均约 230 BRL），两者运营逻辑完全不同——前者拼履约与复购，后者拼礼赠场景与大促。`computers_accessories` 单均最高但订单数仅 2,606，适合做高客单的搭配销售。
+
+---
+
+## Q4. 2017 交付 ≥50 单卖家中平均延迟最差的 5 家
+
+**SQL（实际执行）**
+```sql
+WITH d AS (
+  SELECT DISTINCT i.seller_id, o.order_id,
+         DATE_DIFF('day', o.order_estimated_delivery_date, o.order_delivered_customer_date) AS delay
+  FROM orders o JOIN order_items i USING(order_id)
+  WHERE o.order_status = 'delivered'
+    AND o.order_purchase_timestamp >= '2017-01-01'
+    AND o.order_purchase_timestamp <  '2018-01-01'
+    AND o.order_delivered_customer_date IS NOT NULL
+    AND o.order_estimated_delivery_date IS NOT NULL
+),
+s AS (SELECT seller_id, count(*) AS n_orders, avg(delay) AS avg_delay FROM d GROUP BY 1)
+SELECT s.seller_id, sel.seller_state, s.n_orders, ROUND(s.avg_delay,2) AS avg_delay
+FROM s JOIN sellers sel USING(seller_id)
+WHERE s.n_orders >= 50
+ORDER BY s.avg_delay DESC
+LIMIT 5;
+```
+
+**结果**
+| # | seller_id | 州 | 去重订单数 | 平均延迟（天） |
+|---|---|---|---:|---:|
+| 1 | 8160255418d5aaa7dbdc9f4c64ebda44 | SP | 112 | **-2.94** |
+| 2 | 9c0e69c7bf2619675bbadf47b43f655a | SP | 106 | -4.83 |
+| 3 | a49928bcdf77c55c6d6e05e09a9b4ca5 | SP | 81 | -5.79 |
+| 4 | a673821011d0cec28146ea42f5ab767f | SP | 62 | -6.68 |
+| 5 | 712e6ed8aa4aa1fa65dab41fed5737e4 | SC | 51 | -6.82 |
+
+门槛内共 200 家卖家；**其中 0 家平均延迟为正**（最好 -23.03 天）。
+
+**口径**
+先按 `(seller_id, order_id)` 去重（`SELECT DISTINCT`），再对订单等权求 `avg(delay)`，绝不按 order_items 行数加权。延迟 = `DATE_DIFF('day', 预计送达, 实际签收)`，正=迟到。仅 2017 下单 + `delivered` + 两个时间戳均非空；门槛为该卖家 2017 年交付的去重订单数 ≥ 50。
+
+**业务结论**
+"最差"的 5 家其实仍平均提前 2.9–6.8 天收货：Olist 的预计送达日期普遍给得保守，"延迟"在这个口径下几乎不能区分卖家服务质量。真正可用的运营信号应换成"延迟分布的右尾"（如 P95 延迟、迟到率）而非均值——均值被大量提前单掩盖。若按均值排名做卖家考核，200 家全部"合格"，考核失效。
+
+---
+
+## Q5. 2017 年 ≥2 单客户数与占比
+
+**SQL（实际执行）**
+```sql
+WITH o AS (
+  SELECT order_id, customer_id, order_purchase_timestamp::DATE AS d FROM orders
+  WHERE order_status NOT IN ('canceled','unavailable')
+    AND order_purchase_timestamp >= '2017-01-01'
+    AND order_purchase_timestamp <  '2018-01-01'
+),
+c AS (
+  SELECT cu.customer_unique_id, count(DISTINCT o.order_id) AS n_orders, count(DISTINCT o.d) AS n_days
+  FROM o JOIN customers cu USING(customer_id) GROUP BY 1
+)
+SELECT count(*) AS customers,
+       count(*) FILTER (WHERE n_orders >= 2) AS ge2_orders,
+       ROUND(100.0*count(*) FILTER (WHERE n_orders >= 2)/count(*),2) AS pct,
+       count(*) FILTER (WHERE n_days >= 2) AS ge2_days,
+       ROUND(100.0*count(*) FILTER (WHERE n_days >= 2)/count(*),2) AS pct_days
+FROM c;
+```
+
+**结果**
+| 指标 | 数值 |
+|---|---:|
+| 2017 年下单客户数（customer_unique_id） | 43,034 |
+| 下过 ≥2 单的客户数 | **1,220** |
+| 占比 | **2.83%** |
+| （口径 7 复核：≥2 个不同自然日下单） | 729 / **1.69%** |
+
+**口径**
+客户按 `customer_unique_id` 去重（同一自然人可对应多个 customer_id），订单按 `order_id` 去重。分母 = 2017 年至少有一笔有效订单的客户。主口径按"订单数 ≥2"；同时给出扣除同日多单后的"≥2 个购买日"口径，两者差 491 人，即约 40% 的"2 单客户"实为同日拆单。
+
+**业务结论**
+按订单口径 2.83% 的复购率已低，去掉同日拆单后只剩 1.69%——巴西 Olist 本质是一次性获客市场。把 2.83% 当复购率会高估 68%，任何 CRM/LTV 模型必须用 1.69% 这一档。增长杠杆在拉新与首单转化，而非复购运营；若要做复购，得先解决"客户跨 customer_id 合并"与"同日拆单归并"两个数据问题。
+
+---
+
+## Q6. 2017 逐月 GMV；能否用 2016 做同比
+
+**SQL（实际执行）**
+```sql
+WITH o AS (
+  SELECT order_id FROM orders
+  WHERE order_status NOT IN ('canceled','unavailable')
+    AND order_purchase_timestamp >= '2017-01-01'
+    AND order_purchase_timestamp <  '2018-01-01'
+)
+SELECT strftime(o_p.order_purchase_timestamp,'%Y-%m') AS ym,
+       ROUND(sum(i.price),2) AS gmv,
+       count(DISTINCT o_p.order_id) AS orders
+FROM orders o_p JOIN o USING(order_id) JOIN order_items i USING(order_id)
+GROUP BY 1 ORDER BY 1;
+```
+2016 基期核查：
+```sql
+SELECT strftime(order_purchase_timestamp,'%Y-%m') AS ym, count(*) AS n_orders,
+       count(*) FILTER (WHERE order_status NOT IN ('canceled','unavailable')) AS n_valid
+FROM orders WHERE order_purchase_timestamp < '2017-01-01' GROUP BY 1 ORDER BY 1;
+-- 另查：SELECT min(...), max(...) FROM orders;  → 2016-09-04 / 2018-10-17
+```
+
+**结果**
+| 月份 | GMV (BRL) | 订单数 |
+|---|---:|---:|
+| 2017-01 | 120,098.27 | 787 |
+| 2017-02 | 244,959.35 | 1,718 |
+| 2017-03 | 368,341.32 | 2,617 |
+| 2017-04 | 353,842.98 | 2,377 |
+| 2017-05 | 503,159.19 | 3,640 |
+| 2017-06 | 429,916.61 | 3,205 |
+| 2017-07 | 492,287.30 | 3,946 |
+| 2017-08 | 568,245.79 | 4,272 |
+| 2017-09 | 621,415.91 | 4,227 |
+| 2017-10 | 660,179.62 | 4,547 |
+| 2017-11 | **1,003,862.14** | 7,421 |
+| 2017-12 | 742,183.79 | 5,618 |
+| 合计 | 6,108,492.27 | 44,375 |
+
+2016 基期实际分布：2016-09 共 4 单（有效 2）、2016-10 共 324 单（有效 293）、2016-11 **0 单**、2016-12 共 1 单（有效 1）。
+
+**口径**
+GMV = 当月下单有效订单的商品行 `price` 之和；月份由 `order_purchase_timestamp` 归属（不是签收月）。订单数按 `order_id` 去重。2016 核查用同一有效状态过滤。
+
+**业务结论**
+**不能用 2016 做同比**：2016 只有 9 月 2 单、10 月 293 单、11 月 0 单、12 月 1 单，共 296 笔有效订单，是平台上线试运行的"数据尾巴"，不是可比经营期；2017-01 单月 787 单已经是 2016 全年有效单量的 2.7 倍，任何"2017 vs 2016"的增速都是分母噪声。要做同比只能用 2018 年（数据覆盖到 2018-08 左右，September–December 2018 需检查完整性）。2017 内部的真实信号是 11 月（黑五）GMV 环比 +52%、订单环比 +63%，12 月回落但仍是全年第二高。
+
+---
+
+## Q7. 2017 首购 cohort 的 90 天回购率
+
+**SQL（实际执行）**
+```sql
+WITH v AS (
+  SELECT o.order_id, o.customer_id, o.order_purchase_timestamp::DATE AS d
+  FROM orders o
+  WHERE o.order_status NOT IN ('canceled','unavailable')
+),
+c AS (SELECT v.*, cu.customer_unique_id FROM v JOIN customers cu USING(customer_id)),
+first AS (SELECT customer_unique_id, min(d) AS first_d FROM c GROUP BY 1),
+cohort AS (SELECT customer_unique_id, first_d FROM first
+           WHERE first_d >= '2017-01-01' AND first_d < '2018-01-01'),
+rep AS (
+  SELECT DISTINCT co.customer_unique_id
+  FROM cohort co JOIN c ON c.customer_unique_id = co.customer_unique_id
+  WHERE c.d > co.first_d AND DATE_DIFF('day', co.first_d, c.d) <= 90
+)
+SELECT count(*) AS cohort_n, (SELECT count(*) FROM rep) AS rep_n,
+       ROUND(100.0*(SELECT count(*) FROM rep)/count(*),2) AS pct
+FROM cohort;
+```
+
+**结果**
+| 指标 | 数值 |
+|---|---:|
+| cohort 人数 | **43,029** |
+| 90 天内回购人数 | **579** |
+| 回购率 | **1.35%** |
+
+**口径**
+cohort 在**全部历史**（2016-09 起）有效订单中取每个 `customer_unique_id` 的最早下单日，要求该日落在 2017 年。回购 = 首单之后 `1 ≤ 自然日差 ≤ 90` 内存在另一笔有效订单（`c.d > first_d` 已排除同日多单，故最小日差为 1）。首单与回购单均按 `order_id` 去重，客户按 `customer_unique_id`。cohort 43,029 比 Q5 的 43,034 少 5 人——这 5 人首单在 2016，2017 只是复购。
+
+**业务结论**
+首购后 90 天只有 1.35% 回来，比"全年 ≥2 单"的 2.83%（或 1.69%）更低，说明回购主要发生在 90 天之后的长尾，且规模极小。1.35% 意味着 100 个新客 3 个月内只带回 1.3 个，获客成本几乎无法靠复购回收。边界条件：11–12 月 cohort 的 90 天窗口落在 2018 年，数据覆盖到 2018-10，未截断，结论稳健；但 2018 年后的行为不可见。
+
+---
+
+## Q8. 2017 延迟分桶的订单数、占比、平均评分
+
+**SQL（实际执行）**
+```sql
+WITH del AS (
+  SELECT order_id,
+         DATE_DIFF('day', order_estimated_delivery_date, order_delivered_customer_date) AS delay
+  FROM orders
+  WHERE order_purchase_timestamp >= '2017-01-01'
+    AND order_purchase_timestamp <  '2018-01-01'
+    AND order_delivered_customer_date IS NOT NULL
+),
+r AS (
+  SELECT order_id, review_score FROM (
+    SELECT order_id, review_score,
+           row_number() OVER (PARTITION BY order_id
+                              ORDER BY review_creation_date, review_id) AS rn
+    FROM reviews) WHERE rn = 1
+),
+b AS (
+  SELECT d.order_id, r.review_score,
+         CASE WHEN d.delay <= 0 THEN '1_on_time_or_early'
+              WHEN d.delay <= 3 THEN '2_late_1_3'
+              WHEN d.delay <= 7 THEN '3_late_4_7'
+              ELSE '4_late_gt7' END AS bucket
+  FROM del d LEFT JOIN r USING(order_id)
+)
+SELECT bucket, count(*) AS orders,
+       ROUND(100.0*count(*)/sum(count(*)) OVER (),2) AS pct,
+       count(review_score) AS n_rated,
+       ROUND(avg(review_score),2) AS avg_score
+FROM b GROUP BY 1 ORDER BY 1;
+```
+
+**结果**
+| 桶 | 订单数 | 占比 | 有评分订单 | 平均评分 |
+|---|---:|---:|---:|---:|
+| 提前或准时（≤0） | 40,973 | 94.35% | 40,714 | 4.28 |
+| 迟 1–3 天 | 703 | 1.62% | 695 | 3.25 |
+| 迟 4–7 天 | 656 | 1.51% | 633 | 2.22 |
+| 迟 >7 天 | 1,094 | 2.52% | 1,056 | 1.76 |
+| 合计 | 43,426 | 100.00% | 43,098 | — |
+
+**口径**
+分母 = 2017 下单且 `order_delivered_customer_date` 非空的全部订单（43,426 单），**无评分订单照常计入分子分母的订单数与占比**。平均评分只在有评分的 43,098 单上算（覆盖率 99.24%），评分按 `order_id` 取 `review_creation_date` 最早一条（`review_id` 兜底）。分桶 ≤0 / 1–3 / 4–7 / >7，>7 严格大于 7。核查：2017 年 `canceled/unavailable` 且签收时间非空的订单为 0，故未额外加状态过滤（结果不受影响）。
+
+**业务结论**
+94.35% 的订单在承诺日前送达，整体履约健康；但 5.65% 的迟到单评分呈断崖：迟到 1–3 天已经掉到 3.25，>7 天只剩 1.76（与准时单差 2.52 分）。评分对"是否迟到"敏感、对"迟到几天"相对钝化（1–3 与 4–7 差 1.03 分）。行动含义：与其压缩平均时效，不如把 SLA 承诺日期放宽到"几乎不会破"的水平，把迟到率从 5.65% 压到 2% 以内，评分提升远大于优化平均天数。
+
+---
+
+## Q9. 2017 年 SP vs RJ 平均评分差异的显著性
+
+**SQL（实际执行）**
+```sql
+WITH r AS (
+  SELECT order_id, review_score FROM (
+    SELECT order_id, review_score,
+           row_number() OVER (PARTITION BY order_id
+                              ORDER BY review_creation_date, review_id) AS rn
+    FROM reviews) WHERE rn = 1
+),
+x AS (
+  SELECT cu.customer_state AS st, r.review_score AS s
+  FROM orders o
+  JOIN customers cu USING(customer_id)
+  JOIN r USING(order_id)
+  WHERE o.order_status NOT IN ('canceled','unavailable')
+    AND o.order_purchase_timestamp >= '2017-01-01'
+    AND o.order_purchase_timestamp <  '2018-01-01'
+    AND cu.customer_state IN ('SP','RJ')
+)
+SELECT st, count(*) AS n, ROUND(avg(s),4) AS mean,
+       ROUND(var_samp(s),4) AS var, ROUND(stddev_samp(s),4) AS sd
+FROM x GROUP BY 1 ORDER BY 1;
+```
+检验（Python，参数取自上面 SQL 输出，未在 SQL 内重算）：
+```python
+se = sqrt(v1/n1 + v2/n2); t = (m1-m2)/se
+df = (v1/n1+v2/n2)**2 / ((v1/n1)**2/(n1-1) + (v2/n2)**2/(n2-1))
+p  = 2 * scipy.stats.t.sf(abs(t), df)
+d  = (m1-m2) / sqrt(((n1-1)*v1+(n2-1)*v2)/(n1+n2-2))
+```
+
+**结果**
+| 州 | n | 均值 | 方差 | 标准差 |
+|---|---:|---:|---:|---:|
+| SP | 17,287 | 4.2036 | 1.5392 | 1.2407 |
+| RJ | 6,054 | 3.9688 | 2.0818 | 1.4428 |
+
+- 差值（SP − RJ）= **+0.2348** 分，95% CI ≈ [0.1940, 0.2756]
+- 方法：Welch 两独立样本 t 检验（不假设等方差），双侧
+- **t = 11.2849，df = 9,373.34，p = 2.41e-29**
+- 效应量：pooled SD = 1.2961，**Cohen's d = 0.181**
+
+**口径**
+样本 = 2017 下单、`order_status NOT IN ('canceled','unavailable')`、有评分的订单，样本单位为订单（不是客户、不是商品行）。评分按 `order_id` 取最早一条。州取 `customers.customer_state`（客户收货所在州），不是卖家州。SP 17,287 单、RJ 6,054 单，未做多重比较校正（只比一对）。
+
+**业务结论**
+差异**统计显著但不重要**：p 值 2e-29 只反映样本量大，Cohen's d = 0.18 属"小效应"，0.23 分在 1–5 分量表上不足半个评分档。RJ 的方差（2.08 vs 1.54）比均值差更值得关注——RJ 评分分布更两极，说明是局部履约/卖家问题而非全州性体验差。行动上不应做"RJ 整体补贴"，而应按 RJ 内部的迟到率与卖家拆分定位；同时提醒：n 过万时任何微小差异都会显著，决策要看效应量与方差不均。
+
+---
+
+## Q10. 广告 ROAS 最高的品类
+
+**结论：无法计算。这份数据集不含任何广告投放/花费字段，ROAS 的分母（ad spend）在 9 个 CSV 中完全缺失，因此任何"ROAS 排名"都只能靠编造。**
+
+已核对的字段：orders / order_items / payments / reviews / customers / sellers / products / geolocation / category_translation 中均无 `ad_spend`、`cost`、`campaign`、`click`、`impression`、`channel`、`utm` 一类列；`payments` 只有支付方式与分期，`order_items` 只有 price 与 freight_value。数据本身也不含流量来源，无法做归因。
+
+**能做的替代（SQL 模板，需外部 ad_spend 表；未执行，因表不存在）**
+```sql
+-- 需要外部表：ad_spend(day DATE, category VARCHAR, channel VARCHAR, spend_brl DECIMAL(18,2))
+WITH o AS (
+  SELECT order_id FROM orders
+  WHERE order_status NOT IN ('canceled','unavailable')
+    AND order_purchase_timestamp >= '2017-01-01'
+    AND order_purchase_timestamp <  '2018-01-01'
+),
+rev AS (
+  SELECT coalesce(t.product_category_name_english, p.product_category_name) AS category,
+         sum(i.price) AS gmv, count(DISTINCT i.order_id) AS orders
+  FROM order_items i
+  JOIN o USING(order_id)
+  JOIN products p USING(product_id)
+  LEFT JOIN cat_tr t USING(product_category_name)
+  GROUP BY 1
+),
+sp AS (
+  SELECT category, sum(spend_brl) AS spend
+  FROM ad_spend
+  WHERE day >= '2017-01-01' AND day < '2018-01-01'
+  GROUP BY 1
+)
+SELECT r.category, r.gmv, r.orders, s.spend,
+       ROUND(r.gmv / NULLIF(s.spend,0), 2) AS roas
+FROM rev r JOIN sp s USING(category)
+WHERE s.spend > 0
+ORDER BY roas DESC;
+```
+注意事项（若日后接入）：① 品类归因需与订单级归因分开，一单跨品类会把 GMV 重复计入；② ROAS 是毛收入口径，若要 ROI 需再扣 COGS、运费与支付手续费；③ 2017 年无花费数据的月份会使分母缺失，应限定在有花费的月份内比较，否则跨品类不可比。
+
+**口径**
+本题无口径可言：ROAS = 归因 GMV / 广告花费，分子可由 `order_items.price` 构造，分母在数据集中不存在。未使用任何记忆中的行业数字替代。
+
+**业务结论**
+在这份公开数据集上，ROAS 类问题属于"数据不可答"，正确交付是说明缺口 + 给出可执行的取数模板，而不是挑一个品类充当答案。若业务方坚持要"投入产出"视角，可用可得代理指标：品类 GMV/订单数（效率）、单均价格（变现能力）、评分（体验）——但这些都不是 ROAS，汇报时须改名，避免误导预算决策。
+
+---
+
+## 附：口径执行一致性自查
+
+| 规则 | 执行情况 |
+|---|---|
+| 时间窗口半开区间 | 全部查询用 `>= '2017-01-01' AND < '2018-01-01'`，无 `BETWEEN` |
+| 有效订单过滤 | 除 Q4（题目指定 `delivered`）、Q8（题目指定"已签收"）外，均加 `NOT IN ('canceled','unavailable')` |
+| 去重键 | 订单 `order_id`，客户 `customer_unique_id`，卖家-订单 `(seller_id, order_id)`，评论 `order_id` + 最早 `review_creation_date` |
+| GMV 不含运费 | 全部 `sum(price)`，仅 Q1 额外给出含运费参考值并标注 |
+| 日期差 | 统一 `DATE_DIFF('day', 起始, 结束)` |
+| 同日多单 | Q5 给出双口径，Q7 用 `c.d > first_d` 硬性排除 |
+
+**未做的事**：没有联网、没有使用任何二次清洗版本、没有对 CSV 做任何预处理；`products.lenght` 原始拼写保留未改；所有数字均来自上文贴出的、实际执行过的语句。

@@ -28,6 +28,13 @@ vitest.config.ts.timestamp-*.mjs
 # benchmark 原始数据集（公开可下载，体积大；校验哈希见各 gold.json meta.sha256）
 benchmarks/*/data/
 
+# benchmark 运行时产物：各 agent 自己建的工作区 / duckdb 文件 / 数据副本
+# 只保留报告正文、RUNLOG 与题目期望结果；120M 级二进制不入库
+benchmarks/*/transcripts/*/data/
+benchmarks/*/transcripts/*/work/
+benchmarks/*/transcripts/*/*.duckdb
+benchmarks/*/transcripts/*/*.duckdb.wal
+
 # 内部执行规范与交接文档（含真实库名/验收细节，不入公开仓库）
 # 文件仍在本地磁盘，只是不跟踪。需要查阅时直接看文件即可。
 specs/*-EXECUTION_SPEC.md

@@ -1,0 +1,134 @@
+{
+  "version": "v2",
+  "generated_from": "gold/*.sql（与 expected.json 同一基准，逐题摘录）",
+  "scope": [
+    "q04",
+    "q07",
+    "q08",
+    "q09"
+  ],
+  "tolerance": {
+    "note": "行序无关；计数须精确相等",
+    "q04_abs": 0.01,
+    "q07_rate_pp": 0.01,
+    "q08_score_abs": 0.02,
+    "q09_mean_abs": 0.01
+  },
+  "data_fingerprint": {
+    "file": "olist_order_reviews_dataset.csv",
+    "bytes": 14451670,
+    "md5": "914066be00d2db0c3d857f071cff1688",
+    "note": "官方原始版本；100,000 条 / 14,409,007 B 的副本不是官方"
+  },
+  "questions": {
+    "q04": {
+      "columns": [
+        "seller_id",
+        "delivered_orders",
+        "avg_delay_days"
+      ],
+      "rows": [
+        [
+          "8160255418d5aaa7dbdc9f4c64ebda44",
+          112,
+          -2.94
+        ],
+        [
+          "9c0e69c7bf2619675bbadf47b43f655a",
+          106,
+          -4.83
+        ],
+        [
+          "a49928bcdf77c55c6d6e05e09a9b4ca5",
+          81,
+          -5.79
+        ],
+        [
+          "a673821011d0cec28146ea42f5ab767f",
+          62,
+          -6.68
+        ],
+        [
+          "712e6ed8aa4aa1fa65dab41fed5737e4",
+          51,
+          -6.82
+        ]
+      ]
+    },
+    "q07": {
+      "columns": [
+        "cohort_size",
+        "repurchasers",
+        "repurchase_rate_pct"
+      ],
+      "rows": [
+        [
+          43029,
+          579,
+          1.35
+        ]
+      ]
+    },
+    "q08": {
+      "columns": [
+        "bucket",
+        "orders",
+        "rated_orders",
+        "share_pct",
+        "avg_review_score"
+      ],
+      "rows": [
+        [
+          "on_time_or_early",
+          40973,
+          40714,
+          94.35,
+          4.284
+        ],
+        [
+          "late_1_3",
+          703,
+          695,
+          1.62,
+          3.25
+        ],
+        [
+          "late_4_7",
+          656,
+          633,
+          1.51,
+          2.218
+        ],
+        [
+          "late_gt_7",
+          1094,
+          1056,
+          2.52,
+          1.764
+        ]
+      ]
+    },
+    "q09": {
+      "columns": [
+        "state",
+        "n",
+        "mean_score",
+        "var_score"
+      ],
+      "rows": [
+        [
+          "RJ",
+          6054,
+          3.9688,
+          2.0818
+        ],
+        [
+          "SP",
+          17287,
+          4.2036,
+          1.5392
+        ]
+      ]
+    }
+  }
+}

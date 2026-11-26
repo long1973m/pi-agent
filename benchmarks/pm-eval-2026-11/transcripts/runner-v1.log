@@ -1,0 +1,15 @@
+[2026-11-24T22:37:59+0800] === RUNNER START ===
+[2026-11-24T22:37:59+0800] >>> START pi-base (cwd=/tmp/eval-pi-base)
+[2026-11-24T22:40:07+0800] <<< END   pi-base rc=0 dur=128s
+[2026-11-24T22:40:07+0800] >>> START pi-ext (cwd=/tmp/eval-pi-ext)
+[2026-11-24T22:45:17+0800] <<< END   pi-ext rc=0 dur=310s
+[2026-11-24T22:45:17+0800] >>> START opencode (cwd=/tmp/eval-opencode)
+[2026-11-24T22:50:13+0800] <<< END   opencode rc=0 dur=296s
+[2026-11-24T22:50:13+0800] >>> START codex (cwd=/tmp/eval-codex)
+[2026-11-24T23:00:49+0800] <<< END   codex rc=0 dur=636s
+[2026-11-24T23:00:49+0800] === RUNNER DONE ===
+[2026-11-24T23:00:49+0800] archived /tmp/eval-pi-base -> transcripts/pi-base-v1
+[2026-11-24T23:00:49+0800] archived /tmp/eval-pi-ext -> transcripts/pi-ext-v1
+[2026-11-24T23:00:49+0800] archived /tmp/eval-opencode -> transcripts/opencode-v1
+[2026-11-24T23:00:49+0800] archived /tmp/eval-codex -> transcripts/codex-v1
+[2026-11-24T23:00:49+0800] === ALL DONE ===
