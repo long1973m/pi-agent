@@ -174,3 +174,42 @@ describe("答案卡通路（AC-3）", () => {
     expect(assistant?.cards?.map((c) => c.id)).toEqual(["card-orphan"]);
   });
 });
+
+describe("归因推测护栏接入（AC-4）", () => {
+  it("A1: 无证据因果句 → assistant.speculation，正文不改", () => {
+    const { chat, fake } = makeService();
+    fake.emit(assistantStart());
+    fake.emit(assistantEnd("销售额下滑是因为退款率高。"));
+
+    const assistant = chat.snapshot().items.find((item) => item.role === "assistant");
+    expect(assistant?.speculation?.phrases).toContain("因为");
+    // 原文一字不改
+    expect(assistant?.text).toBe("销售额下滑是因为退款率高。");
+  });
+
+  it("A2: 本轮跑过 run_analysis_template → 整轮豁免", () => {
+    const { chat, fake } = makeService();
+    fake.emit(assistantStart());
+    fake.emit(assistantEnd("", "toolUse"));
+    fake.emit({
+      type: "tool_execution_end",
+      toolCallId: "tpl",
+      toolName: "run_analysis_template",
+      result: { content: [] },
+      isError: false,
+    });
+    fake.emit(assistantStart());
+    fake.emit(assistantEnd("因为退款率高，所以销售额下滑。"));
+
+    const assistant = chat.snapshot().items.filter((item) => item.role === "assistant").pop();
+    expect(assistant?.speculation).toBeUndefined();
+  });
+
+  it("A3: 带数字比较的说法不算编因果", () => {
+    const { chat, fake } = makeService();
+    fake.emit(assistantStart());
+    fake.emit(assistantEnd("11 月销售额 12.8 万元，因为促销导致环比上升 35%。"));
+    const assistant = chat.snapshot().items.find((item) => item.role === "assistant");
+    expect(assistant?.speculation).toBeUndefined();
+  });
+});

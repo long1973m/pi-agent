@@ -31,6 +31,7 @@ import type {
   PendingDialog,
 } from "./types.js";
 import type { AnswerCard } from "../../trust/answer-card.js";
+import { detectUnsupportedCausality } from "../../trust/speculation.js";
 import { createLogger } from "../../utils/logger.js";
 
 const logger = createLogger("dashboard-chat");
@@ -105,6 +106,8 @@ export class ChatService implements WebUIBridge {
    * 助手消息结束时挂到 `item.cards`，再清空。
    */
   private turnCards: AnswerCard[] = [];
+  /** v0.31 AC-4：本轮是否跑过分析模板（跑了就整轮豁免归因标注） */
+  private turnUsedAnalysisTemplate = false;
   /** 已发出但尚未被 message_start 回显的用户消息数量 */
   private pendingUserEcho = 0;
   private disposed = false;
@@ -667,6 +670,18 @@ export class ChatService implements WebUIBridge {
       this.turnCards = [];
     }
 
+    // v0.31 AC-4：只在收尾消息上检查归因推测；
+    // 本轮跑过分析模板时整轮豁免（模板自己的归因有数据支撑）。
+    if (final.stopReason !== "toolUse" && item.text) {
+      const speculation = detectUnsupportedCausality(item.text, {
+        templateAttribution: this.turnUsedAnalysisTemplate,
+      });
+      if (speculation.detected) {
+        item.speculation = { phrases: speculation.phrases, sentences: speculation.sentences };
+      }
+    }
+    if (final.stopReason !== "toolUse") this.turnUsedAnalysisTemplate = false;
+
     this.emit("item_end", {
       itemId: id,
       text: item.text,
@@ -674,6 +689,7 @@ export class ChatService implements WebUIBridge {
       error: item.error ?? null,
       stopReason: final.stopReason,
       cards: item.cards ?? null,
+      speculation: item.speculation ?? null,
     });
     this.emitState();
   }
@@ -685,6 +701,7 @@ export class ChatService implements WebUIBridge {
    * 没有正常收尾（用户中断、模型报错）时，卡不能凭空消失。
    */
   private flushTurnCards(): void {
+    this.turnUsedAnalysisTemplate = false;
     if (this.turnCards.length === 0) return;
     const cards = this.turnCards;
     this.turnCards = [];
@@ -744,6 +761,10 @@ export class ChatService implements WebUIBridge {
     // v0.31 AC-3：卡片攒到本轮，等助手消息结束时一起挂上去。
     // 放在这里而不是像素级地挂到助手 item 上，是因为工具结束时助手消息可能还没开始。
     if (parsed.card) this.turnCards.push(parsed.card);
+    // v0.31 AC-4：跑过分析模板 → 本轮归因豁免
+    if ((item?.tool?.name ?? name) === "run_analysis_template") {
+      this.turnUsedAnalysisTemplate = true;
+    }
 
     if (item) {
       item.tool = tool;

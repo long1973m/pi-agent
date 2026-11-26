@@ -68,6 +68,11 @@ export interface ChatItem {
    * 卡片由代码构造，助手文本改不动它；一轮里多次查询就按顺序堆。
    */
   cards?: AnswerCard[];
+  /**
+   * v0.31 AC-4：正文里出现无证据的因果表述（只标注，不改原文）。
+   * 前端提示「含未验证归因」。
+   */
+  speculation?: { phrases: string[]; sentences?: string[] };
 }
 
 /** 等待应答的对话框 */

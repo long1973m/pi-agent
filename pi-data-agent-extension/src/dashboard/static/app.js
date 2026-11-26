@@ -5632,6 +5632,22 @@ pi
   }
 
   /**
+   * v0.31 AC-4：未验证归因提示。
+   * 只提示，不改正文——模型说的话原样保留，判定放在提示条里。
+   */
+  function renderSpeculation(speculation) {
+    if (!speculation || !Array.isArray(speculation.phrases) || speculation.phrases.length === 0) return "";
+    const phrases = speculation.phrases.map((p) => `<code>${escapeHtml(p)}</code>`).join(" ");
+    const sentences = Array.isArray(speculation.sentences)
+      ? speculation.sentences.map((s) => `<li>${escapeHtml(s)}</li>`).join("")
+      : "";
+    return `<div class="chat-speculation">
+      <span class="chat-speculation-title">⚠ 含未验证归因（${phrases}）——仅为假设，未被查询结果支撑</span>
+      ${sentences ? `<ul>${sentences}</ul>` : ""}
+    </div>`;
+  }
+
+  /**
    * v0.31 AC-3：渲染答案卡。
    * 实现在 answer-card.js（可单测），这里只转发；缺失时静默降级为空串。
    */
@@ -5815,6 +5831,7 @@ pi
             item.streaming = false;
             // v0.31 AC-3：本轮答案卡（由后端构造，前端只负责显示）
             if (payload.cards && payload.cards.length) item.cards = payload.cards;
+            if (payload.speculation) item.speculation = payload.speculation;
             this.replaceItem(item);
           }
           // v0.25: 一轮回答结束 → 刷新「AI 注入」常驻条（快照在此刻已写入）
@@ -5967,10 +5984,12 @@ pi
         const error = item.error ? `<div class="chat-error">${escapeHtml(item.error)}</div>` : "";
         // v0.31 AC-3：卡片由后端构造，这里只渲染；正文说什么是模型的事
         const cards = renderAnswerCards(item.cards);
+        const speculation = renderSpeculation(item.speculation);
         return `<div class="chat-msg chat-msg-assistant" data-id="${id}">
           ${thinking}
           <div class="chat-bubble md">${renderMarkdownSafe(item.text || "")}${item.streaming ? '<span class="chat-cursor"></span>' : ""}</div>
           ${cards}
+          ${speculation}
           ${error}
           <span class="chat-msg-time">${chatTime(item.at)}</span>
         </div>`;
