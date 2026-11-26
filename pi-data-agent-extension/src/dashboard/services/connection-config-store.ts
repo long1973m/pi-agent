@@ -181,3 +181,19 @@ export class ConnectionConfigStore {
     }
   }
 }
+
+/**
+ * v0.31：项目当前数据源的别名清单，供答案卡标注「数据来自哪个源」。
+ *
+ * 一个项目 = 一个数据源，所以最多一条。本地项目（kind=local）没有别名，返回空数组。
+ * 读不到配置 / 早期配置没写 alias 时也返回空数组——调用方据此省略 dataSources 字段，
+ * 宁可不说，也不猜。
+ */
+export function knownAliasesOf(
+  projectDir: string,
+): Array<{ alias: string; kind: "mysql" | "sqlite" }> {
+  const cfg = new ConnectionConfigStore(projectDir).read();
+  if (!cfg?.alias) return [];
+  if (cfg.kind !== "mysql" && cfg.kind !== "sqlite") return [];
+  return [{ alias: cfg.alias, kind: cfg.kind }];
+}

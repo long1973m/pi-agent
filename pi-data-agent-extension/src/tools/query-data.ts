@@ -18,11 +18,15 @@ import {
   formatDefaultCaliberNote,
   checkGranularity,
 } from "../metrics/default-calibers.js";
+import { knownAliasesOf } from "../dashboard/services/connection-config-store.js";
 import {
   resolveAnalysisContext,
   runDeterministicChecks,
   ProvenanceStore,
   isTrustPipelineEnabled,
+  buildAnswerCard,
+  summarizeResult,
+  type AnswerCard,
   type DeterministicCheck,
 } from "../trust/index.js";
 
@@ -173,6 +177,8 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
       const trustEnabled = isTrustPipelineEnabled();
       let provenanceId: string | undefined;
       let deterministicChecks: DeterministicCheck[] = [];
+      let answerCard: AnswerCard | undefined;
+      const now = new Date();
 
       // 1. SQL 安全检查（对实际执行的 SQL）
       const sqlCheck = rt.security.checkSql(executedSql);
@@ -348,8 +354,30 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
                 checks: deterministicChecks,
                 rowCount: result.totalRowCount,
                 durationMs: result.executionTimeMs,
+                // v0.31 AC-1：结果摘要供影响面回放比对（旧记录无此字段，不回填）
+                resultSummary: summarizeResult(result),
               });
               provenanceId = provenance.id;
+
+              // v0.31 AC-2：卡片在这里组装，与其他出口共用同一个构造器。
+              // 任何异常都只让卡片缺席，不影响本次查询结果。
+              try {
+                answerCard = buildAnswerCard({
+                  context: trust,
+                  sql: executedSql,
+                  question: args.user_intent,
+                  result,
+                  checks: deterministicChecks,
+                  outlet: "query_data",
+                  provenanceId,
+                  knownAliases: knownAliasesOf(rt.config.projectConfigDir),
+                  assumptions: args.assumptions ? [args.assumptions] : undefined,
+                  caveats: uncertaintyWarnings,
+                  now,
+                });
+              } catch {
+                // 卡片是展示增强，构造失败不影响查询
+              }
             } catch {
               // provenance 是审计增强，写入失败不得让成功的查询变成失败
             }
@@ -393,6 +421,8 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
               involvedColumns: involvedColumns.length > 0 ? involvedColumns : undefined,
               provenanceId,
               deterministicChecks: deterministicChecks.length > 0 ? deterministicChecks : undefined,
+              // v0.31 AC-2：答案卡由代码生成，模型无权修改；前端与报告都读这个字段
+              answerCard,
             },
           };
         },

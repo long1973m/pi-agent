@@ -123,6 +123,14 @@ export interface DeterministicCheck {
   evidence?: Record<string, unknown>;
 }
 
+/** 结果摘要（v0.31 AC-1）：只用于「同一条 SQL 重跑前后是否变了」 */
+export interface ProvenanceResultSummary {
+  rowCount: number;
+  /** 前 1000 行规范序列化（单元格按字符串）的 sha256 */
+  digest: string;
+  sampledRows: number;
+}
+
 /** provenance 记录 */
 export interface Provenance {
   id: string;
@@ -137,6 +145,11 @@ export interface Provenance {
   checks: DeterministicCheck[];
   rowCount?: number;
   durationMs?: number;
+  /**
+   * v0.31：结果摘要。旧记录没有该字段 → 影响面回放显示「无历史结果摘要，仅能重跑」，
+   * 不要回填、不要猜。
+   */
+  resultSummary?: ProvenanceResultSummary;
 }
 
 /** provenance 写入输入 */

@@ -7,6 +7,24 @@ export { resolveAnalysisContext, modelCaliber, CALIBER_KIND_LABELS } from "./res
 export { runDeterministicChecks } from "./checks.js";
 export type { CheckInput, CheckResultView } from "./checks.js";
 export { ProvenanceStore, hashSql, MAX_PROVENANCE_ENTRIES } from "./provenance.js";
+export {
+  buildAnswerCard,
+  summarizeResult,
+  deriveWindow,
+  inferDataSources,
+  MAX_PREVIEW_ROWS,
+  DIGEST_SAMPLE_ROWS,
+} from "./answer-card.js";
+export type {
+  AnswerCard,
+  AnswerCardCaliber,
+  AnswerCardWindow,
+  AnswerCardSample,
+  AnswerCardCheck,
+  AnswerCardSource,
+  BuildAnswerCardInput,
+  ResultSummary,
+} from "./answer-card.js";
 
 /**
  * Trust Pipeline 开关（默认开启）。
