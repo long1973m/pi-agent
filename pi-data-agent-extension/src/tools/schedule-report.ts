@@ -510,7 +510,9 @@ function shellQuote(value: string): string {
 
 /** 写入用户 crontab（安全红线 4：确认门；无 UI 时拒绝并只给指引） */
 async function installCronLine(cronLine: string, ctx: ExtensionContext): Promise<string> {
-  if (!ctx.ui) {
+  // v0.30：用 ctx.hasUI 判定。headless 下 ctx.ui 依然存在（no-op，confirm() 恒 false），
+  // 旧的 `!ctx.ui` 判定会把「无 UI」误判成「有 UI」，然后走到 confirm 被静默取消。
+  if (!ctx.hasUI) {
     return "⚠️ 无 UI 环境不自动写入 crontab。请手动执行：\n( crontab -l 2>/dev/null; echo " + shellQuote(cronLine) + " ) | crontab -";
   }
   const confirmed = await ctx.ui.confirm("Schedule Report", `将以下行写入你的 crontab？\n\n${cronLine}`, { timeout: 30000 });

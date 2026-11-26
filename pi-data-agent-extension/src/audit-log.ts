@@ -38,7 +38,7 @@ export interface AuditLogEntry {
   /** 耗时毫秒 */
   durationMs: number;
   /** 结果状态 */
-  result: "success" | "error" | "blocked";
+  result: "success" | "error" | "blocked" | "cancelled";
   /** 脱敏摘要 */
   summary: string;
   /** 用户意图（如有） */
@@ -192,11 +192,17 @@ export class AuditLogManager {
     const { toolName, args, result, isError } = params;
 
     // result 状态判断
+    //
+    // v0.30：cancelled 必须单独成一态。此前只认 isError / details.blocked，
+    // 被确认门取消的调用一律落到默认的 "success" —— 评测里 9 次 load_data
+    // 全部被取消，审计日志却记成 9 次成功，直接把排查引向「建表假成功」。
     let resultStatus: AuditLogEntry["result"] = "success";
     if (isError) {
       resultStatus = "error";
     } else if ((result as any)?.details?.blocked === true) {
       resultStatus = "blocked";
+    } else if ((result as any)?.details?.cancelled === true) {
+      resultStatus = "cancelled";
     }
 
     // summary 脱敏：不包含样本、连接串、PII

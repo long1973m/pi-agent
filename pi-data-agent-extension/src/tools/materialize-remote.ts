@@ -315,7 +315,7 @@ export function createMaterializeRemoteTableTool(params: ToolRegisterParams): To
         `- 操作为只读复制，不修改远程数据。`;
       const gate = resolveConfirmGate(confirmMessage, {
         autoConfirmWrite: rt.config.autoConfirmWrite,
-        hasUi: Boolean(ctx.ui),
+        hasUi: ctx.hasUI,
       });
       if (gate.action === "block") {
         return blocked(gate.reason, { error: "confirm_gate", alias, table, target, sourceCount });

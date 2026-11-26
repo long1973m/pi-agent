@@ -105,7 +105,9 @@ export function createAskClarificationTool(params: ToolRegisterParams): ToolDefi
       }
 
       // 非交互模式：自动使用默认值
-      if (!ctx.ui) {
+      // v0.30：判定用 ctx.hasUI —— pi 在 -p/headless 下 ctx.ui 始终存在（no-op 对象），
+      // `!ctx.ui` 恒为 false，会把 headless 误当成交互环境。
+      if (!ctx.hasUI) {
         const answer: ClarificationAnswer = {
           value: defaultOption.id,
           isDefault: true,

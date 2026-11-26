@@ -88,13 +88,18 @@ export function countTopLevelStatements(code: string): number {
 /**
  * 破坏性 SQL 判定（autoConfirmWrite 不豁免）。
  * 入参须是 code 骨架，避免字符串里的 'DROP' 误判。
+ *
+ * 注意：`CREATE OR REPLACE TABLE/VIEW` 刻意不在此列。它覆盖的是 session 里
+ * 由工具自己建的表（load_data / transform_data 的产物），不是用户的源文件；
+ * 把它算作「破坏性」会让 autoConfirmWrite 这条显式放行通道对建表永远失效
+ * （v0.30 实测：load_data 在 autoConfirmWrite=true 下仍然拒绝建表）。
+ * 覆盖已有表的风险由 confirm 门承担——它仍是 write 分类，不是静默放行。
  */
 export function isDestructiveSql(code: string): boolean {
   const upper = code.toUpperCase();
   if (/\b(?:DROP|TRUNCATE)\b/.test(upper)) return true;
   if (/\bALTER\s+(?:TABLE|DATABASE|SCHEMA|USER|ROLE)\b/.test(upper)) return true;
   if (/\b(?:GRANT|REVOKE)\b/.test(upper)) return true;
-  if (/\bCREATE\s+OR\s+REPLACE\s+(?:TABLE|VIEW)\b/.test(upper)) return true;
   // DELETE/UPDATE 没有 WHERE = 全表影响
   if (/\bDELETE\b/.test(upper) && !/\bWHERE\b/.test(upper)) return true;
   if (/\bUPDATE\b/.test(upper) && !/\bWHERE\b/.test(upper)) return true;
@@ -1231,7 +1236,9 @@ export class SecurityChecker {
       /\bDROP\s+/i,
       /\bTRUNCATE\s+/i,
       /\bALTER\s+(TABLE|DATABASE|SCHEMA)\s+/i,
-      /\bCREATE\s+(TABLE|VIEW|INDEX|SCHEMA|DATABASE|TABLE\s+IF\s+NOT\s+EXISTS)\s+/i,
+      // v0.30：`CREATE OR REPLACE ...` 此前匹配不上 CREATE+表类型，落到 unknown，
+      // 于是「覆盖已有表」被当成无法归类、每次都要确认，且 autoConfirmWrite 也放不出去。
+      /\bCREATE\s+(?:OR\s+REPLACE\s+|TEMP(?:ORARY)?\s+)?(TABLE|VIEW|INDEX|SCHEMA|DATABASE|TABLE\s+IF\s+NOT\s+EXISTS)\s+/i,
       /\bCOPY\s+/i,
       /\bEXPORT\s+DATABASE\b/i,
       /\bIMPORT\s+DATABASE\b/i,
@@ -1306,6 +1313,74 @@ export class SecurityChecker {
       confirmMessage: messages || strictest.confirmMessage,
       matchedPattern: strictest.matchedPattern,
     };
+  }
+
+  /**
+   * 建表检查（load_data 等「工具自建表」专用，v0.30）
+   *
+   * 为什么需要单独的入口：`CREATE OR REPLACE TABLE <t> AS SELECT ... FROM read_csv(...)`
+   * 是工具把用户白名单内的文件读进扩展自己的 session.duckdb，既不写源文件，
+   * 也不碰用户数据库。它走通用的「写操作 → 用户确认」链条时，在 headless
+   * （`pi -p` / `opensd` 等）下必然卡住：pi 的 ctx.ui 是个 no-op 对象，
+   * `confirm()` 恒返回 false，于是每次加载都被取消（v0.30 评测实测 9/9 取消）。
+   *
+   * 这里保留两道真边界，去掉的只是「交互确认」：
+   * 1. 源文件必须在路径白名单内（越界按配置 block / confirm）
+   * 2. 建表体必须是纯查询：DROP / TRUNCATE / ALTER / INSERT / UPDATE / DELETE /
+   *    COPY / ATTACH / CREATE 一律拒绝
+   * 另外仍执行 SQL 内嵌路径白名单检查（read_csv('...') 里的路径）。
+   */
+  checkTableBuild(params: { filePath?: string; sql: string }): SecurityCheckResult {
+    // 1) 源文件路径
+    if (params.filePath) {
+      const pathCheck = this.checkPath(params.filePath);
+      if (pathCheck.action !== "allow") return pathCheck;
+    }
+
+    const normalized = params.sql.trim();
+    const { code, forbidden } = lexSql(normalized);
+    if (forbidden.length > 0) {
+      return { action: "block", reason: forbidden[0] };
+    }
+    if (countTopLevelStatements(code) > 1) {
+      return {
+        action: "block",
+        reason: "Multiple SQL statements are not allowed. Submit one statement per call.",
+        matchedPattern: "multiple_statements",
+      };
+    }
+
+    // 2) 只接受 `<前缀> CREATE [OR REPLACE] TABLE <标识符> AS <查询>` 这一形态。
+    //    code 骨架里标识符内容已置空（保留引号），所以 `"[^"]*"` 能匹配带引号的表名。
+    const prefix = /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+(?:"[^"]*"|[A-Za-z_][\w$]*)\s+AS\s+/i.exec(code);
+    if (!prefix) {
+      return {
+        action: "block",
+        reason:
+          "load_data 只能执行建表语句（CREATE [OR REPLACE] TABLE <表名> AS SELECT ...）。" +
+          "如需改表请使用 transform_data。",
+        matchedPattern: "table_build_shape",
+      };
+    }
+
+    // 3) 建表体必须是纯查询
+    const body = code.slice(prefix[0].length);
+    const forbiddenInBody = /\b(?:DROP|TRUNCATE|ALTER|INSERT|UPDATE|DELETE|COPY|ATTACH|DETACH|GRANT|REVOKE|CREATE|PRAGMA|CALL|EXPORT|IMPORT)\b/i.exec(body);
+    if (forbiddenInBody) {
+      return {
+        action: "block",
+        reason: `建表语句的数据来源必须是一条只读查询，检测到 ${forbiddenInBody[0].toUpperCase()}。`,
+        matchedPattern: "table_build_body",
+      };
+    }
+
+    // 4) 内嵌文件路径（read_csv('...') 等）仍在白名单内
+    const pathViolation = this.findSqlPathViolation(normalized);
+    if (pathViolation) {
+      return { action: "block", reason: pathViolation };
+    }
+
+    return { action: "allow" };
   }
 }
 

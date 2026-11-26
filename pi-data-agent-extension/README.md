@@ -2,7 +2,7 @@
 
 基于 [Pi Extension API](https://pi.dev) + DuckDB 的数据分析智能体扩展：让 Pi 具备加载数据、SQL 查询、可视化、生成报告的完整分析能力，并以数据字典、查询记忆、表卡片三层知识库沉淀分析资产。
 
-当前版本：**v0.29.0**（2026-11-23）。v0.29 起网页端可以自己加项目：填 MySQL / SQLite，或把一个已有文件夹直接登记成项目；项目之间切换后在行内点「打开」，会为那个项目另起一个面板（对话跟着项目走）。v0.23 起 Dashboard 已是工作台：查询 Tab 直接跑只读 SQL 并可存口径/固定看板，定时任务与告警可在面板内管理；数据接入支持多 Sheet / 编码 / 多文件 / zip·gz / JSON flatten。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)。
+当前版本：**v0.30.0**（2026-11-26）。v0.30 修 headless 下 `load_data` 建表被确认门静默取消的问题（`hasUi` 误判 + `CREATE OR REPLACE` 未归类 + 审计把 `cancelled` 记成 `success`）；v0.29 起网页端可以自己加项目：填 MySQL / SQLite，或把一个已有文件夹直接登记成项目；项目之间切换后在行内点「打开」，会为那个项目另起一个面板（对话跟着项目走）。v0.23 起 Dashboard 已是工作台：查询 Tab 直接跑只读 SQL 并可存口径/固定看板，定时任务与告警可在面板内管理；数据接入支持多 Sheet / 编码 / 多文件 / zip·gz / JSON flatten。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)。
 
 ## 功能概览
 
@@ -178,6 +178,7 @@ pi-data-agent-extension/
 
 ## 版本历史
 
+- **v0.30**（修复）：headless（`pi -p`、无 UI）下 `load_data` 建表被确认门静默取消——三处叠加缺陷。① `hasUi: Boolean(ctx.ui)` 误判：pi 在 headless 下注入 no-op UI 对象，`ctx.ui` 恒为 truthy，确认门走 `confirm` 分支而 `confirm()` 恒返回 false；改用 `ctx.hasUI`（6 个工具同步修正）。② `CREATE OR REPLACE TABLE` 未被 `classifySql` 识别（落到 unknown），且被 `isDestructiveSql` 误列为破坏性，`autoConfirmWrite` 也放不出去；新增 `SecurityChecker.checkTableBuild` 专管建表（只允许 `CREATE [OR REPLACE] TABLE <名> AS <只读查询>`，数据体禁写操作，路径仍走白名单）。③ 审计日志把 `details.cancelled` 落成 `success`，掩盖了 9/9 取消的事实；新增 `cancelled` 态。另有 16 项回归测试（`src/eval/v030-headless-load.test.ts`）。评测复跑：0 次 cancelled，8 张表落地，310s → 225s。
 - **v0.29**：网页端建项目（本地文件夹 / MySQL / SQLite 统一入口）+ 切换项目直接开新面板；`pida` 安装方式改为「本地目录安装 + 包装脚本」，避免 `npm install -g` 带出第二个 `pi`。
 - **v0.28**：连接数据库入口可见化、SQLite 文件连接与路径白名单授权、共享 DuckDB 扩展缓存。
 - **v0.27**：远程表在工作台可见（数据页 / AI 上下文 / 版本号动态化）。

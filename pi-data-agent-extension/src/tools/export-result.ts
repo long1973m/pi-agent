@@ -249,7 +249,7 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
         `SQL: ${sql.length > 200 ? `${sql.slice(0, 200)}...` : sql}`;
       const gate = resolveConfirmGate(confirmMessage, {
         autoConfirmWrite: rt.config.autoConfirmWrite,
-        hasUi: Boolean(ctx.ui),
+        hasUi: ctx.hasUI,
       });
       if (gate.action === "block") {
         return {

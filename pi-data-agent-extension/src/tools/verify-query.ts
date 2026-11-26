@@ -177,7 +177,8 @@ export function createVerifyQueryTool(params: ToolRegisterParams): ToolDefinitio
               };
             }
             // 撤销确认门（spec §3.2）：有 UI 弹确认；无 UI 时该动作来自用户显式指令，直接执行
-            if (ctx.ui) {
+            // v0.30：用 ctx.hasUI —— headless 下 ctx.ui 依然存在（no-op），`if (ctx.ui)` 恒真。
+            if (ctx.hasUI) {
               const confirmed = await ctx.ui.confirm("Verify Query", `确认撤销已验证口径 ${args.id}？撤销后同类问题不再自动沿用。`, {
                 timeout: 30000,
               });

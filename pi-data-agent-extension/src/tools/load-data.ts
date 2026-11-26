@@ -1557,7 +1557,10 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
       //    解包出的临时文件在 tmpdir 里，不应拿来做白名单判定）。
       //    SQL 预览用原始路径，仅做模式匹配。
       const sql = `CREATE OR REPLACE TABLE ${tableName} AS SELECT * FROM ${buildDuckDBReadSql(rawFiles[0], format === "excel" ? "csv" : format, args.read_options)}`;
-      const check = rt.security.checkOperation({ filePath: rawFiles[0], sql });
+      // v0.30：建表走 checkTableBuild —— 路径白名单 + 建表体只读，但不要求交互确认。
+      // 原因见 security.ts 的同名方法注释：headless 下 ctx.ui 是 no-op，confirm() 恒 false，
+      // 用通用写操作门会让每一次 load 都被静默取消（评测实测 9/9）。
+      const check = rt.security.checkTableBuild({ filePath: rawFiles[0], sql });
       if (check.action === "block") {
         return {
           content: [{ type: "text", text: `Security blocked: ${check.reason}` }],
@@ -1567,7 +1570,7 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
       if (check.action === "confirm") {
         const gate = resolveConfirmGate(check.confirmMessage!, {
           autoConfirmWrite: rt.config.autoConfirmWrite,
-          hasUi: Boolean(ctx.ui),
+          hasUi: ctx.hasUI,
         });
         if (gate.action === "block") {
           return {
@@ -1604,7 +1607,7 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
               `是否继续加载？`;
             const gate = resolveConfirmGate(confirmMsg, {
               autoConfirmWrite: rt.config.autoConfirmWrite,
-              hasUi: Boolean(ctx.ui),
+              hasUi: ctx.hasUI,
             });
             if (gate.action === "block") {
               return {
@@ -1647,12 +1650,12 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
       }
 
       if (files.length > 1 || mode === "append") {
-        // 安全：逐个原始输入过路径/SQL 检查
+        // 安全：逐个原始输入过路径/SQL 检查（v0.30：建表用 checkTableBuild，不要求交互确认）
         let securityConfirm: string | null = null;
         for (const file of rawFiles) {
           const previewFormat = args.format ? detectFormat(file, args.format) : detectFormat(file);
           const previewSql = `CREATE OR REPLACE TABLE ${tableName} AS SELECT * FROM ${buildDuckDBReadSql(file, previewFormat === "excel" ? "csv" : previewFormat, args.read_options)}`;
-          const check = rt.security.checkOperation({ filePath: file, sql: previewSql });
+          const check = rt.security.checkTableBuild({ filePath: file, sql: previewSql });
           if (check.action === "block") {
             return {
               content: [{ type: "text", text: `Security blocked: ${check.reason}` }],
@@ -1666,7 +1669,7 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
         if (securityConfirm) {
           const gate = resolveConfirmGate(securityConfirm, {
             autoConfirmWrite: rt.config.autoConfirmWrite,
-            hasUi: Boolean(ctx.ui),
+            hasUi: ctx.hasUI,
           });
           if (gate.action === "block") {
             return {
@@ -1704,7 +1707,7 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
             `最大文件 ${largestPath} 约 ${formatFileSize(largestSize)}，批量加载可能消耗大量内存/磁盘，是否继续？`;
           const gate = resolveConfirmGate(message, {
             autoConfirmWrite: rt.config.autoConfirmWrite,
-            hasUi: Boolean(ctx.ui),
+            hasUi: ctx.hasUI,
           });
           if (gate.action === "block") {
             return {
@@ -1820,7 +1823,7 @@ export function createLoadDataTool(params: ToolRegisterParams): ToolDefinition {
             const message = `将加载 ${sheets.length} 个 sheet 为独立表：${sheets.join("、")}。sheet 较多会建多张表并生成字典，是否继续？`;
             const gate = resolveConfirmGate(message, {
               autoConfirmWrite: rt.config.autoConfirmWrite,
-              hasUi: Boolean(ctx.ui),
+              hasUi: ctx.hasUI,
             });
             if (gate.action === "block") {
               return {

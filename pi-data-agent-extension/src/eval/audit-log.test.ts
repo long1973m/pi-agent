@@ -123,6 +123,20 @@ async function runAuditLogTests(): Promise<void> {
   assert("blocked: marked as blocked", blockedEntry?.result === "blocked");
 
   // ========================================================================
+  // AL7b: 被确认门取消的结果标记为 cancelled（v0.30）
+  // ========================================================================
+  console.log("\n[AL7b] Cancelled status");
+  auditLog.recordStart("tc6b", "load_data", { file_path: "data/x.csv", table_name: "x" });
+  auditLog.recordEnd({ toolCallId: "tc6b", result: { details: { cancelled: true } }, isError: false });
+
+  const cancelledEntry = auditLog.getRecent(10).find((e) => e.toolCallId === "tc6b");
+  assert(
+    "cancelled: marked as cancelled (not success)",
+    cancelledEntry?.result === "cancelled",
+    `got ${cancelledEntry?.result}`
+  );
+
+  // ========================================================================
   // AL8: SQL 中的 PII 被脱敏
   // ========================================================================
   console.log("\n[AL8] PII masking in SQL and userIntent");

@@ -58,7 +58,7 @@ export function createTransformDataTool(params: ToolRegisterParams): ToolDefinit
         ?? `Write operation: "${args.sql.slice(0, 80)}${args.sql.length > 80 ? "..." : ""}". Proceed?`;
       const gate = resolveConfirmGate(msg, {
         autoConfirmWrite: rt.config.autoConfirmWrite,
-        hasUi: Boolean(ctx.ui),
+        hasUi: ctx.hasUI,
       });
       if (gate.action === "block") {
         return {

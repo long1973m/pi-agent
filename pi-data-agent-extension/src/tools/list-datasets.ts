@@ -6,7 +6,12 @@
  */
 
 import type { ToolDefinition, AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "@sinclair/typebox";
 import type { ToolRegisterParams } from "./tool-context.js";
+
+// 空参数也必须给合法的 JSON Schema：`{}` 不是 object schema，
+// Open Design 等严格网关会直接 400，整个会话起不来。
+const ListDatasetsParams = Type.Object({});
 
 export function createListDatasetsTool(params: ToolRegisterParams): ToolDefinition {
   return {
@@ -15,7 +20,7 @@ export function createListDatasetsTool(params: ToolRegisterParams): ToolDefiniti
     description:
       "List all loaded tables in DuckDB with row counts, column counts, and source information. " +
       "Shows both local tables (main schema) and attached SQLite databases (with alias prefix).",
-    parameters: {} as never, // 无参数
+    parameters: ListDatasetsParams,
     execute: async (
       toolCallId: string,
       args: Record<string, never>,
