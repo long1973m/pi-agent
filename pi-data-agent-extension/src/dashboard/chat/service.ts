@@ -30,6 +30,7 @@ import type {
   ChatSnapshot,
   PendingDialog,
 } from "./types.js";
+import type { AnswerCard } from "../../trust/answer-card.js";
 import { createLogger } from "../../utils/logger.js";
 
 const logger = createLogger("dashboard-chat");
@@ -99,6 +100,11 @@ export class ChatService implements WebUIBridge {
 
   private unsubscribe: (() => void) | null = null;
   private currentAssistantId: string | null = null;
+  /**
+   * v0.31 AC-3：本轮（从最近一条用户消息起）攒下的答案卡。
+   * 助手消息结束时挂到 `item.cards`，再清空。
+   */
+  private turnCards: AnswerCard[] = [];
   /** 已发出但尚未被 message_start 回显的用户消息数量 */
   private pendingUserEcho = 0;
   private disposed = false;
@@ -579,6 +585,9 @@ export class ChatService implements WebUIBridge {
 
   private handleMessageStart(message: ChatMessageLike): void {
     if (message?.role === "user") {
+      // v0.31 AC-3：上一轮若没收尾（中断/直接停在工具结果上），
+      // 把攒下的卡片补挂到最后一条助手消息上，再开新一轮。
+      this.flushTurnCards();
       if (this.pendingUserEcho > 0) {
         this.pendingUserEcho -= 1;
         return;
@@ -650,6 +659,13 @@ export class ChatService implements WebUIBridge {
     item.thinking = final.thinking;
     item.streaming = false;
     item.error = final.error;
+    // v0.31 AC-3：卡片只挂在「这一轮的收尾消息」上。
+    // stopReason=toolUse 的中间消息只是工具调用的载体，不挂卡，
+    // 否则一张卡会散落在几个空壳气泡上。
+    if (final.stopReason !== "toolUse" && this.turnCards.length > 0) {
+      item.cards = this.turnCards;
+      this.turnCards = [];
+    }
 
     this.emit("item_end", {
       itemId: id,
@@ -657,8 +673,30 @@ export class ChatService implements WebUIBridge {
       thinking: item.thinking,
       error: item.error ?? null,
       stopReason: final.stopReason,
+      cards: item.cards ?? null,
     });
     this.emitState();
+  }
+
+  /**
+   * v0.31 AC-3：把攒下的卡片挂到最后一条助手消息上。
+   *
+   * 正常路径是 `handleMessageEnd` 自己消费；这里是兜底——一轮里有卡片但助手消息
+   * 没有正常收尾（用户中断、模型报错）时，卡不能凭空消失。
+   */
+  private flushTurnCards(): void {
+    if (this.turnCards.length === 0) return;
+    const cards = this.turnCards;
+    this.turnCards = [];
+    for (let i = this.items.length - 1; i >= 0; i -= 1) {
+      const item = this.items[i];
+      if (item.role === "assistant") {
+        item.cards = [...(item.cards ?? []), ...cards];
+        return;
+      }
+      // 工具条目可以被跳过；遇到用户消息说明本轮没有助手消息可挂，放弃
+      if (item.role === "user") return;
+    }
   }
 
   private handleToolStart(callId: string, name: string, args: unknown): void {
@@ -700,7 +738,12 @@ export class ChatService implements WebUIBridge {
       images: images.length > 0 ? images : undefined,
       isError,
       running: false,
+      card: parsed.card,
     };
+
+    // v0.31 AC-3：卡片攒到本轮，等助手消息结束时一起挂上去。
+    // 放在这里而不是像素级地挂到助手 item 上，是因为工具结束时助手消息可能还没开始。
+    if (parsed.card) this.turnCards.push(parsed.card);
 
     if (item) {
       item.tool = tool;
@@ -864,10 +907,15 @@ function parseAssistantMessage(message: ChatMessageLike): {
  *
  * 图片只保留 dataUrl 供调用方写入有界附件缓存，避免把 base64 塞进时间线/SSE。
  */
-function toolResultContent(result: unknown): { text: string; images: ChatAttachment[] } {
-  if (!result || typeof result !== "object") return { text: "", images: [] };
+function toolResultContent(result: unknown): {
+  text: string;
+  images: ChatAttachment[];
+  card?: AnswerCard;
+} {
+  const card = answerCardOf(result);
+  if (!result || typeof result !== "object") return { text: "", images: [], card };
   const content = (result as { content?: unknown }).content;
-  if (!Array.isArray(content)) return { text: "", images: [] };
+  if (!Array.isArray(content)) return { text: "", images: [], card };
 
   const texts: string[] = [];
   const images: ChatAttachment[] = [];
@@ -883,7 +931,26 @@ function toolResultContent(result: unknown): { text: string; images: ChatAttachm
       });
     }
   }
-  return { text: texts.join("\n"), images };
+  return { text: texts.join("\n"), images, card };
+}
+
+/**
+ * v0.31 AC-3：从工具结果里取答案卡。
+ *
+ * 只认 `details.answerCard`，且必须长得像一张卡（cardVersion + caliber + outlet）。
+ * 工具回传的内容一律当作不可信数据看：字段不对就当没有，不尝试修补。
+ */
+function answerCardOf(result: unknown): AnswerCard | undefined {
+  if (!result || typeof result !== "object") return undefined;
+  const details = (result as { details?: unknown }).details;
+  if (!details || typeof details !== "object") return undefined;
+  const card = (details as { answerCard?: unknown }).answerCard;
+  if (!card || typeof card !== "object") return undefined;
+  const typed = card as Partial<AnswerCard>;
+  if (typed.cardVersion !== 1) return undefined;
+  if (!typed.caliber || typeof typed.caliber !== "object") return undefined;
+  if (typeof typed.outlet !== "string") return undefined;
+  return typed as AnswerCard;
 }
 
 function truncate(text: string): string {

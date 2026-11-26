@@ -5799,6 +5799,8 @@ pi
             if (payload.thinking !== undefined) item.thinking = payload.thinking;
             item.error = payload.error || undefined;
             item.streaming = false;
+            // v0.31 AC-3：本轮答案卡（由后端构造，前端只负责显示）
+            if (payload.cards && payload.cards.length) item.cards = payload.cards;
             this.replaceItem(item);
           }
           // v0.25: 一轮回答结束 → 刷新「AI 注入」常驻条（快照在此刻已写入）

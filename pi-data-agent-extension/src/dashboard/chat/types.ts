@@ -3,6 +3,7 @@
  */
 
 import type { UIDialogMethod } from "../../bin/web-ui-context.js";
+import type { AnswerCard } from "../../trust/answer-card.js";
 
 /** 时间线条目角色 */
 export type ChatItemRole = "user" | "assistant" | "tool" | "notice";
@@ -37,6 +38,8 @@ export interface ChatToolState {
   images?: ChatAttachmentRef[];
   isError?: boolean;
   running: boolean;
+  /** v0.31 AC-3：工具回传的答案卡（目前 query_data / sql_runner / visualize / export_result / run_analysis_template） */
+  card?: AnswerCard;
 }
 
 /** 消息流中的一条记录 */
@@ -60,6 +63,11 @@ export interface ChatItem {
   error?: string;
   /** 助手消息是否仍在流式输出 */
   streaming?: boolean;
+  /**
+   * v0.31 AC-3：本轮工具调用产生的答案卡（按产生顺序）。
+   * 卡片由代码构造，助手文本改不动它；一轮里多次查询就按顺序堆。
+   */
+  cards?: AnswerCard[];
 }
 
 /** 等待应答的对话框 */
