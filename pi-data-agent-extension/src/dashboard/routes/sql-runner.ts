@@ -23,7 +23,17 @@ import type { DashboardDependencies } from "../server.js";
 import { SecurityChecker, validateWrappableSql } from "../../security.js";
 import { loadConfig, toSecurityConfig } from "../../config.js";
 import { extractSqlTableNames } from "../../hooks/l2-injection.js";
-import { ProvenanceStore, isTrustPipelineEnabled } from "../../trust/index.js";
+import { listDefaultCalibers } from "../../metrics/default-calibers.js";
+import { knownAliasesOf } from "../services/connection-config-store.js";
+import {
+  ProvenanceStore,
+  isTrustPipelineEnabled,
+  resolveAnalysisContext,
+  runDeterministicChecks,
+  buildAnswerCard,
+  summarizeResult,
+  type AnswerCard,
+} from "../../trust/index.js";
 
 const MAX_SQL_LENGTH = 20_000;
 const DEFAULT_MAX_ROWS = 5_000;
@@ -43,6 +53,8 @@ export interface SqlRunSuccess {
   truncated: boolean;
   durationMs: number;
   provenanceId?: string;
+  /** v0.31 AC-2：与 query_data 同源的答案卡 */
+  answerCard?: AnswerCard;
 }
 
 export interface SqlRunFailure {
@@ -118,27 +130,83 @@ export async function runReadOnlySql(
     });
 
     let provenanceId: string | undefined;
+    let answerCard: AnswerCard | undefined;
     if (isTrustPipelineEnabled()) {
+      // v0.31 AC-2：SQL Runner 不再硬编码 kind:"model" + checks:[]，
+      // 与 query_data 走同一套解析与确定性检查。任何一步失败都降级为模型口径，
+      // 绝不因为「解析不出可信上下文」而拒绝执行用户 SQL。
       try {
-        provenanceId = new ProvenanceStore(scope.projectDir).record({
+        const tables = extractSqlTableNames(sql);
+        let defaultCalibers: ReturnType<typeof listDefaultCalibers> = [];
+        try {
+          defaultCalibers = listDefaultCalibers(scope.projectDir);
+        } catch {
+          defaultCalibers = [];
+        }
+        const dictionary = (() => {
+          try {
+            const mgr = deps.dictionaryManager;
+            return mgr ? new Map(mgr.getAllDictionaries().map((e) => [e.tableName, e])) : undefined;
+          } catch {
+            return undefined;
+          }
+        })();
+
+        const trust = await resolveAnalysisContext(
+          { intent: sql.slice(0, 500), sql, tables, executedBy: "sql_runner" },
+          // verifiedQueries 在 dashboard 侧没有实例，传 null → 降级为模型口径
+          { verifiedQueries: null, defaultCalibers, dictionary },
+        );
+
+        const checks = await runDeterministicChecks({
+          context: trust,
+          result: {
+            columns: result.columns,
+            rows: result.rows,
+            totalRowCount: result.totalRowCount,
+            truncated: result.returnedRowCount < result.totalRowCount,
+          },
+        });
+
+        const provenance = new ProvenanceStore(scope.projectDir).record({
           executedBy: "sql_runner",
           intent: sql.slice(0, 500),
           sql,
-          tables: extractSqlTableNames(sql),
-          calibers: [
-            {
-              kind: "model",
-              name: "模型自定口径",
-              definition: "SQL Runner 直接执行（未命中已验证/默认口径）",
-              filters: [],
-            },
-          ],
-          checks: [],
-          rowCount: result.returnedRowCount,
+          tables,
+          calibers: trust.calibers,
+          checks,
+          rowCount: result.totalRowCount,
           durationMs: result.executionTimeMs,
-        }).id;
+          resultSummary: summarizeResult({
+            columns: result.columns,
+            rows: result.rows,
+            totalRowCount: result.totalRowCount,
+            truncated: result.returnedRowCount < result.totalRowCount,
+          }),
+        });
+        provenanceId = provenance.id;
+
+        try {
+          answerCard = buildAnswerCard({
+            context: trust,
+            sql,
+            question: sql.slice(0, 500),
+            result: {
+              columns: result.columns,
+              rows: result.rows,
+              totalRowCount: result.totalRowCount,
+              truncated: result.returnedRowCount < result.totalRowCount,
+            },
+            checks,
+            outlet: "sql_runner",
+            provenanceId,
+            knownAliases: knownAliasesOf(scope.projectDir),
+          });
+        } catch {
+          // 卡片构造失败不影响 SQL 结果
+        }
       } catch {
-        // provenance 失败不影响查询结果
+        // provenance / 解析失败不影响查询结果
       }
     }
 
@@ -151,6 +219,7 @@ export async function runReadOnlySql(
       truncated: result.truncated,
       durationMs: result.executionTimeMs ?? 0,
       provenanceId,
+      answerCard,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -188,6 +257,7 @@ export function createSqlRunnerRouter(deps: DashboardDependencies): Router {
         truncated: outcome.truncated,
         durationMs: outcome.durationMs,
         provenanceId: outcome.provenanceId ?? null,
+        answerCard: outcome.answerCard ?? null,
       },
       meta: { requestId: randomUUID() },
     });

@@ -24,8 +24,12 @@ import { withPythonInstallHint } from "../utils/env-check.js";
 import { extractSqlTableNames } from "../hooks/l2-injection.js";
 import { computeVerifiedFingerprint } from "../hooks/verified-queries.js";
 import { listDefaultCalibers } from "../metrics/default-calibers.js";
+import { knownAliasesOf } from "../dashboard/services/connection-config-store.js";
 import {
   resolveAnalysisContext,
+  buildAnswerCard,
+  summarizeResult,
+  type AnswerCard,
   runDeterministicChecks,
   ProvenanceStore,
   isTrustPipelineEnabled,
@@ -156,10 +160,16 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
       }
 
       let provenanceId: string | undefined;
-      const recordProvenance = async (rowCount: number): Promise<void> => {
+      // v0.31 AC-2：图表也带卡片，artifact 指向生成的图，方便从卡片追溯产物
+      let answerCard: AnswerCard | undefined;
+      const recordProvenance = async (
+        rowCount: number,
+        resultView?: { columns: Array<{ name: string; type?: string }>; rows: unknown[][]; totalRowCount: number; truncated: boolean },
+        artifactPath?: string,
+      ): Promise<void> => {
         if (!trustEnabled || !trust) return;
         try {
-          const checks = await runDeterministicChecks({ context: trust });
+          const checks = await runDeterministicChecks({ context: trust, result: resultView });
           const prov = new ProvenanceStore(config.projectConfigDir).record({
             executedBy: "visualize",
             intent: trust.input.intent,
@@ -173,8 +183,27 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
             checks,
             rowCount,
             durationMs: Date.now() - startedAt,
+            resultSummary: resultView ? summarizeResult(resultView) : undefined,
           });
           provenanceId = prov.id;
+
+          if (resultView) {
+            try {
+              answerCard = buildAnswerCard({
+                context: trust,
+                sql: executedSql,
+                question: trust.input.intent,
+                result: resultView,
+                checks,
+                outlet: "visualize",
+                provenanceId,
+                knownAliases: knownAliasesOf(config.projectConfigDir),
+                artifact: artifactPath ? { kind: "chart", path: artifactPath } : undefined,
+              });
+            } catch {
+              // 卡片构造失败不影响图表
+            }
+          }
         } catch {
           // provenance 是审计增强，写入失败不影响图表
         }
@@ -323,7 +352,16 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
             };
           }
 
-          await recordProvenance(actualRowCount);
+          await recordProvenance(
+            actualRowCount,
+            {
+              columns: previewResult.columns,
+              rows: previewResult.rows,
+              totalRowCount: totalRowCount > 0 ? totalRowCount : actualRowCount,
+              truncated: sampled,
+            },
+            echartsResult.outputPath,
+          );
           const provenanceLine = provenanceId ? `\n🔍 provenance: ${provenanceId}` : "";
           const successMsg =
             `Interactive chart generated successfully.\n` +
@@ -352,6 +390,7 @@ export function createVisualizeTool(params: ToolRegisterParams): ToolDefinition 
               columns: availableColumns,
               csvPath,
               provenanceId,
+              answerCard,
               caliber: trust?.calibers[0]
                 ? { kind: trust.calibers[0].kind, name: trust.calibers[0].name }
                 : undefined,
