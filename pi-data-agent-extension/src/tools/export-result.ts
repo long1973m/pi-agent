@@ -24,12 +24,16 @@ import { formatFileSize } from "../utils/format.js";
 import { extractSqlTableNames } from "../hooks/l2-injection.js";
 import { computeVerifiedFingerprint } from "../hooks/verified-queries.js";
 import { listDefaultCalibers } from "../metrics/default-calibers.js";
+import { knownAliasesOf } from "../dashboard/services/connection-config-store.js";
 import {
   resolveAnalysisContext,
   runDeterministicChecks,
   ProvenanceStore,
   isTrustPipelineEnabled,
+  buildAnswerCard,
+  summarizeResult,
   CALIBER_KIND_LABELS,
+  type AnswerCard,
   type Provenance,
 } from "../trust/index.js";
 
@@ -274,10 +278,13 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
       let chartSheetNames: string[] = [];
 
       /** 记录 provenance；失败不阻断导出 */
-      const recordProvenance = async (rowCount: number): Promise<Provenance | null> => {
+      const recordProvenance = async (
+        rowCount: number,
+        resultView?: { columns: Array<{ name: string; type?: string }>; rows: unknown[][]; totalRowCount: number; truncated: boolean },
+      ): Promise<Provenance | null> => {
         if (!trustEnabled || !trust) return null;
         try {
-          const checks = await runDeterministicChecks({ context: trust });
+          const checks = await runDeterministicChecks({ context: trust, result: resultView });
           return new ProvenanceStore(rt.config.projectConfigDir).record({
             executedBy: "export_result",
             intent: trust.input.intent,
@@ -291,9 +298,38 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
             checks,
             rowCount,
             durationMs: Date.now() - startedAt,
+            resultSummary: resultView ? summarizeResult(resultView) : undefined,
           });
         } catch {
           return null;
+        }
+      };
+
+      /**
+       * v0.31 AC-2：导出也带卡片。
+       * xlsx 的 summary sheet 直接吃卡片核心字段，保证「同一答案在对话里和在
+       * Excel 里口径一致」。
+       */
+      const buildCardForExport = async (
+        resultView: { columns: Array<{ name: string; type?: string }>; rows: unknown[][]; totalRowCount: number; truncated: boolean } | undefined,
+        prov: Provenance | null,
+      ): Promise<AnswerCard | undefined> => {
+        if (!trustEnabled || !trust) return undefined;
+        try {
+          const checks = await runDeterministicChecks({ context: trust, result: resultView });
+          return buildAnswerCard({
+            context: trust,
+            sql,
+            question: trust.input.intent,
+            result: resultView,
+            checks,
+            outlet: "export_result",
+            provenanceId: prov?.id,
+            knownAliases: knownAliasesOf(rt.config.projectConfigDir),
+            artifact: { kind: "file", path: outputPath },
+          });
+        } catch {
+          return undefined;
         }
       };
 
@@ -352,6 +388,8 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
       const recovery = await executeWithRecovery(
         async () => {
           let rowCount: number;
+          /** v0.31 AC-2：五个出口都要回传答案卡，卡片放在 details 里而不是正文里 */
+          let answerCard: AnswerCard | undefined;
 
           if (format === "xlsx") {
             // XLSX：DuckDB COPY TO 不支持该格式，查询结果集后组装 workbook 写出。
@@ -402,8 +440,16 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
               chartResults.push({ name: chart.name, result: chartResult });
             }
 
-            const prov = await recordProvenance(queryResult.rows.length);
+            const exportResultView = {
+              columns: queryResult.columns,
+              rows: queryResult.rows,
+              totalRowCount: queryResult.totalRowCount ?? queryResult.rows.length,
+              truncated: (queryResult.totalRowCount ?? queryResult.rows.length) > queryResult.rows.length,
+            };
+            const prov = await recordProvenance(queryResult.rows.length, exportResultView);
             if (prov) provenanceId = prov.id;
+            const card = await buildCardForExport(exportResultView, prov);
+            answerCard = card;
 
             const workbook = XLSX.utils.book_new();
             const dataSheet = XLSX.utils.aoa_to_sheet([
@@ -421,6 +467,8 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
               columnCount: queryResult.columns.length,
               provenanceId: prov?.id,
               notes: args.summary,
+              // v0.31：卡片核心字段写进 summary，保证 Excel 与对话口径一致
+              card,
             });
             XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(summaryRows), "summary");
 
@@ -455,6 +503,9 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
             const prov = await recordProvenance(rowCount);
             writeProvenanceSidecar(prov);
             provenanceId = prov?.id;
+            // v0.31：流式导出（CSV/JSON/Parquet）拿不到结果集，
+            // 卡片仍按口径/时间窗/检查项生成，只是没有预览行——不猜数据。
+            answerCard = await buildCardForExport(undefined, prov);
           }
 
           // 获取文件大小
@@ -513,6 +564,7 @@ export function createExportResultTool(params: ToolRegisterParams): ToolDefiniti
               caliber: trust?.calibers[0]
                 ? { kind: trust.calibers[0].kind, name: trust.calibers[0].name }
                 : undefined,
+              answerCard,
             },
           };
         },
@@ -556,6 +608,8 @@ function buildSummarySheet(input: {
   columnCount: number;
   provenanceId?: string;
   notes?: string;
+  /** v0.31：同一答案在 Excel 里也要能回答「口径/时间窗/数据源/检查项」 */
+  card?: AnswerCard;
 }): Array<Array<string | number>> {
   const rows: Array<Array<string | number>> = [
     ["field", "value"],
@@ -566,9 +620,41 @@ function buildSummarySheet(input: {
     ["executed_sql", input.sql],
     ["provenance_id", input.provenanceId ?? ""],
   ];
+
+  const card = input.card;
+  if (card) {
+    // 卡片存在的字段才写；推导不出的留空，不补默认值
+    rows.push(["caliber_kind", card.caliber.kind]);
+    rows.push(["caliber_name", card.caliber.name]);
+    rows.push(["caliber_definition", card.caliber.definition]);
+    if (card.caliber.granularity) rows.push(["granularity", card.caliber.granularity]);
+    if (card.sample.unit) rows.push(["sample_unit", card.sample.unit]);
+    if (card.window?.start || card.window?.end) {
+      rows.push(["window_start", card.window.start ?? ""]);
+      rows.push(["window_end", card.window.end ?? ""]);
+    }
+    if (card.window?.dataCutoff) rows.push(["data_cutoff", card.window.dataCutoff]);
+    if (card.dataSources && card.dataSources.length > 0) {
+      rows.push([
+        "data_source",
+        card.dataSources.map((s) => (s.label ? `${s.kind}:${s.label}` : s.kind)).join(", "),
+      ]);
+    }
+    if (card.exclusions && card.exclusions.length > 0) {
+      rows.push(["exclusions", card.exclusions.join("; ")]);
+    }
+    const problems = card.checks.filter((c) => c.status !== "pass");
+    rows.push(["checks_status", problems.length === 0 ? "pass" : problems.map((c) => `${c.id}:${c.status}`).join(", ")]);
+  }
+
   if (input.notes && input.notes.trim().length > 0) {
     rows.push([], ["notes"]);
     for (const line of input.notes.split(/\r?\n/)) rows.push([line]);
+  }
+  const caveats = input.card?.caveats;
+  if (caveats && caveats.length > 0) {
+    rows.push([], ["caveats"]);
+    for (const line of caveats) rows.push([line]);
   }
   return rows;
 }
