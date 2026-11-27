@@ -1,6 +1,6 @@
 # Pi Data Agent — 项目地图
 
-> 生成：2026-11-19（v0.23）｜更新：2026-11-26（v0.30.0）｜依据 commit：`dbc316b`｜工作树含 v0.30 未提交改动
+> 生成：2026-11-19（v0.23）｜更新：2026-11-27（v0.31.0）｜依据 commit：`a5b41ba`
 
 ## 1. 它是什么
 
@@ -121,16 +121,17 @@ pi -e ./dist/index.js
 
 证据：
 
-- 最新提交 `dbc316b docs(v0.29.1)`；工作树有 v0.30 改动（headless 建表修复）待提交。
-- git tag 只到 `v0.23.0`；v0.25–v0.30 没有补 tag，版本记录在 commit 与 npm。
-- 文档记录测试：115 文件 / 1059 用例（1058 passed / 1 skipped，2026-11-26，v0.30 改动后复测）。
-- **v0.24 未交付**：答案卡/分析链只有 `specs/v0.24-EXECUTION_SPEC.md`，`src` 里没有对应实现。
+- 最新提交 `a5b41ba feat(v0.31): 报告复用答案卡字段`；工作树干净。
+- git tag 只到 `v0.23.0`；v0.25–v0.31 没有补 tag，版本记录在 commit 与 npm。
+- 文档记录测试：122 文件 / 1138 用例（1137 passed / 1 skipped，2026-11-27，v0.31 改动后复测）。
+- **v0.31.0 已交付**：答案卡（AC-1~AC-4）+ EX-2 复制 Markdown。卡片由代码生成、模型无写权；五个出口（query_data / sql_runner / visualize / run_analysis_template / export_result）都回传 `details.answerCard`；对话时间线、会话报告、分析报告三处复用同一份 `trust/card-read.ts` 校验。
+- **v0.32 / v0.33 未开始**：CT-1~CT-3（分析上下文与下钻）、EX-1/EX-3 + KC-1~KC-3。
 
 | 下一步 | 改哪里 | 风险 |
 |--------|--------|------|
 | 先跑 `npm test` + `npm run bench:regression` 确认现状 | 无代码改动 | 低 |
 | 修已知缺口：定时报告不进报告库、网页上传半旁路 | `report-index.ts`、`routes/upload.ts` | 低 |
-| 决定是否重启 v0.24：先做答案卡，只接 `query_data` 一个出口 | `src/trust/` + `src/tools/query-data.ts` | 中 |
+| 开工 v0.32：分析上下文状态 + 下钻（CT-1~CT-3） | `src/analysis/context.ts` + dashboard 下钻 | 中 |
 
 ## 7. 不用管 + 坑
 
