@@ -49,6 +49,7 @@ import { createContextRouter } from "./routes/context.js";
 import { createScheduledTasksRouter } from "./routes/scheduled-tasks.js";
 import { createProjectsRouter } from "./routes/projects.js";
 import { createChatRouter } from "./routes/chat.js";
+import { createChainsRouter } from "./routes/chains.js";
 import { createExploreRouter } from "./routes/explore.js";
 import { createSqlRunnerRouter } from "./routes/sql-runner.js";
 import { createProjectContext } from "./middleware/project-context.js";
@@ -216,6 +217,8 @@ export async function createDashboardServer(
   app.use(createOverviewRouter(deps));
   // v0.25: 上下文注入检查器（只读，GET 无需写令牌）
   app.use(createContextRouter(deps));
+  // v0.32 CT-3: 分析链（按项目作用域读写，走写令牌）
+  app.use(createChainsRouter(deps));
   app.use(createScheduledTasksRouter(deps));
 
   // v0.10.1: 上传成功后不再自动触发表卡片 LLM 起草（前端 AI 入口已撤除）；
