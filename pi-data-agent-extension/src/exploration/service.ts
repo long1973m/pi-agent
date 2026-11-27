@@ -255,6 +255,49 @@ export class ExploreService {
     };
   }
 
+  /**
+   * v0.33 EX-3：导出看板快照用。
+   *
+   * 与 cardData 的区别：
+   * - 一次跑完全部卡片，顺序与看板一致
+   * - 单卡超时更紧（默认 5s）——导出是批量动作，不能一张卡拖住整页
+   * - 单卡失败不抛错，记在 error 上，其余卡片照常导出（快照宁可缺一卡也要出得来）
+   * - 仍然走完整安全链：结构校验 + 只读/路径检查（runCardSql 内部）
+   */
+  async snapshotCards(
+    engine: DuckDBEngine,
+    options: { timeoutMs?: number } = {},
+  ): Promise<Array<{ card: DashboardCard; data?: CardData; error?: string }>> {
+    const stored = new DashboardStore(this.projectDir).read();
+    const cards = stored?.payload.cards ?? [];
+    const timeoutMs = Math.max(500, options.timeoutMs ?? 5_000);
+
+    const results: Array<{ card: DashboardCard; data?: CardData; error?: string }> = [];
+    for (const card of cards) {
+      const { result, error } = await runCardSql(
+        card,
+        (sql) => engine.query(sql, timeoutMs),
+        this.security,
+      );
+      if (!result) {
+        results.push({ card, error: error ?? "SQL 执行失败" });
+        continue;
+      }
+      results.push({
+        card,
+        data: {
+          cardId: card.id,
+          columns: result.columns.map((column) => column.name),
+          rows: result.rows,
+          rowCount: result.rows.length,
+          truncated: result.truncated,
+          empty: result.rows.length === 0,
+        },
+      });
+    }
+    return results;
+  }
+
   // ==========================================================================
   // 生成
   // ==========================================================================

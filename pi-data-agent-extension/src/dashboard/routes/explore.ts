@@ -19,12 +19,15 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 
 import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
 import { getExploreService, ExploreError } from "../../exploration/service.js";
 import type { CardPatch } from "../../exploration/service.js";
 import type { CardType } from "../../exploration/types.js";
+import { createSnapshot, readSnapshot } from "../services/board-snapshot-store.js";
+import { SnapshotError } from "../services/board-snapshot.js";
 
 function fail(res: Response, status: number, code: string, message: string): void {
   res.status(status).json({ error: { code, message }, meta: { requestId: randomUUID() } });
@@ -121,6 +124,65 @@ export function createExploreRouter(deps: DashboardDependencies): Router {
     } catch (err) {
       handleError(res, err);
     }
+  });
+
+  // v0.33 EX-3：导出看板快照（写令牌由全局中间件把关）
+  router.post("/api/dashboard/snapshot", async (_req: Request, res: Response) => {
+    try {
+      const scope = scopeFor(res);
+      if (!scope.engine) {
+        fail(res, 503, "ENGINE_UNAVAILABLE", scope.degradedMessage ?? "该项目数据库暂不可用");
+        return;
+      }
+      const service = serviceFor(res);
+      const dashboard = await service.getDashboard(scope.engine);
+      if (!dashboard || dashboard.cards.length === 0) {
+        fail(res, 400, "DASHBOARD_EMPTY", "看板还没有卡片，先点「重新生成」再导出快照");
+        return;
+      }
+
+      // 5s/卡：导出是批量动作，一张卡不能拖住整页
+      const results = await service.snapshotCards(scope.engine, { timeoutMs: 5_000 });
+      const saved = createSnapshot({
+        projectDir: scope.projectDir,
+        projectName: scope.project.name || "未命名项目",
+        staticDir: join(import.meta.dirname, "..", "static"),
+        cards: results,
+      });
+
+      res.json({
+        data: {
+          id: saved.id,
+          path: saved.relativePath,
+          bytes: saved.bytes,
+          cardCount: results.length,
+          failedCards: results.filter((item) => item.error).map((item) => item.card.id),
+          // 相对 API_BASE（/api）的路径；前端统一拼 `${API_BASE}${url}`，带上 /api 会拼成 /api/api
+          url: `/board/snapshots/${saved.id}`,
+        },
+        meta: { requestId: randomUUID() },
+      });
+    } catch (err) {
+      if (err instanceof SnapshotError) {
+        fail(res, err.code === "ECHARTS_MISSING" ? 500 : 400, err.code, err.message);
+        return;
+      }
+      handleError(res, err);
+    }
+  });
+
+  // v0.33 EX-3：取回已生成的快照（只认自己写的命名，路径不外扩）
+  router.get("/api/board/snapshots/:id", (req: Request, res: Response) => {
+    const scope = scopeFor(res);
+    const snapshot = readSnapshot(scope.projectDir, String(req.params.id));
+    if (!snapshot) {
+      fail(res, 404, "SNAPSHOT_NOT_FOUND", "快照不存在或已被删除");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'");
+    res.end(snapshot.html);
   });
 
   router.get("/api/dashboard/cards/:id/data", async (req: Request, res: Response) => {
