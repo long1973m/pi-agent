@@ -22,6 +22,7 @@ import {
 } from "node:fs";
 import { join, basename } from "node:path";
 import { randomUUID } from "node:crypto";
+import { extractChartImages } from "./chart-images.js";
 
 /** 报告类型 */
 type ReportType = "session" | "analysis";
@@ -319,17 +320,11 @@ function extractCharts(
   const charts: Array<{ id: string; title: string; generatedAt: string; dataset?: string }> = [];
   try {
     const content = readFileSync(filepath, "utf-8");
-    const imgRegex =
-      /<img\s+src="(data:image\/[^"]+|[^"]*\.(?:png|jpg|jpeg|svg))"[^>]*(?:alt=["']([^"']*)["'])?/gi;
-    let imgMatch;
-    while ((imgMatch = imgRegex.exec(content)) !== null) {
-      const alt = imgMatch[2] || "";
-      const src = imgMatch[1];
-      if (alt.includes("emoji") || (src.startsWith("data:") && src.length < 100))
-        continue;
+    // v0.33 EX-1：与下载共用同一套抽取规则，顺序即图片下标
+    for (const image of extractChartImages(content)) {
       charts.push({
         id: `chart_${charts.length}_${reportId}`,
-        title: alt || `图表 ${charts.length + 1}`,
+        title: image.alt || `图表 ${charts.length + 1}`,
         generatedAt: createdAt,
         dataset: datasets[0],
       });

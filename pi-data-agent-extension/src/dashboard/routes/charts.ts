@@ -3,6 +3,7 @@
  *
  * GET /api/charts?page=1&size=24&reportId=&dataset=
  * GET /api/charts/:chartId
+ * GET /api/charts/:chartId/download?format=png|svg   (v0.33 EX-1)
  */
 
 import { Router } from "express";
@@ -11,6 +12,20 @@ import { randomUUID } from "node:crypto";
 import { ChartIndexService } from "../services/chart-index.js";
 import { scopeOf, fallbackScope } from "../middleware/project-context.js";
 import type { DashboardDependencies } from "../server.js";
+
+/**
+ * 下载文件名消毒：
+ * - 去掉路径分隔符、引号、控制字符等，避免 Content-Disposition 头注入与本地落盘路径问题
+ * - 过长截断；空标题回落到 chartId
+ */
+function safeBaseName(title: string, fallback: string): string {
+  const cleaned = String(title || "")
+    .replace(/[\\/:*?"<>|%\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60);
+  return cleaned || fallback;
+}
 
 export function createChartsRouter(deps: DashboardDependencies): Router {
   const router = Router();
@@ -32,6 +47,38 @@ export function createChartsRouter(deps: DashboardDependencies): Router {
       const msg = err instanceof Error ? err.message : "获取图表列表失败";
       res.status(500).json({ error: { code: "CHARTS_LIST_ERROR", message: msg }, meta: { requestId: randomUUID() } });
     }
+  });
+
+  // v0.33 EX-1：图表下载。GET 不要求写令牌；projectDir 仍按请求解析
+  router.get("/api/charts/:chartId/download", (req: Request, res: Response) => {
+    const chartId = req.params.chartId as string;
+    if (!/^[\w-]+$/.test(chartId)) {
+      res.status(400).json({ error: { code: "INVALID_CHART_ID", message: "无效的图表 ID" }, meta: { requestId: randomUUID() } });
+      return;
+    }
+
+    const format = String(req.query.format ?? "png").toLowerCase();
+    if (format !== "png" && format !== "svg") {
+      res.status(400).json({ error: { code: "INVALID_FORMAT", message: "format 只支持 png 或 svg" }, meta: { requestId: randomUUID() } });
+      return;
+    }
+
+    const outcome = new ChartIndexService(scopeFor(res).projectDir).readAsset(chartId, format);
+    if (!outcome.ok) {
+      res.status(404).json({ error: { code: outcome.code, message: outcome.message }, meta: { requestId: randomUUID() } });
+      return;
+    }
+
+    // 头部只放 ASCII 兜底名；真实文件名走 RFC 5987 的 filename*
+    const asciiName = `chart-${chartId}.${format}`;
+    const utf8Name = `${safeBaseName(outcome.baseName, chartId)}.${format}`;
+    res.setHeader("Content-Type", outcome.mime);
+    res.setHeader("Content-Length", outcome.data.length);
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(utf8Name)}`
+    );
+    res.end(outcome.data);
   });
 
   router.get("/api/charts/:chartId", (req: Request, res: Response) => {
