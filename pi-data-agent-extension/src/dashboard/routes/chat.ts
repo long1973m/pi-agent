@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 
 import { ChatService, ClientError } from "../chat/service.js";
 import type { ChatAttachment, ChatSendInput } from "../chat/types.js";
+import { buildDrillSql, type DrillAction } from "../../analysis/drill.js";
 
 /** 单轮最多附件数 */
 const MAX_ATTACHMENTS = 4;
@@ -218,8 +219,33 @@ export function createChatRouter(chat: ChatService | null): Router {
     res.json({ data: result.state, meta: { requestId: randomUUID() } });
   });
 
+  /**
+   * v0.32 CT-2：下钻 SQL 生成。
+   *
+   * 纯计算、不执行、不改状态——所以不走租约，也不需要写令牌；
+   * 生成结果由前端交给查询页执行，执行路径原有的安全链一条不少。
+   */
+  router.post("/api/chat/drill", (req: Request, res: Response) => {
+    if (!requireChat(chat, res)) return;
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const baseSql = typeof body.baseSql === "string" ? body.baseSql : "";
+    const action = typeof body.action === "string" ? (body.action as DrillAction) : ("" as DrillAction);
+    const params = body.params && typeof body.params === "object"
+      ? (body.params as Record<string, unknown>)
+      : undefined;
+
+    const result = buildDrillSql({ baseSql, action, params });
+    if (!result.ok) {
+      fail(res, 400, "DRILL_UNSUPPORTED", result.reason);
+      return;
+    }
+    res.json({ data: result, meta: { requestId: randomUUID() } });
+  });
+
   /** 对话框应答 */
-  router.post("/api/chat/dialog", (req: Request, res: Response) => {    if (!requireChat(chat, res)) return;
+  router.post("/api/chat/dialog", (req: Request, res: Response) => {
+    if (!requireChat(chat, res)) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
     const clientId = typeof body.clientId === "string" ? body.clientId : "";
     if (!clientId) {
