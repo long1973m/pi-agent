@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Pi Data Agent Dashboard</title>
-<link rel="stylesheet" href="style.css?v=0.32.0">
+<link rel="stylesheet" href="style.css?v=0.33.0">
 <script>
   // 主题初始化（在 CSS 加载前执行，避免闪烁）
   const savedTheme = localStorage.getItem("dashboard-theme") || "dark";
@@ -137,12 +137,16 @@
         <div class="panel-header-actions">
           <span class="header-meta" id="board-meta"></span>
           <button class="btn btn-sm" type="button" onclick="BoardsModule.reload()">刷新</button>
+          <button class="btn btn-sm" type="button" id="board-snapshot-btn" onclick="BoardsModule.exportSnapshot()">导出快照</button>
           <button class="btn btn-sm btn-primary" type="button" id="board-regenerate-btn" onclick="BoardsModule.regenerate()">重新生成</button>
           <button class="btn btn-sm btn-danger" type="button" id="board-cancel-btn" onclick="BoardsModule.cancel()" hidden>取消生成</button>
         </div>
       </div>
       <div class="panel-body">
         <div class="board-banner" id="board-banner" hidden></div>
+        <div class="board-banner board-banner-success" id="board-snapshot-banner" hidden>
+          <a id="board-snapshot-link" href="#" target="_blank" rel="noopener noreferrer" hidden></a>
+        </div>
         <div class="board-grid" id="board-grid">
           <div class="empty-state-rich">
             <span class="empty-state-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg></span>
@@ -290,6 +294,7 @@
           <button class="subtab" data-subtab="metrics" onclick="Dashboard.switchSubTab('knowledge','metrics')">指标口径</button>
           <button class="subtab" data-subtab="verified" onclick="Dashboard.switchSubTab('knowledge','verified')">已验证口径</button>
           <button class="subtab" data-subtab="context" onclick="Dashboard.switchSubTab('knowledge','context')">AI 注入</button>
+          <button class="subtab" data-subtab="calibers" onclick="Dashboard.switchSubTab('knowledge','calibers')">口径</button>
         </div>
         <div class="subtab-panel active" id="knowledge-sub-dictionary">
           <section class="panel">
@@ -320,6 +325,12 @@
         <!-- v0.25: AI 注入（只读检查器；与对话页抽屉同一份数据） -->
         <div class="subtab-panel" id="knowledge-sub-context">
           <div class="panel-body" id="context-page">
+            <div class="empty-state-rich"><p class="empty-state-text">加载中…</p></div>
+          </div>
+        </div>
+        <!-- v0.33 KC-3: 口径中心（四类定义聚合 + 影响面回放） -->
+        <div class="subtab-panel" id="knowledge-sub-calibers">
+          <div class="panel-body" id="calibers-content">
             <div class="empty-state-rich"><p class="empty-state-text">加载中…</p></div>
           </div>
         </div>
@@ -473,11 +484,27 @@
       </header>
       <div class="context-drawer-body" id="context-drawer-body"></div>
     </aside>
+
+    <!-- v0.33 KC-3: 口径详情抽屉（定义全文 + 影响面 + 回放） -->
+    <div class="drawer-backdrop" id="caliber-drawer-backdrop" hidden
+         onclick="CalibersModule.closeDetail()"></div>
+    <aside class="context-drawer" id="caliber-drawer" hidden
+           role="dialog" aria-modal="true" aria-labelledby="caliber-drawer-title">
+      <header class="context-drawer-head">
+        <div>
+          <h3 id="caliber-drawer-title">口径详情</h3>
+          <p class="context-drawer-sub" id="caliber-drawer-sub"></p>
+        </div>
+        <button class="btn btn-sm btn-ghost" onclick="CalibersModule.closeDetail()"
+                aria-label="关闭">✕</button>
+      </header>
+      <div class="context-drawer-body" id="caliber-drawer-body"></div>
+    </aside>
   </main>
 </div>
 <div class="toast-container" id="toast-container"></div>
 <script src="markdown.js?v=0.28.0"></script>
-<script src="answer-card.js?v=0.32.0"></script>
-<script src="app.js?v=0.32.0"></script>
+<script src="answer-card.js?v=0.33.0"></script>
+<script src="app.js?v=0.33.0"></script>
 </body>
 </html>

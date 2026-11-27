@@ -145,6 +145,48 @@
     return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
+  /** 下载文件名消毒：去掉路径分隔符与控制字符；空格转连字符 */
+  function safeFileName(parts, fallback = "download") {
+    const base = parts
+      .filter(Boolean)
+      .join("-")
+      .replace(/[\\/:*?"<>|%\u0000-\u001f\u007f]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80)
+      .replace(/ /g, "-");
+    return base || fallback;
+  }
+
+  /** v0.33 EX-1：带项目头取二进制并触发保存（GET 不需要写令牌） */
+  async function downloadApiFile(path, fallbackName) {
+    const headers = {};
+    if (currentProjectId) headers["X-Project-Id"] = currentProjectId;
+    const res = await fetch(`${API_BASE}${path}`, { headers });
+    if (!res.ok) {
+      let msg = `下载失败（HTTP ${res.status}）`;
+      try {
+        const data = await res.json();
+        if (data && data.error && data.error.message) msg = data.error.message;
+      } catch { /* 非 JSON 错误体，用默认文案 */ }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    // 服务端给了 filename* 就用它，否则用调用方兜底名
+    const disposition = res.headers.get("Content-Disposition") || "";
+    const match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+    const name = match ? decodeURIComponent(match[1]) : fallbackName;
+
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
   // 把任意字符串安全地嵌进内联 onclick 的 JS 字面量：
   // JSON.stringify 负责加引号和转义反斜杠/引号，escapeHtml 负责属性层的 & 和 "
   const jsArg = (v) => escapeHtml(JSON.stringify(String(v ?? "")));
@@ -456,6 +498,8 @@
       AutomationModule.renderAlerts();
     } else if (tabId === "knowledge" && subId === "context") {
       ContextModule.renderPage();
+    } else if (tabId === "knowledge" && subId === "calibers") {
+      CalibersModule.load();
     }
   }
 
@@ -473,6 +517,8 @@
   function loadKnowledge() {
     DictionariesModule.load(DatasetsModule.currentTableName);
     MetricsModule.load();
+    // v0.33 KC-3: 口径中心与前面两个模块同源，进页面就拉一次（切到子 Tab 时也会刷新）
+    CalibersModule.load();
   }
 
   /** 产物 Tab：默认子 Tab 为报告，其余在切换时加载 */
@@ -1467,6 +1513,12 @@
       BoardsModule.cardData = new Map();
       RelationsModule.loaded = false;
       RelationsModule.data = null;
+      // v0.33 KC-3: 口径中心是跨项目的视图，切项目必须清缓存并关掉抽屉
+      CalibersModule.items = [];
+      CalibersModule.impact = [];
+      CalibersModule.selected = new Set();
+      CalibersModule.replayResults = [];
+      if (CalibersModule.activeId) CalibersModule.closeDetail();
       TabCardsReset();
 
       this.render();
@@ -4262,6 +4314,313 @@ pi
   };
 
   // ========================================================================
+  // Module: 口径中心（v0.33 KC-3：四类定义聚合 + 影响面回放）
+  //   GET  /api/calibers                        列表（items / counts / unusedCount / labels）
+  //   GET  /api/calibers/:id/impact?limit=20     用过该口径的答案
+  //   POST /api/calibers/:id/impact/replay       回放选中项（≤20，写令牌）
+  //   同名不合并：id 是唯一键，按 kind 分组展示。
+  // ========================================================================
+
+  const CALIBER_KIND_FALLBACK = { metric: "指标口径", default: "默认口径", verified: "已验证口径", dictionary: "字段定义" };
+  /** 回放状态徽标（五态） */
+  const CALIBER_REPLAY_LABELS = {
+    same: { text: "一致", cls: "caliber-replay-same" },
+    changed: { text: "已变化", cls: "caliber-replay-changed" },
+    no_baseline: { text: "无基线", cls: "caliber-replay-nobase" },
+    blocked: { text: "被拦截", cls: "caliber-replay-blocked" },
+    error: { text: "失败", cls: "caliber-replay-error" },
+  };
+
+  const CalibersModule = {
+    items: [],
+    counts: {},
+    labels: CALIBER_KIND_FALLBACK,
+    unusedCount: 0,
+    /** 当前筛选（空串 = 全部） */
+    kindFilter: "",
+    /** 详情里勾选要回放的 provenance */
+    selected: new Set(),
+    /** 当前打开的详情 id（抽屉关闭后清空） */
+    activeId: "",
+    impact: [],
+    replaying: false,
+    lastFocus: null,
+
+    async load() {
+      const el = document.getElementById("calibers-content");
+      if (!el) return;
+      try {
+        const res = await api.fetch("/calibers");
+        const data = res.data || {};
+        this.items = data.items || [];
+        this.counts = data.counts || {};
+        this.labels = { ...CALIBER_KIND_FALLBACK, ...(data.labels || {}) };
+        this.unusedCount = data.unusedCount || 0;
+        el.innerHTML = this.render();
+      } catch (err) {
+        el.innerHTML = `<p class="empty-state">口径加载失败：${escapeHtml(err.message)}</p>`;
+      }
+    },
+
+    /** 空态分两种：一条定义都没有 / 有定义但从未被任何答案使用 */
+    renderEmpty() {
+      if (this.items.length === 0) {
+        return `<div class="empty-state-rich">
+          <p class="empty-state-text">还没有任何口径定义。</p>
+          <p class="empty-state-hint">口径来自三处：指标口径（知识页手工维护）、已验证口径（对话里「就按这个口径」）、
+            字段字典里用户确认过的字段含义。任意一处有了定义，这里就会出现。</p>
+        </div>`;
+      }
+      return `<div class="empty-state-rich">
+        <p class="empty-state-text">没有任何答案使用过这些口径（全部 hitCount = 0）。</p>
+        <p class="empty-state-hint">定义已经存在，只是还没在查询里被命中。当 AI 用某个默认口径或已验证口径回答问题后，命中次数会累加。</p>
+      </div>`;
+    },
+
+    render() {
+      const filtered = this.kindFilter ? this.items.filter((i) => i.kind === this.kindFilter) : this.items;
+      const kinds = ["metric", "default", "verified", "dictionary"];
+      const chips = kinds
+        .map((kind) => {
+          const n = this.counts[kind] || 0;
+          return `<button class="caliber-filter${this.kindFilter === kind ? " active" : ""}"
+                    onclick="CalibersModule.setFilter('${kind}')">${escapeHtml(this.labels[kind])} <span class="count-badge">${n}</span></button>`;
+        })
+        .join("");
+
+      if (this.items.length === 0) {
+        return `<div>${this.renderEmpty()}</div>`;
+      }
+
+      const unusedNote = this.unusedCount > 0
+        ? `<p class="caliber-hint">其中 ${this.unusedCount} 条定义从未被任何答案使用（命中次数 = 0）。</p>`
+        : "";
+
+      const rows = filtered.map((item) => {
+        const hit = item.hitCount ?? 0;
+        const stateTag = item.kind !== "dictionary" && hit === 0
+          ? `<span class="tag tag-warning" title="还没有任何答案使用过">未使用</span>`
+          : "";
+        return `<tr class="caliber-row" onclick="CalibersModule.openDetail('${escapeHtml(item.id)}')">
+          <td>
+            <div class="caliber-name">${escapeHtml(item.name)}</div>
+            ${item.denominator ? `<div class="caliber-sub">分母：${escapeHtml(item.denominator)}</div>` : ""}
+            ${item.includeReturns === false ? `<div class="caliber-sub">不含退货/取消单</div>` : ""}
+          </td>
+          <td><span class="tag tag-dataset">${escapeHtml(this.labels[item.kind] || item.kind)}</span></td>
+          <td class="caliber-def">${escapeHtml(item.definition).slice(0, 140)}${item.definition && item.definition.length > 140 ? "…" : ""}</td>
+          <td>${escapeHtml(item.granularity || "—")}</td>
+          <td class="num">${item.kind === "dictionary" ? "—" : hit}</td>
+          <td>${item.lastUsedAt ? formatDate(item.lastUsedAt) : "—"}</td>
+          <td>
+            ${item.active ? `<span class="tag status-user-confirmed">启用</span>` : `<span class="tag status-ai-guessed">停用</span>`}
+            ${stateTag}
+          </td>
+        </tr>`;
+      }).join("");
+
+      const table = filtered.length === 0
+        ? `<p class="empty-state">这一类还没有口径。</p>`
+        : `<div class="table-container"><table class="data-table caliber-table">
+            <thead><tr>
+              <th>名称</th><th>类型</th><th>定义</th><th>粒度</th><th>命中次数</th><th>最近使用</th><th>状态</th>
+            </tr></thead>
+            <tbody>${rows}</tbody>
+          </table></div>`;
+
+      return `<div>
+        <div class="caliber-head">
+          <strong style="font-size:13px">口径中心</strong>
+          <span class="count-badge">${this.items.length}</span>
+          <span class="caliber-hint-inline">同名不合并：指标与已验证口径各自一行。字典字段为只读展示。</span>
+        </div>
+        <div class="caliber-filters">
+          <button class="caliber-filter${this.kindFilter === "" ? " active" : ""}" onclick="CalibersModule.setFilter('')">全部 <span class="count-badge">${this.items.length}</span></button>
+          ${chips}
+        </div>
+        ${unusedNote}
+        ${table}
+      </div>`;
+    },
+
+    setFilter(kind) {
+      this.kindFilter = kind;
+      const el = document.getElementById("calibers-content");
+      if (el) el.innerHTML = this.render();
+    },
+
+    // ------------------------------------------------------------ 详情抽屉
+
+    async openDetail(id) {
+      const item = this.items.find((i) => i.id === id);
+      if (!item) return;
+      this.activeId = id;
+      this.selected = new Set();
+      this.impact = [];
+      this.impactError = "";
+      this.replayResults = [];
+
+      const drawer = document.getElementById("caliber-drawer");
+      const backdrop = document.getElementById("caliber-drawer-backdrop");
+      if (!drawer || !backdrop) return;
+
+      this.lastFocus = document.activeElement;
+      drawer.hidden = false;
+      backdrop.hidden = false;
+      requestAnimationFrame(() => {
+        drawer.classList.add("open");
+        document.body.classList.add("drawer-open");
+      });
+
+      this.renderDetail();
+      const closeBtn = drawer.querySelector(".context-drawer-head button");
+      if (closeBtn) closeBtn.focus();
+
+      try {
+        const res = await api.fetch(`/calibers/${encodeURIComponent(id)}/impact?limit=20`);
+        this.impact = res.data?.items || [];
+      } catch (err) {
+        this.impactError = err.message;
+      }
+      this.renderDetail();
+    },
+
+    closeDetail() {
+      const drawer = document.getElementById("caliber-drawer");
+      const backdrop = document.getElementById("caliber-drawer-backdrop");
+      this.activeId = "";
+      this.selected = new Set();
+      this.replaying = false;
+      if (drawer) {
+        drawer.classList.remove("open");
+        drawer.hidden = true;
+      }
+      if (backdrop) backdrop.hidden = true;
+      document.body.classList.remove("drawer-open");
+      if (this.lastFocus && this.lastFocus.focus) this.lastFocus.focus();
+    },
+
+    renderDetail() {
+      const drawer = document.getElementById("caliber-drawer");
+      const body = document.getElementById("caliber-drawer-body");
+      const title = document.getElementById("caliber-drawer-title");
+      const sub = document.getElementById("caliber-drawer-sub");
+      const item = this.items.find((i) => i.id === this.activeId);
+      if (!drawer || !body || !item) return;
+
+      if (title) title.textContent = item.name;
+      if (sub) {
+        sub.textContent = `${this.labels[item.kind] || item.kind}｜${item.id}`;
+      }
+
+      const meta = [
+        item.granularity ? `粒度：${escapeHtml(item.granularity)}` : "",
+        item.denominator ? `分母：${escapeHtml(item.denominator)}` : "",
+        item.includeReturns === false ? "不含退货/取消单" : "",
+        item.kind === "dictionary" ? "" : `命中 ${item.hitCount ?? 0} 次`,
+        item.lastUsedAt ? `最近使用 ${formatDate(item.lastUsedAt)}` : "",
+        item.updatedAt ? `更新于 ${formatDate(item.updatedAt)}` : "",
+      ].filter(Boolean);
+
+      const replayBlocked = item.kind === "dictionary";
+      const canReplay = !replayBlocked && this.selected.size > 0 && !this.replaying;
+
+      const impactRows = this.impact.map((rec) => {
+        const checked = this.selected.has(rec.provenanceId);
+        return `<label class="caliber-impact-row">
+          <input type="checkbox" ${checked ? "checked" : ""} ${replayBlocked ? "disabled" : ""}
+                 onchange="CalibersModule.toggleSelect('${escapeHtml(rec.provenanceId)}', this.checked)">
+          <span class="caliber-impact-main">
+            <span class="caliber-impact-q">${escapeHtml(rec.question || "（无问题描述）")}</span>
+            <span class="caliber-impact-meta">
+              ${escapeHtml(rec.outlet)}｜${formatDate(rec.createdAt)}｜${rec.rowCount ?? "-"} 行
+              ${rec.hasDigest ? "" : `<span class="tag tag-warning">无结果摘要</span>`}
+            </span>
+            <code class="caliber-impact-sql">${escapeHtml(rec.sql)}</code>
+          </span>
+        </label>`;
+      }).join("");
+
+      const impactSection = this.impactError
+        ? `<p class="empty-state">影响面加载失败：${escapeHtml(this.impactError)}</p>`
+        : this.impact.length === 0
+          ? `<p class="empty-state">还没有任何答案用过这条口径。</p>`
+          : impactRows;
+
+      const resultRows = (this.replayResults || []).map((r) => {
+        const label = CALIBER_REPLAY_LABELS[r.status] || { text: r.status, cls: "" };
+        return `<div class="caliber-replay-row">
+          <span class="caliber-replay-badge ${label.cls}">${label.text}</span>
+          <code class="caliber-impact-sql">${escapeHtml(r.provenanceId)}</code>
+          <span class="caliber-impact-meta">
+            ${r.newRowCount !== undefined ? `${r.newRowCount} 行` : ""}
+            ${r.message ? `｜${escapeHtml(r.message)}` : ""}
+          </span>
+        </div>`;
+      }).join("");
+
+      body.innerHTML = `
+        <div class="context-drawer-content">
+          <div class="caliber-meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div>
+          ${item.kind === "dictionary" ? `<p class="caliber-hint">字段定义来自数据字典，只读；修改请到「字段字典」。</p>` : ""}
+          <div class="semantics-section-title">定义</div>
+          <pre class="caliber-definition">${escapeHtml(item.definition)}</pre>
+          ${item.datasets && item.datasets.length ? `<p class="caliber-hint">涉及数据集：${item.datasets.map(escapeHtml).join("、")}</p>` : ""}
+
+          <div class="semantics-section-title">用过它的答案（${this.impact.length}）</div>
+          ${replayBlocked ? `<p class="caliber-hint">字段定义不参与回放（它不是一条可重跑的查询口径）。</p>` : ""}
+          <div class="caliber-impact-list">${impactSection}</div>
+
+          ${replayBlocked ? "" : `
+            <div class="context-drawer-actions">
+              <button class="btn btn-primary btn-sm" ${canReplay ? "" : "disabled"}
+                      onclick="CalibersModule.replaySelected()">
+                ${this.replaying ? "回放中…" : `回放选中项（${this.selected.size}）`}
+              </button>
+              <span class="caliber-hint">最多 20 条；只读重跑，不改历史、不改口径。</span>
+            </div>`}
+
+          ${resultRows ? `<div class="semantics-section-title">回放结果</div><div class="caliber-replay-list">${resultRows}</div>` : ""}
+        </div>`;
+    },
+
+    toggleSelect(provenanceId, checked) {
+      if (checked) {
+        if (this.selected.size >= 20) {
+          showToast("一次最多回放 20 条", "warning");
+          this.renderDetail();
+          return;
+        }
+        this.selected.add(provenanceId);
+      } else {
+        this.selected.delete(provenanceId);
+      }
+      this.renderDetail();
+    },
+
+    async replaySelected() {
+      if (this.replaying || this.selected.size === 0) return;
+      this.replaying = true;
+      this.replayResults = [];
+      this.renderDetail();
+      try {
+        const res = await api.fetch(`/calibers/${encodeURIComponent(this.activeId)}/impact/replay`, {
+          method: "POST",
+          body: JSON.stringify({ provenanceIds: Array.from(this.selected) }),
+        });
+        this.replayResults = res.data?.results || [];
+        const changed = this.replayResults.filter((r) => r.status === "changed").length;
+        showToast(changed > 0 ? `回放完成：${changed} 条结果已变化` : "回放完成：结果一致", changed > 0 ? "warning" : "success");
+      } catch (err) {
+        showToast(`回放失败：${err.message}`, "error");
+      } finally {
+        this.replaying = false;
+        this.renderDetail();
+      }
+    },
+  };
+
+  // ========================================================================
   // Module: 图表（v0.14：GET /api/charts —— 分页 + 数据集筛选 + 放大查看 + 复制重跑）
   //   数据源字段（ChartSummary）：id / title / generatedAt / dataset /
   //   sourceReport（来源报告文件）/ sourceReportId / thumbnailUrl（可能缺省）
@@ -4338,6 +4697,7 @@ pi
             ${chart.sourceReport ? `<div class="chart-card-source num" title="来源报告文件">📄 ${escapeHtml(chart.sourceReport)}</div>` : ""}
             <div class="chart-card-actions">
               <button class="btn btn-sm btn-ghost" onclick="event.stopPropagation();ChartsModule.copyRerun('${escapeHtml(chart.id)}')">复制重跑</button>
+              <button class="btn btn-sm btn-ghost" onclick="event.stopPropagation();ChartsModule.download('${escapeHtml(chart.id)}')">下载</button>
             </div>
           </div>
         </div>
@@ -4436,6 +4796,7 @@ pi
               ${chart.sourceReport ? `<div><dt>来源报告</dt><dd class="num">${escapeHtml(chart.sourceReport)}</dd></div>` : ""}
             </dl>
             <div class="modal-footer">
+              <button class="btn btn-sm" onclick="ChartsModule.download('${escapeHtml(chart.id)}')">下载 PNG</button>
               <button class="btn btn-sm" onclick="ChartsModule.copyRerun('${escapeHtml(chart.id)}')">复制回对话重跑</button>
               <button class="btn btn-sm" data-action="close">关闭</button>
             </div>
@@ -4470,6 +4831,26 @@ pi
     /** 空状态 CTA：复制生成图表的指令 */
     copyRerunHint() {
       copyToClipboard("请运行 generate_report 生成分析报告，并把产出的图表收录到 Dashboard");
+    },
+
+    /**
+     * v0.33 EX-1：下载图表原图。
+     * 先试 PNG；服务端说没有 PNG 源（SVG 报告）时自动回落到 SVG，
+     * 回落的失败原因如实抛给用户，不静默。
+     */
+    async download(chartId, format = "png") {
+      const chart = this.items.find((c) => c.id === chartId) || {};
+      const base = safeFileName([ProjectsModule.current()?.name, chart.title || chartId], `chart-${chartId}`);
+      try {
+        await downloadApiFile(`/charts/${encodeURIComponent(chartId)}/download?format=${format}`, `${base}.${format}`);
+        showToast("已开始下载", "info");
+      } catch (err) {
+        if (format === "png" && /没有 PNG 源文件/.test(err.message)) {
+          await this.download(chartId, "svg");
+          return;
+        }
+        showToast(err.message, "error");
+      }
     },
   };
 
@@ -5258,6 +5639,10 @@ pi
 
   window.SqlHistoryModule = SqlHistoryModule;
   window.MetricsModule = MetricsModule;
+  // v0.33 KC-3 验收发现：这两个模块的内联 onclick 按钮一直点不动——
+  // 定义在 IIFE 里的 const 对 HTML 不可见，停用/启用/删除点下去就是 ReferenceError。
+  window.VerifiedQueriesModule = VerifiedQueriesModule;
+  window.CalibersModule = CalibersModule;
   window.ChartsModule = ChartsModule;
   window.MaterializationsModule = MaterializationsModule;
 
@@ -6059,9 +6444,11 @@ pi
           const src = attachment.id
             ? `${API_BASE}/chat/attachment/${encodeURIComponent(attachment.id)}`
             : "";
-          return src
-            ? `<a class="chat-thumb-link" href="${escapeHtml(src)}" target="_blank" rel="noopener noreferrer"><img class="chat-thumb chat-thumb-tool" src="${escapeHtml(src)}" alt="工具图片 ${index + 1}" title="${escapeHtml(attachment.name || "点击放大")}"></a>`
-            : "";
+          if (!src) return "";
+          return `<span class="chat-thumb-cell">
+            <a class="chat-thumb-link" href="${escapeHtml(src)}" target="_blank" rel="noopener noreferrer"><img class="chat-thumb chat-thumb-tool" src="${escapeHtml(src)}" alt="工具图片 ${index + 1}" title="${escapeHtml(attachment.name || "点击放大")}"></a>
+            <button type="button" class="chat-thumb-download" data-download-attachment="${escapeHtml(attachment.id)}" data-attachment-name="${escapeHtml(attachment.name || `图 ${index + 1}`)}" title="下载这张图">下载</button>
+          </span>`;
         }).join("");
         const imagesBlock = toolImages ? `<div class="chat-thumbs">${toolImages}</div>` : "";
         // v0.31 AC-3：工具条目自己也带卡（折叠在详情里，不抢正文）
@@ -7153,10 +7540,14 @@ pi
     status: null,
     cardData: new Map(),
     charts: [],
+    /** v0.33 EX-1：cardId → ECharts 实例，下载 PNG 时按卡片取 */
+    chartInstances: new Map(),
     editingId: null,
     pollTimer: null,
     eventsBound: false,
     resizeBound: false,
+    /** v0.33 EX-3：导出快照进行中（防连点） */
+    snapshotting: false,
 
     async load(force = false) {
       if (this.loaded && !force) {
@@ -7218,6 +7609,48 @@ pi
       }
     },
 
+    /**
+     * v0.33 EX-3：导出看板快照。
+     * 服务端跑一遍卡片 SQL，生成单文件 HTML（ECharts 内联、无外链），
+     * 生成完直接把文件路径告诉用户，也可以当场在新标签打开。
+     */
+    async exportSnapshot() {
+      if (this.snapshotting) return;
+      if (!this.data || !this.data.cards || this.data.cards.length === 0) {
+        showToast("看板还没有卡片，先点「重新生成」", "warning");
+        return;
+      }
+      this.snapshotting = true;
+      const btn = document.getElementById("board-snapshot-btn");
+      if (btn) { btn.disabled = true; btn.textContent = "生成中…"; }
+      try {
+        const res = await api.fetch("/dashboard/snapshot", { method: "POST" });
+        const data = res.data || {};
+        const failed = Array.isArray(data.failedCards) ? data.failedCards.length : 0;
+        showToast(
+          `快照已生成：${data.path || data.id}${failed ? `（${failed} 张卡片导出失败）` : ""}`,
+          failed ? "warning" : "success",
+          6000,
+        );
+        if (data.url) {
+          // 快照是静态页，按需打开；不自动弹窗打断当前操作
+          const link = document.getElementById("board-snapshot-link");
+          const banner = document.getElementById("board-snapshot-banner");
+          if (link) {
+            link.href = `${API_BASE}${data.url}`;
+            link.hidden = false;
+            link.textContent = `打开快照（${data.path}）`;
+          }
+          if (banner) banner.hidden = false;
+        }
+      } catch (err) {
+        showToast(err.message, "error", 6000);
+      } finally {
+        this.snapshotting = false;
+        if (btn) { btn.disabled = false; btn.textContent = "导出快照"; }
+      }
+    },
+
     async cancel() {
       try {
         await api.fetch("/explore/cancel", { method: "POST" });
@@ -7233,6 +7666,8 @@ pi
       if (cancelBtn) cancelBtn.hidden = !active;
       const regenBtn = document.getElementById("board-regenerate-btn");
       if (regenBtn) regenBtn.disabled = active;
+      const snapshotBtn = document.getElementById("board-snapshot-btn");
+      if (snapshotBtn) snapshotBtn.disabled = active || this.snapshotting;
 
       if (active && !this.pollTimer) {
         this.pollTimer = setInterval(async () => {
@@ -7309,6 +7744,7 @@ pi
         try { chart.dispose(); } catch { /* 已释放 */ }
       });
       this.charts = [];
+      this.chartInstances.clear();
 
       const cards = this.data ? this.data.cards : [];
       if (cards.length === 0) {
@@ -7369,6 +7805,7 @@ pi
           <span class="board-card-tag">${typeLabel}</span>
           <span class="board-card-actions">
             ${editing ? "" : `<button class="btn btn-sm btn-ghost" type="button" data-edit-card="${escapeHtml(card.id)}">编辑</button>`}
+            ${editing || !["line", "bar", "pie", "scatter"].includes(card.type) ? "" : `<button class="btn btn-sm btn-ghost" type="button" data-download-card="${escapeHtml(card.id)}">下载 PNG</button>`}
             <button class="btn btn-sm btn-ghost" type="button" data-delete-card="${escapeHtml(card.id)}">删除</button>
           </span>
         </div>
@@ -7428,6 +7865,7 @@ pi
           const chart = window.echarts.init(container);
           chart.setOption(option);
           this.charts.push(chart);
+          this.chartInstances.set(card.id, chart);
           if (!this.resizeBound) {
             this.resizeBound = true;
             window.addEventListener("resize", () => {
@@ -7531,8 +7969,43 @@ pi
         const deleteButton = event.target.closest("[data-delete-card]");
         if (deleteButton) {
           await this.deleteCard(deleteButton.dataset.deleteCard);
+          return;
+        }
+        const downloadButton = event.target.closest("[data-download-card]");
+        if (downloadButton) {
+          this.downloadCardPng(downloadButton.dataset.downloadCard);
         }
       });
+    },
+
+    /**
+     * v0.33 EX-1：看板图表卡导出 PNG。
+     * 用 ECharts 自己的 getDataURL（2 倍像素）——这就是屏幕上看到的那张图，
+     * 不重新查询、不重新渲染，不会因为重跑而与屏上不一致。
+     */
+    downloadCardPng(cardId) {
+      const chart = this.chartInstances.get(cardId);
+      if (!chart) {
+        showToast("图表还没渲染完成，稍后再试", "warning");
+        return;
+      }
+      const card = this.data ? (this.data.cards || []).find((c) => c.id === cardId) : null;
+      const title = card ? card.title : cardId;
+      let dataUrl;
+      try {
+        dataUrl = chart.getDataURL({ type: "png", pixelRatio: 2, backgroundColor: "transparent" });
+      } catch (err) {
+        showToast(`导出失败：${err.message}`, "error");
+        return;
+      }
+      const link = document.createElement("a");
+      const base = safeFileName([ProjectsModule.current()?.name, title], `board-card-${cardId}`);
+      link.href = dataUrl;
+      link.download = `${base}.png`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      showToast("已开始下载", "info");
     },
 
     async saveCard(id) {
@@ -7804,6 +8277,19 @@ pi
     if (removeBtn) { void ChainsModule.remove(removeBtn.getAttribute("data-chain-remove"), removeBtn); return; }
     const copyBtn = e.target.closest("[data-chain-copy]");
     if (copyBtn) { ChainsModule.copyDraft(copyBtn.getAttribute("data-chain-copy"), copyBtn); return; }
+
+    // v0.33 EX-1：对话里的图表缩略图下载（附件缓存走既有 GET /api/chat/attachment/:id）
+    const attBtn = e.target.closest("[data-download-attachment]");
+    if (attBtn) {
+      e.preventDefault();
+      const id = attBtn.getAttribute("data-download-attachment");
+      const name = safeFileName([attBtn.getAttribute("data-attachment-name")], `attachment-${id}`);
+      const ext = /\.(png|jpe?g|gif|webp|svg)$/i.exec(name || "");
+      downloadApiFile(`/chat/attachment/${encodeURIComponent(id)}`, ext ? name : `${name}.png`)
+        .then(() => showToast("已开始下载", "info"))
+        .catch((err) => showToast(err.message, "error"));
+      return;
+    }
   });
 
   // 动作切换时按需显隐字段（change 事件不冒泡也能被抓到，用捕获阶段）
@@ -7826,6 +8312,9 @@ pi
     if (e.key === "Escape") {
       const reportModal = document.getElementById("report-modal");
       if (reportModal) { reportModal.remove(); return; }
+      // v0.33 KC-3: 口径详情抽屉
+      const caliberDrawer = document.getElementById("caliber-drawer");
+      if (caliberDrawer && !caliberDrawer.hidden) { CalibersModule.closeDetail(); return; }
     }
   });
 

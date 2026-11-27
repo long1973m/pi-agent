@@ -346,6 +346,15 @@ body {
   line-height: 1.6;
 }
 
+/* v0.33: 空态第二行（解释为什么空、下一步做什么） */
+.empty-state-hint {
+  max-width: 460px;
+  margin-top: var(--space-2);
+  font-size: 12px;
+  color: var(--text-low);
+  line-height: 1.6;
+}
+
 /* CTA：模板化空态用 .empty-state-actions 包裹，旧空态直接放按钮也给同样的节奏 */
 .empty-state-actions {
   display: flex;
@@ -3921,6 +3930,29 @@ body {
   cursor: zoom-in;
 }
 
+/* v0.33 EX-1：工具图片下方挂「下载」，不抢图片本身的点击放大 */
+.chat-thumb-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.chat-thumb-download {
+  font-size: 11px;
+  color: var(--text-mid);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 1px 8px;
+  cursor: pointer;
+}
+
+.chat-thumb-download:hover {
+  color: var(--brand);
+  border-color: var(--brand);
+}
+
 .chat-composer {
   border-top: 1px solid var(--border-subtle);
   padding-top: var(--space-3);
@@ -4180,6 +4212,17 @@ body {
   background: var(--warning-subtle);
   color: var(--warning);
   font-size: 12px;
+}
+
+/* v0.33 EX-3：快照生成成功后的查看入口 */
+.board-banner-success {
+  background: var(--brand-subtle);
+  color: var(--brand);
+}
+.board-banner-success a {
+  color: inherit;
+  text-decoration: underline;
+  word-break: break-all;
 }
 
 .board-grid {
@@ -5312,3 +5355,85 @@ body.drawer-open .sidebar { overflow: hidden; }
   overflow: auto;
   margin: 0;
 }
+
+/* ======================================================================
+ * v0.33 KC-3：口径中心
+ * ====================================================================== */
+.caliber-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.caliber-hint-inline { font-size: 11px; color: var(--text-low); }
+.caliber-hint { font-size: 11px; color: var(--text-low); margin: 0 0 10px; }
+.caliber-filters { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.caliber-filter {
+  font-size: 11px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-mid);
+  cursor: pointer;
+}
+.caliber-filter:hover { border-color: var(--brand); color: var(--brand); }
+.caliber-filter.active { background: var(--brand-subtle); border-color: var(--brand); color: var(--brand); }
+.caliber-table tbody tr { cursor: pointer; }
+.caliber-name { font-size: 12px; color: var(--text-high); font-weight: 600; }
+.caliber-sub { font-size: 10px; color: var(--text-low); }
+.caliber-def {
+  max-width: 420px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-mid);
+  word-break: break-all;
+}
+
+/* 详情抽屉 */
+.caliber-meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--text-low); margin-bottom: var(--space-4); }
+.caliber-definition {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-deep);
+  color: var(--text-mid);
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0 0 var(--space-3);
+}
+.caliber-impact-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: var(--space-4); }
+.caliber-impact-row {
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  align-items: flex-start;
+}
+.caliber-impact-row:hover { border-color: var(--brand); }
+.caliber-impact-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.caliber-impact-q { font-size: 12px; color: var(--text-high); }
+.caliber-impact-meta { font-size: 10px; color: var(--text-low); display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.caliber-impact-sql {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-mid);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 84px;
+  overflow: auto;
+}
+.caliber-replay-list { display: flex; flex-direction: column; gap: 6px; }
+.caliber-replay-row { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 11px; color: var(--text-mid); }
+.caliber-replay-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+}
+.caliber-replay-same { background: var(--success-subtle); color: var(--success); }
+.caliber-replay-changed { background: var(--warning-subtle); color: var(--warning); }
+.caliber-replay-nobase { background: var(--surface-2); color: var(--text-mid); border-color: var(--border); }
+.caliber-replay-blocked { background: var(--warning-subtle); color: var(--warning); }
+.caliber-replay-error { background: var(--danger-subtle); color: var(--danger); }
