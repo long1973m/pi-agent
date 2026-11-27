@@ -63,9 +63,13 @@ import {
   formatPeriodCompare,
 } from "../analysis/period-compare.js";
 import { listDefaultCalibers } from "../metrics/default-calibers.js";
+import { knownAliasesOf } from "../dashboard/services/connection-config-store.js";
 import { computeVerifiedFingerprint } from "../hooks/verified-queries.js";
 import {
   resolveAnalysisContext,
+  buildAnswerCard,
+  summarizeResult,
+  type AnswerCard,
   runDeterministicChecks,
   ProvenanceStore,
   isTrustPipelineEnabled,
@@ -858,6 +862,7 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
         }
         let provenanceId: string | undefined;
         let deterministicChecks: DeterministicCheck[] = [];
+        let answerCard: AnswerCard | undefined;
         if (trustEnabled && trust) {
           try {
             deterministicChecks = await runDeterministicChecks({ context: trust, result });
@@ -870,7 +875,34 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
               checks: deterministicChecks,
               rowCount: result.totalRowCount,
               durationMs: Date.now() - startedAt,
+              resultSummary: summarizeResult(result),
             }).id;
+
+            // v0.31 AC-2：模板已经把 assumptions/limitations 算好了，直接进卡片
+            try {
+              const extraAssumptions = [
+                ...(Array.isArray((outcome.details as Record<string, unknown>).assumptions)
+                  ? ((outcome.details as Record<string, unknown>).assumptions as string[])
+                  : []),
+              ];
+              const extraLimits = Array.isArray((outcome.details as Record<string, unknown>).limitations)
+                ? ((outcome.details as Record<string, unknown>).limitations as string[])
+                : [];
+              answerCard = buildAnswerCard({
+                context: trust,
+                sql,
+                question: args.user_intent,
+                result,
+                checks: deterministicChecks,
+                outlet: "run_analysis_template",
+                provenanceId,
+                knownAliases: knownAliasesOf(rt.config.projectConfigDir),
+                assumptions: extraAssumptions,
+                caveats: extraLimits,
+              });
+            } catch {
+              // 卡片构造失败不影响模板结果
+            }
           } catch {
             // provenance 是审计增强，失败不影响模板结果
           }
@@ -887,6 +919,8 @@ export function createRunAnalysisTemplateTool(params: ToolRegisterParams): ToolD
               ? { kind: trust.calibers[0].kind, name: trust.calibers[0].name }
               : undefined,
             deterministicChecks: deterministicChecks.length > 0 ? deterministicChecks : undefined,
+            // v0.31 AC-2：卡片带上模板已算好的假设与局限，不让模型转述
+            answerCard,
           },
         };
       } catch (err) {
