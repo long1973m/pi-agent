@@ -2,7 +2,7 @@
 
 基于 [Pi Extension API](https://pi.dev) + DuckDB 的数据分析智能体扩展：让 Pi 具备加载数据、SQL 查询、可视化、生成报告的完整分析能力，并以数据字典、查询记忆、表卡片三层知识库沉淀分析资产。
 
-当前版本：**v0.31.0**（2026-11-27）。v0.31 让每个答案带一张**答案卡**：口径来源（用户/已验证/默认/字典/模型）、时间窗、样本量、确定性检查结果都由代码算出来、模型改不了，卡片在对话、会话报告、分析报告三处一致呈现，并可一键复制成 Markdown；同时给正文里的**无证据归因**加护栏——出现「因为/导致/归因于」但本轮没有对应分析或数字比较时，标为仅为假设。v0.30 修 headless 下 `load_data` 建表被确认门静默取消的问题（`hasUi` 误判 + `CREATE OR REPLACE` 未归类 + 审计把 `cancelled` 记成 `success`）；v0.29 起网页端可以自己加项目：填 MySQL / SQLite，或把一个已有文件夹直接登记成项目；项目之间切换后在行内点「打开」，会为那个项目另起一个面板（对话跟着项目走）。v0.23 起 Dashboard 已是工作台：查询 Tab 直接跑只读 SQL 并可存口径/固定看板，定时任务与告警可在面板内管理；数据接入支持多 Sheet / 编码 / 多文件 / zip·gz / JSON flatten。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)。
+当前版本：**v0.32.0**（2026-11-27）。v0.32 把「一问一答」接成一条分析线：**分析上下文**记住这一轮在看哪些表、用什么口径、时间窗与过滤（代码写入，模型只读，注入为第 10 段 prompt，≤300 字），**下钻**在答案卡上对上一轮结果再切一刀（六种动作，永远把原 SQL 整段包成子查询、绝不改写；包不了的结构直接拒绝并给出原因），**分析链**把问 → 查 → 看钉成一串可回放的步骤，每步都带入链那一刻的卡片快照，草稿由模板确定性拼装、同数据导出逐字相同。v0.31 让每个答案带一张**答案卡**：口径来源、时间窗、样本量、确定性检查结果都由代码算出来、模型改不了；同时给正文里的**无证据归因**加护栏。v0.30 修 headless 下 `load_data` 建表被确认门静默取消的问题。v0.29 起网页端可以自己加项目。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)。
 
 ## 功能概览
 
@@ -178,6 +178,7 @@ pi-data-agent-extension/
 
 ## 版本历史
 
+- **v0.32**：分析上下文 + 下钻 + 分析链。① **CT-1 分析上下文**（`src/analysis/context.ts`）：会话级记忆「表 / 数据源 / 时间窗 / 口径 / 过滤」，表与口径只由答案卡合并（代码写，模型无写权），时间窗与过滤只认用户显式设置、绝不从 SQL 反推；以 P-10 段落注入 prompt，预算 300 字，超长按 过滤 → 口径 → 数据源 逐级降级，表与时间窗永不丢。会话内存态、按项目 cwd 分桶、不落盘；对话页常驻上下文条可逐项移除。② **CT-2 下钻**（`src/analysis/drill.ts` + `POST /api/chat/drill`）：六种动作（按列拆 / Top N / 换粒度 / 对比上一窗口 / 分布 / 归因）。**不解析原 SQL**——整段包成 `SELECT … FROM (<base>) AS __drill`，所以任何合法只读查询都能下钻，不存在改写语义的错误；CTE / 集合运算 / 窗口函数 / 子查询 FROM / JOIN / 逗号多表 / 多远程别名一律 fail-closed 并给出原因。参数只认白名单（标识符正则 + `quoteSqlIdentifier`、`YYYY-MM-DD`、范围校验），生成物再跑一次 `validateWrappableSql` 自检。接口只产出 SQL、不执行——前端面板「填入查询页」，执行仍走原有安全链。③ **CT-3 分析链**（`src/chains/chain-store.ts` + `/api/chains/*`）：问 → 查 → 看钉成可回放步骤，入链时对卡片**深拷贝**做快照，之后内存怎么变都改不动已钉的步骤；每项目 50 链 / 每链 50 步，超限明确报错不静默丢弃；草稿 `renderChainMarkdown` 纯模板拼装（不调 LLM），同一份数据两次导出逐字相同。产物页新增「分析链」子 Tab。
 - **v0.31**：答案卡 + 归因护栏。卡片由代码生成（`src/trust/answer-card.ts`），模型无写权；口径来源、时间窗、样本量、确定性与局限性进卡，未知字段一律省略不猜。五个出口（`query_data` / `sql_runner` / `visualize` / `run_analysis_template` / `export_result`）都在 `details.answerCard` 回传，对话时间线、会话报告「工具卡」、分析报告「可信链路 ③」三处复用同一份 `trust/card-read.ts` 做形状校验（工具结果按不可信数据对待）。复制为 Markdown 由 `answer-card-markdown.ts` 预生成，超 16KB 按四级降级仍保一段完整结论。归因护栏 `trust/speculation.ts` 对「因为/由于/导致/原因是/归因于/这说明」做检测，本轮跑过分析模板或句子含数字比较则豁免，命中只在卡片旁标注、不改正文。开关：`PI_DATA_AGENT_SPECULATION_GUARD=off`。
 - **v0.30**（修复）：headless（`pi -p`、无 UI）下 `load_data` 建表被确认门静默取消——三处叠加缺陷。① `hasUi: Boolean(ctx.ui)` 误判：pi 在 headless 下注入 no-op UI 对象，`ctx.ui` 恒为 truthy，确认门走 `confirm` 分支而 `confirm()` 恒返回 false；改用 `ctx.hasUI`（6 个工具同步修正）。② `CREATE OR REPLACE TABLE` 未被 `classifySql` 识别（落到 unknown），且被 `isDestructiveSql` 误列为破坏性，`autoConfirmWrite` 也放不出去；新增 `SecurityChecker.checkTableBuild` 专管建表（只允许 `CREATE [OR REPLACE] TABLE <名> AS <只读查询>`，数据体禁写操作，路径仍走白名单）。③ 审计日志把 `details.cancelled` 落成 `success`，掩盖了 9/9 取消的事实；新增 `cancelled` 态。另有 16 项回归测试（`src/eval/v030-headless-load.test.ts`）。评测复跑：0 次 cancelled，8 张表落地，310s → 225s。
 - **v0.29**：网页端建项目（本地文件夹 / MySQL / SQLite 统一入口）+ 切换项目直接开新面板；`pida` 安装方式改为「本地目录安装 + 包装脚本」，避免 `npm install -g` 带出第二个 `pi`。
@@ -198,7 +199,7 @@ pi-data-agent-extension/
 | 概览 | 状态卡组（数据集/口径资产/产物/自动化）+ 待办提醒 + 最近查询 | `GET /api/overview` |
 | 数据 | 主从布局：左表清单，右详情三子 Tab（预览 / 体检 / 表卡片） | `/api/datasets*`、`/api/table-cards` |
 | 知识 | 三子 Tab：字段字典 / 指标口径 / 已验证口径 | `/api/dictionaries*`、`/api/metrics`、`/api/verified-queries` |
-| 产物 | 三子 Tab：报告 / 图表 / 本地副本 | `/api/reports`、`/api/charts`、`/api/materializations` |
+| 产物 | 四子 Tab：报告 / 图表 / 本地副本 / 分析链 | `/api/reports`、`/api/charts`、`/api/materializations`、`/api/chains` |
 | 查询 | 只读 SQL 编辑器（Ctrl/Cmd+Enter）、结果分页/复制/导出 CSV、存为已验证口径、固定到看板 | `POST /api/sql/run`、`POST /api/verified-queries`、`POST /api/dashboard/cards` |
 | 自动化 | 定时任务与告警管理：创建/编辑/暂停/恢复/立即运行/删除、告警事件历史 | `/api/scheduled-tasks*` |
 | SQL 历史 | 查询记录与意图标注 | `/api/sql-history` |

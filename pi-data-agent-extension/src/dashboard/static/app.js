@@ -449,6 +449,7 @@
       if (subId === "reports") ReportsModule.load();
       else if (subId === "charts") ChartsModule.load();
       else if (subId === "materializations") MaterializationsModule.load();
+      else if (subId === "chains") ChainsModule.load();
     } else if (tabId === "knowledge" && subId === "verified") {
       VerifiedQueriesModule.load();
     } else if (tabId === "automation" && subId === "alerts") {
@@ -480,6 +481,7 @@
     if (sub === "reports") ReportsModule.load();
     else if (sub === "charts") ChartsModule.load();
     else if (sub === "materializations") MaterializationsModule.load();
+    else if (sub === "chains") ChainsModule.load();
   }
 
   // ========================================================================
@@ -5341,6 +5343,20 @@ pi
       return (input?.value || "").trim();
     },
 
+    /**
+     * v0.32 CT-2：把外部生成的 SQL 填进编辑器。
+     * 只填不跑——执行仍要用户在这里确认，安全链一条不少。
+     */
+    fill(sql) {
+      const input = document.getElementById("query-input");
+      if (!input) return false;
+      input.value = String(sql || "");
+      input.dispatchEvent(new Event("input"));
+      switchTab("query");
+      input.focus();
+      return true;
+    },
+
     async run() {
       const sql = this.currentSql();
       const status = document.getElementById("query-status");
@@ -5941,6 +5957,21 @@ pi
       return "";
     },
 
+    /** v0.32：按 id 取整张卡（下钻 / 入链要拿 sql、columns、question） */
+    findCard(cardId) {
+      if (!cardId) return null;
+      for (const item of this.items.values()) {
+        const pools = [];
+        if (Array.isArray(item.cards)) pools.push(item.cards);
+        if (item.tool && item.tool.card) pools.push([item.tool.card]);
+        for (const pool of pools) {
+          const hit = pool.find((card) => card && card.id === cardId);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    },
+
     scheduleRender(id) {
       this.renderQueue.add(id);
       if (this.renderTimer) return;
@@ -6521,6 +6552,401 @@ pi
   };
 
   window.ChatModule = ChatModule;
+
+  // ========================================================================
+  // v0.32 CT-2: 下钻面板（挂在答案卡上）
+  //
+  // 只做两件事：把列名/日期收进来，把后端生成的 SQL 显示出来。
+  // 执行仍走查询页原有的安全链（checkSql → isReadOnly → 行数上限），
+  // 所以这里没有「直接跑」按钮——生成 ≠ 执行。
+  // ========================================================================
+
+  const DRILL_ACTION_SPECS = [
+    { id: "split_by", label: "按列拆分明细", fields: ["column"] },
+    { id: "top_n", label: "取 Top N 行", fields: ["column", "n"] },
+    { id: "change_granularity", label: "换时间粒度", fields: ["column", "unit"] },
+    { id: "compare_previous", label: "对比上一窗口", fields: ["column", "metric", "dates"] },
+    { id: "distribution", label: "分布 / 占比", fields: ["column", "bins"] },
+    { id: "attribute", label: "按维度归因", fields: ["dimension", "metric"] },
+  ];
+
+  const DRILL_UNITS = [
+    ["day", "日"], ["week", "周"], ["month", "月"], ["quarter", "季"], ["year", "年"],
+  ];
+
+  /** 卡片上可能出现的列名（columns + 时间窗字段），用于 datalist 提示 */
+  function cardColumnNames(card) {
+    const names = [];
+    for (const col of card.columns || []) {
+      if (col && typeof col.name === "string" && col.name) names.push(col.name);
+    }
+    if (card.window && card.window.column && !names.includes(card.window.column)) {
+      names.push(card.window.column);
+    }
+    return names;
+  }
+
+  const DrillModule = {
+    specs: DRILL_ACTION_SPECS,
+    card: null,
+    panel: null,
+    result: null,
+
+    /** btn 必传：同一张卡可能同时出现在工具条目与助手消息里，面板要贴着按钮找 */
+    open(cardId, btn) {
+      const card = window.ChatModule.findCard(cardId);
+      const panel = btn ? btn.closest(".ac-card")?.querySelector(".ac-panel") : null;
+      if (!card || !panel) return;
+      // 再点一次收起
+      if (panel.dataset.mode === "drill" && !panel.hidden) {
+        panel.hidden = true;
+        return;
+      }
+      this.card = card;
+      this.panel = panel;
+      this.result = null;
+      panel.dataset.mode = "drill";
+      panel.innerHTML = this.renderHtml(card, cardId);
+      panel.hidden = false;
+      this.syncFields();
+    },
+
+    renderHtml(card, cardId) {
+      const cols = cardColumnNames(card);
+      const listId = `drill-cols-${cardId}`;
+      const listAttr = cols.length ? ` list="${escapeHtml(listId)}"` : "";
+      const datalist = cols.length
+        ? `<datalist id="${escapeHtml(listId)}">${cols.map((n) => `<option value="${escapeHtml(n)}"></option>`).join("")}</datalist>`
+        : "";
+
+      const textField = (key, label, placeholder) =>
+        `<label class="ac-field" data-drill-field="${key}"><span>${label}</span><input type="text" data-drill-input="${key}" placeholder="${escapeHtml(placeholder)}"${listAttr}></label>`;
+
+      const options = this.specs.map((s) => `<option value="${s.id}">${escapeHtml(s.label)}</option>`).join("");
+      const units = DRILL_UNITS.map(([value, label]) => `<option value="${value}"${value === "month" ? " selected" : ""}>${label}</option>`).join("");
+
+      return `<div class="ac-panel-head">
+        <span class="ac-panel-title">下钻</span>
+        <select class="ac-select" data-drill-action>${options}</select>
+        <span class="ac-spacer"></span>
+        <button type="button" class="btn btn-sm btn-ghost" data-drill-close>收起</button>
+      </div>
+      ${datalist}
+      <div class="ac-panel-fields">
+        ${textField("column", "列", "列名，如 region")}
+        ${textField("dimension", "维度列", "维度列名")}
+        ${textField("metric", "指标列", "指标列名，如 amount")}
+        <label class="ac-field" data-drill-field="n"><span>行数</span><input type="number" data-drill-input="n" value="20" min="1" max="1000"></label>
+        <label class="ac-field" data-drill-field="unit"><span>粒度</span><select data-drill-input="unit">${units}</select></label>
+        <label class="ac-field" data-drill-field="bins"><span>分桶数</span><input type="number" data-drill-input="bins" min="2" max="50" placeholder="留空 = 类别占比"></label>
+        <label class="ac-field" data-drill-field="start"><span>开始日期</span><input type="date" data-drill-input="start"></label>
+        <label class="ac-field" data-drill-field="end"><span>结束日期</span><input type="date" data-drill-input="end"></label>
+      </div>
+      <div class="ac-panel-actions">
+        <button type="button" class="btn btn-sm" data-drill-run>生成 SQL</button>
+        <span class="ac-panel-hint" data-drill-hint>只生成 SQL，不执行；运行仍在查询页确认</span>
+      </div>
+      <div class="ac-panel-result" data-drill-result hidden>
+        <pre class="ac-sql" data-drill-sql></pre>
+        <div class="ac-panel-actions">
+          <button type="button" class="btn btn-sm" data-drill-fill>填入查询页</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-drill-copy>复制 SQL</button>
+        </div>
+      </div>`;
+    },
+
+    /** 按动作显隐字段：compare_previous 的「列」就是时间列 */
+    syncFields() {
+      const panel = this.panel;
+      if (!panel) return;
+      const select = panel.querySelector("[data-drill-action]");
+      const action = select ? select.value : "split_by";
+      const spec = this.specs.find((s) => s.id === action) || this.specs[0];
+      const visible = new Set(spec.fields);
+
+      panel.querySelectorAll("[data-drill-field]").forEach((label) => {
+        const key = label.getAttribute("data-drill-field");
+        const show = key === "start" || key === "end" ? visible.has("dates") : visible.has(key);
+        label.hidden = !show;
+      });
+
+      const columnLabel = panel.querySelector('[data-drill-field="column"] > span');
+      if (columnLabel) columnLabel.textContent = action === "compare_previous" ? "时间列" : "列";
+
+      // 换动作后旧结果不再对应当前参数，直接收起，避免看错
+      const resultBox = panel.querySelector("[data-drill-result]");
+      if (resultBox) resultBox.hidden = true;
+      this.result = null;
+    },
+
+    async generate() {
+      const panel = this.panel;
+      const card = this.card;
+      if (!panel || !card) return;
+
+      const select = panel.querySelector("[data-drill-action]");
+      const action = select ? select.value : "split_by";
+      const params = {};
+      panel.querySelectorAll("[data-drill-field]").forEach((label) => {
+        if (label.hidden) return;
+        const input = label.querySelector("[data-drill-input]");
+        if (!input) return;
+        const key = input.getAttribute("data-drill-input");
+        const value = String(input.value || "").trim();
+        if (!value) return;
+        params[key === "start" ? "current_start" : key === "end" ? "current_end" : key] = value;
+      });
+
+      const hint = panel.querySelector("[data-drill-hint]");
+      const resultBox = panel.querySelector("[data-drill-result]");
+      if (hint) {
+        hint.classList.remove("ac-panel-error");
+        hint.textContent = "生成中…";
+      }
+
+      try {
+        const res = await api.fetch("/chat/drill", {
+          method: "POST",
+          body: JSON.stringify({ baseSql: card.sql, action, params }),
+        });
+        const data = res.data || {};
+        this.result = { sqls: Array.isArray(data.sqls) ? data.sqls : [], description: data.description || "" };
+        const pre = panel.querySelector("[data-drill-sql]");
+        if (pre) pre.textContent = this.result.sqls.join("\n\n-- ----\n\n");
+        if (resultBox) resultBox.hidden = this.result.sqls.length === 0;
+        if (hint) hint.textContent = this.result.description || "已生成";
+      } catch (err) {
+        this.result = null;
+        if (resultBox) resultBox.hidden = true;
+        if (hint) {
+          hint.textContent = `无法下钻：${err.message}`;
+          hint.classList.add("ac-panel-error");
+        }
+      }
+    },
+
+    fill() {
+      if (!this.result || this.result.sqls.length === 0) return;
+      QueryModule.fill(this.result.sqls.join("\n\n"));
+      showToast("已填入查询页，确认后按 Ctrl / Cmd + Enter 运行", "info", 3000);
+    },
+
+    copy() {
+      if (!this.result || this.result.sqls.length === 0) return;
+      copyToClipboard(this.result.sqls.join("\n\n"));
+    },
+  };
+
+  window.DrillModule = DrillModule;
+
+  // ========================================================================
+  // v0.32 CT-3: 分析链（卡片入链 + 产物页清单）
+  //
+  // 入链钉的是**此刻**的卡片快照，之后模型再查也不会改动已钉的步骤。
+  // 草稿由后端确定性拼装，这里只负责展示与复制。
+  // ========================================================================
+
+  const ChainsModule = {
+    items: [],
+    card: null,
+    panel: null,
+
+    async openPicker(cardId, btn) {
+      const card = window.ChatModule.findCard(cardId);
+      const panel = btn ? btn.closest(".ac-card")?.querySelector(".ac-panel") : null;
+      if (!card || !panel) return;
+      if (panel.dataset.mode === "chain" && !panel.hidden) {
+        panel.hidden = true;
+        return;
+      }
+      this.card = card;
+      this.panel = panel;
+      panel.dataset.mode = "chain";
+      panel.hidden = false;
+      panel.innerHTML = `<div class="ac-panel-head">
+        <span class="ac-panel-title">加入分析链</span>
+        <span class="ac-spacer"></span>
+        <button type="button" class="btn btn-sm btn-ghost" data-chain-close>收起</button>
+      </div><p class="ac-panel-hint">加载分析链…</p>`;
+
+      await this.fetchChains();
+      if (this.panel !== panel) return;
+      panel.innerHTML = this.pickerHtml();
+    },
+
+    async fetchChains() {
+      try {
+        const res = await api.fetch("/chains");
+        this.items = (res.data && res.data.chains) || [];
+      } catch {
+        // 取不到清单不影响新建链，按空清单渲染
+        this.items = [];
+      }
+    },
+
+    pickerHtml() {
+      const options = this.items
+        .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.title)}（${c.itemCount} 步）</option>`)
+        .join("");
+      return `<div class="ac-panel-head">
+        <span class="ac-panel-title">加入分析链</span>
+        <span class="ac-spacer"></span>
+        <button type="button" class="btn btn-sm btn-ghost" data-chain-close>收起</button>
+      </div>
+      <div class="ac-panel-fields">
+        <label class="ac-field ac-field-wide"><span>加到哪条链</span><select data-chain-select>
+          <option value="">— 新建一条 —</option>${options}
+        </select></label>
+        <label class="ac-field ac-field-wide"><span>新链标题</span><input type="text" data-chain-title placeholder="${this.items.length ? "留空 = 不新建" : "例如：上季度复购率下钻"}"></label>
+        <label class="ac-field ac-field-wide"><span>这一步的备注</span><input type="text" data-chain-note placeholder="可选，写给未来的自己"></label>
+      </div>
+      <div class="ac-panel-actions">
+        <button type="button" class="btn btn-sm" data-chain-confirm>加入</button>
+        <span class="ac-panel-hint" data-chain-hint>钉住的是此刻的卡片快照，之后不会被覆盖</span>
+      </div>`;
+    },
+
+    async confirm() {
+      const panel = this.panel;
+      const card = this.card;
+      if (!panel || !card) return;
+
+      const select = panel.querySelector("[data-chain-select]");
+      const titleInput = panel.querySelector("[data-chain-title]");
+      const noteInput = panel.querySelector("[data-chain-note]");
+      const hint = panel.querySelector("[data-chain-hint]");
+
+      let chainId = select ? String(select.value || "").trim() : "";
+      const title = titleInput ? String(titleInput.value || "").trim() : "";
+      if (!chainId && !title) {
+        if (hint) hint.textContent = "选一条链，或者给新链起个标题";
+        return;
+      }
+      if (hint) {
+        hint.classList.remove("ac-panel-error");
+        hint.textContent = "写入中…";
+      }
+
+      try {
+        if (!chainId) {
+          const created = await api.fetch("/chains", { method: "POST", body: JSON.stringify({ title }) });
+          chainId = created.data && created.data.chain ? created.data.chain.id : "";
+          if (!chainId) throw new Error("新建分析链失败");
+        }
+        const res = await api.fetch(`/chains/${encodeURIComponent(chainId)}/items`, {
+          method: "POST",
+          body: JSON.stringify({
+            question: card.question,
+            sql: card.sql,
+            card,
+            note: noteInput ? String(noteInput.value || "").trim() : "",
+          }),
+        });
+        const count = res.data && res.data.chain && Array.isArray(res.data.chain.items)
+          ? res.data.chain.items.length
+          : 0;
+        if (hint) hint.textContent = `已加入（该链共 ${count} 步）`;
+        this.items = [];
+        showToast("已加入分析链", "success", 2000);
+      } catch (err) {
+        if (hint) {
+          hint.textContent = `加入失败：${err.message}`;
+          hint.classList.add("ac-panel-error");
+        }
+      }
+    },
+
+    // ------------------------------------------------------------ 产物页清单
+
+    async load() {
+      const panel = document.getElementById("chains-panel");
+      if (!panel) return;
+      showLoading("chains-panel");
+      try {
+        const res = await api.fetch("/chains");
+        this.items = (res.data && res.data.chains) || [];
+        const intro = `<p class="panel-note">分析链把「问 → 查 → 看」钉成一串可回放的步骤；每一步都带着<strong>入链那一刻</strong>的答案卡快照。草稿是确定性拼装，不调模型。</p>`;
+
+        if (this.items.length === 0) {
+          panel.innerHTML = intro + `<p class="empty-state">还没有分析链。在对话页的答案卡上点「入链」，第一步就钉下了。</p>`;
+          return;
+        }
+        panel.innerHTML = intro + `<div class="chain-list">${this.items.map((c) => this.renderRow(c)).join("")}</div>`;
+      } catch (err) {
+        showError("chains-panel", `加载失败: ${err.message}`);
+      }
+    },
+
+    renderRow(chain) {
+      return `<div class="chain-row" data-chain-id="${escapeHtml(chain.id)}">
+        <div class="chain-row-main">
+          <span class="chain-row-title">${escapeHtml(chain.title)}</span>
+          <span class="chain-row-meta">${Number(chain.itemCount) || 0} 步 · 更新于 ${escapeHtml(formatDate(chain.updatedAt))}</span>
+        </div>
+        <div class="chain-row-actions">
+          <button type="button" class="btn btn-sm" data-chain-draft="${escapeHtml(chain.id)}">草稿</button>
+          <button type="button" class="btn btn-sm btn-danger-ghost" data-chain-remove="${escapeHtml(chain.id)}">删除</button>
+        </div>
+      </div>`;
+    },
+
+    async toggleDraft(id) {
+      const row = document.querySelector(`.chain-row[data-chain-id="${CSS.escape(id)}"]`);
+      if (!row) return;
+      const existing = row.querySelector(".chain-draft-box");
+      if (existing) {
+        existing.remove();
+        return;
+      }
+      try {
+        const res = await api.fetch(`/chains/${encodeURIComponent(id)}/draft`);
+        const markdown = (res.data && res.data.markdown) || "";
+        const box = document.createElement("div");
+        box.className = "chain-draft-box";
+        const copyBtn = `<button type="button" class="btn btn-sm" data-chain-copy="${escapeHtml(id)}">复制 Markdown</button>`;
+        box.innerHTML = `<div class="chain-draft-actions">${copyBtn}<button type="button" class="btn btn-sm btn-ghost" data-chain-draft="${escapeHtml(id)}">收起</button></div><pre class="chain-draft">${escapeHtml(markdown)}</pre>`;
+        row.appendChild(box);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+
+    copyDraft(id, button) {
+      const row = document.querySelector(`.chain-row[data-chain-id="${CSS.escape(id)}"]`);
+      const pre = row ? row.querySelector(".chain-draft") : null;
+      if (!pre) return;
+      copyToClipboard(pre.textContent || "");
+      if (button) {
+        button.textContent = "已复制";
+        setTimeout(() => { button.textContent = "复制 Markdown"; }, 1600);
+      }
+    },
+
+    /** 两步确认：第一次点变「确认删除」，再点才真删 */
+    async remove(id, button) {
+      if (button && button.dataset.armed !== "1") {
+        button.dataset.armed = "1";
+        button.textContent = "确认删除";
+        button.classList.add("btn-danger");
+        setTimeout(() => {
+          if (!button.isConnected) return;
+          button.dataset.armed = "";
+          button.textContent = "删除";
+          button.classList.remove("btn-danger");
+        }, 4000);
+        return;
+      }
+      try {
+        await api.fetch(`/chains/${encodeURIComponent(id)}`, { method: "DELETE" });
+        showToast("分析链已删除", "info", 2000);
+        await this.load();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    },
+  };
+
+  window.ChainsModule = ChainsModule;
 
   // ========================================================================
   // v0.20: 自动探索 —— 关系图与判断看板
@@ -7331,11 +7757,59 @@ pi
       return;
     }
 
+    // v0.32 CT-2/CT-3：下钻 / 入链（卡片头部按钮，面板挂在同卡片下方）
+    const drillBtn = e.target.closest("[data-drill-card]");
+    if (drillBtn) {
+      e.stopPropagation();
+      window.DrillModule.open(drillBtn.getAttribute("data-drill-card"), drillBtn);
+      return;
+    }
+    const chainBtn = e.target.closest("[data-chain-card]");
+    if (chainBtn) {
+      e.stopPropagation();
+      void window.ChainsModule.openPicker(chainBtn.getAttribute("data-chain-card"), chainBtn);
+      return;
+    }
+
     // v0.18: 点击项目菜单外部时收起
     if (!e.target.closest("#project-switcher")) {
       ProjectsModule.closeMenu();
     }
   });
+
+  // v0.32：下钻 / 分析链面板内部的交互（委托到 document，面板是动态插入的）
+  document.addEventListener("click", (e) => {
+    const closeDrill = e.target.closest("[data-drill-close]");
+    if (closeDrill) {
+      const panel = closeDrill.closest(".ac-panel");
+      if (panel) panel.hidden = true;
+      return;
+    }
+    if (e.target.closest("[data-drill-run]")) { void DrillModule.generate(); return; }
+    if (e.target.closest("[data-drill-fill]")) { DrillModule.fill(); return; }
+    if (e.target.closest("[data-drill-copy]")) { DrillModule.copy(); return; }
+
+    const closeChain = e.target.closest("[data-chain-close]");
+    if (closeChain) {
+      const panel = closeChain.closest(".ac-panel");
+      if (panel) panel.hidden = true;
+      return;
+    }
+    if (e.target.closest("[data-chain-confirm]")) { void ChainsModule.confirm(); return; }
+
+    // 产物页：草稿 / 删除 / 复制
+    const draftBtn = e.target.closest("[data-chain-draft]");
+    if (draftBtn) { void ChainsModule.toggleDraft(draftBtn.getAttribute("data-chain-draft")); return; }
+    const removeBtn = e.target.closest("[data-chain-remove]");
+    if (removeBtn) { void ChainsModule.remove(removeBtn.getAttribute("data-chain-remove"), removeBtn); return; }
+    const copyBtn = e.target.closest("[data-chain-copy]");
+    if (copyBtn) { ChainsModule.copyDraft(copyBtn.getAttribute("data-chain-copy"), copyBtn); return; }
+  });
+
+  // 动作切换时按需显隐字段（change 事件不冒泡也能被抓到，用捕获阶段）
+  document.addEventListener("change", (e) => {
+    if (e.target.closest("[data-drill-action]")) DrillModule.syncFields();
+  }, true);
 
   // 全局键盘快捷键
   document.addEventListener("keydown", (e) => {

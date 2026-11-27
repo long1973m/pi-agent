@@ -17,9 +17,7 @@ import type { AnswerCard } from "../trust/answer-card.js";
 interface AnswerCardApi {
   render(card: unknown, options?: { compact?: boolean }): string;
   renderAll(cards: unknown[], options?: { compact?: boolean }): string;
-}
-
-function loadView(): AnswerCardApi {
+}function loadView(): AnswerCardApi {
   const file = join(fileURLToPath(new URL(".", import.meta.url)), "..", "dashboard", "static", "answer-card.js");
   const sandbox: { window: Record<string, unknown> } = { window: {} };
   new Function("window", readFileSync(file, "utf8"))(sandbox.window);
@@ -144,5 +142,28 @@ describe("答案卡渲染", () => {
     }));
     expect(html).toContain("本地 DuckDB");
     expect(html).toContain("MySQL:salesdb");
+  });
+
+  it("A12: v0.32 完整卡带下钻 / 入链按钮与空面板", () => {
+    const html = view.render(card());
+    expect(html).toContain('data-drill-card="card-1"');
+    expect(html).toContain('data-chain-card="card-1"');
+    expect(html).toContain('data-panel-for="card-1"');
+    // 面板默认收起：里面不预渲染任何内容
+    expect(html).toMatch(/<div class="ac-panel"[^>]*hidden><\/div>/);
+  });
+
+  it("A13: 没有 SQL 的卡下钻按钮置灰，但入链仍可用", () => {
+    const html = view.render(card({ sql: "" }));
+    expect(html).toMatch(/data-drill-card="card-1" disabled/);
+    expect(html).toContain('data-chain-card="card-1"');
+    expect(html).not.toContain('data-chain-card="card-1" disabled');
+  });
+
+  it("A14: compact 模式不给卡片头加按钮，也不加面板容器", () => {
+    const html = view.render(card(), { compact: true });
+    expect(html).not.toContain("data-drill-card");
+    expect(html).not.toContain("data-chain-card");
+    expect(html).not.toContain("ac-panel");
   });
 });

@@ -173,6 +173,8 @@
       ${caliber.granularity ? `<span class="ac-gran">${escapeHtml(caliber.granularity)}</span>` : ""}
       ${caliber.stale ? `<span class="ac-stale" title="已验证口径命中但表结构已变，未复用">口径已漂移</span>` : ""}
       <span class="ac-spacer"></span>
+      ${compact ? "" : `<button type="button" class="ac-act" data-drill-card="${escapeHtml(card.id)}"${card.sql ? "" : " disabled"} title="${card.sql ? "基于这条 SQL 再切一刀" : "这张卡没有 SQL，无法下钻"}">下钻</button>`}
+      ${compact ? "" : `<button type="button" class="ac-act" data-chain-card="${escapeHtml(card.id)}" title="把这一步连同卡片快照钉进分析链">入链</button>`}
       ${card.markdown ? `<button type="button" class="ac-copy" data-copy-card="${escapeHtml(card.id)}" title="复制为 Markdown">复制</button>` : ""}
       <span class="ac-time">${escapeHtml(formatTime(card.createdAt))}</span>
     </div>`;
@@ -209,6 +211,7 @@
       ${checksBlock(card.checks)}
       ${caveatsBlock(card.caveats)}
       ${details}
+      ${compact ? "" : `<div class="ac-panel" data-panel-for="${escapeHtml(card.id)}" hidden></div>`}
     </div>`;
   }
 

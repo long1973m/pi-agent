@@ -5236,3 +5236,79 @@ body.drawer-open .sidebar { overflow: hidden; }
 }
 .ac-copy:hover { color: var(--text-high); border-color: var(--brand); }
 .ac-copy.copied { color: var(--success); border-color: rgba(63, 214, 143, 0.4); }
+
+/* v0.32 CT-2/CT-3：卡片头部的下钻 / 入链按钮，以及它们展开的面板 */
+.ac-act {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-low);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.ac-act:hover:not([disabled]) { color: var(--brand); border-color: var(--border-strong); }
+.ac-act[disabled] { opacity: 0.4; cursor: not-allowed; }
+
+.ac-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+}
+.ac-panel-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.ac-panel-title { font-size: 11px; font-weight: 600; color: var(--text-high); }
+.ac-panel-fields { display: flex; flex-wrap: wrap; gap: 8px; }
+.ac-field { display: flex; flex-direction: column; gap: 3px; min-width: 120px; }
+.ac-field[hidden] { display: none; }
+.ac-field-wide { flex: 1 1 220px; }
+.ac-field > span { font-size: 10px; color: var(--text-low); }
+.ac-field input,
+.ac-field select,
+.ac-select {
+  font-size: 11px;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-high);
+}
+.ac-select { min-width: 130px; }
+.ac-panel-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.ac-panel-hint { font-size: 10px; color: var(--text-low); }
+.ac-panel-error { color: var(--danger); }
+.ac-panel-result { margin-top: 8px; }
+.ac-panel-result .ac-sql { max-height: 220px; overflow: auto; }
+
+/* 产物页：分析链清单 */
+.chain-list { display: flex; flex-direction: column; gap: 6px; }
+.chain-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  flex-wrap: wrap;
+}
+.chain-row-main { display: flex; flex-direction: column; gap: 2px; flex: 1 1 240px; min-width: 0; }
+.chain-row-title { font-size: 12px; color: var(--text-high); font-weight: 600; }
+.chain-row-meta { font-size: 10px; color: var(--text-low); }
+.chain-row-actions { display: flex; gap: 6px; }
+.chain-draft-box { flex: 1 1 100%; margin-top: 8px; }
+.chain-draft-actions { display: flex; gap: 6px; margin-bottom: 6px; }
+.chain-draft {
+  font-size: 11px;
+  line-height: 1.6;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-deep);
+  color: var(--text-mid);
+  white-space: pre-wrap;
+  max-height: 360px;
+  overflow: auto;
+  margin: 0;
+}

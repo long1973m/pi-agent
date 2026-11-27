@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Pi Data Agent Dashboard</title>
-<link rel="stylesheet" href="style.css?v=0.31.0">
+<link rel="stylesheet" href="style.css?v=0.32.0">
 <script>
   // 主题初始化（在 CSS 加载前执行，避免闪烁）
   const savedTheme = localStorage.getItem("dashboard-theme") || "dark";
@@ -342,6 +342,7 @@
           <button class="subtab active" data-subtab="reports" onclick="Dashboard.switchSubTab('assets','reports')">报告 <span class="count-badge" id="analysis-count">0</span></button>
           <button class="subtab" data-subtab="charts" onclick="Dashboard.switchSubTab('assets','charts')">图表</button>
           <button class="subtab" data-subtab="materializations" onclick="Dashboard.switchSubTab('assets','materializations')">本地副本</button>
+          <button class="subtab" data-subtab="chains" onclick="Dashboard.switchSubTab('assets','chains')">分析链</button>
         </div>
         <div class="subtab-panel active" id="assets-sub-reports">
           <section class="panel">
@@ -391,6 +392,14 @@
         </div>
         <div class="subtab-panel" id="assets-sub-materializations">
           <section class="panel" id="materializations-panel">
+            <div class="skeleton" aria-hidden="true">
+              <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
+            </div>
+          </section>
+        </div>
+        <!-- v0.32 CT-3：分析链清单（草稿是确定性拼装，不调模型） -->
+        <div class="subtab-panel" id="assets-sub-chains">
+          <section class="panel" id="chains-panel">
             <div class="skeleton" aria-hidden="true">
               <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
             </div>
@@ -468,7 +477,7 @@
 </div>
 <div class="toast-container" id="toast-container"></div>
 <script src="markdown.js?v=0.28.0"></script>
-<script src="answer-card.js?v=0.31.0"></script>
-<script src="app.js?v=0.31.0"></script>
+<script src="answer-card.js?v=0.32.0"></script>
+<script src="app.js?v=0.32.0"></script>
 </body>
 </html>

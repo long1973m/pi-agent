@@ -1,6 +1,6 @@
 # Pi Data Agent — 项目地图
 
-> 生成：2026-11-19（v0.23）｜更新：2026-11-27（v0.31.0）｜依据 commit：`a5b41ba`
+> 生成：2026-11-19（v0.23）｜更新：2026-11-27（v0.32.0）｜依据 commit：`4e9daaa`
 
 ## 1. 它是什么
 
@@ -121,17 +121,17 @@ pi -e ./dist/index.js
 
 证据：
 
-- 最新提交 `a5b41ba feat(v0.31): 报告复用答案卡字段`；工作树干净。
-- git tag 只到 `v0.23.0`；v0.25–v0.31 没有补 tag，版本记录在 commit 与 npm。
-- 文档记录测试：122 文件 / 1138 用例（1137 passed / 1 skipped，2026-11-27，v0.31 改动后复测）。
-- **v0.31.0 已交付**：答案卡（AC-1~AC-4）+ EX-2 复制 Markdown。卡片由代码生成、模型无写权；五个出口（query_data / sql_runner / visualize / run_analysis_template / export_result）都回传 `details.answerCard`；对话时间线、会话报告、分析报告三处复用同一份 `trust/card-read.ts` 校验。
-- **v0.32 / v0.33 未开始**：CT-1~CT-3（分析上下文与下钻）、EX-1/EX-3 + KC-1~KC-3。
+- 最新提交 `4e9daaa feat(v0.32): 分析链 CT-3（快照不可变 + 确定性草稿）`；工作树干净。
+- git tag 只到 `v0.23.0`；v0.25–v0.32 没有补 tag，版本记录在 commit 与 npm。
+- 文档记录测试：126 文件 / 1213 用例（2026-11-27，v0.32 前端补齐后复测）。
+- **v0.32.0 已交付**：分析上下文（CT-1，P-10 注入 + 上下文条）、下钻（CT-2，六个动作 + fail-closed 结构护栏）、分析链（CT-3，快照不可变 + 确定性草稿），前端入口在答案卡（下钻 / 入链）与产物页「分析链」子 Tab。
+- **v0.33 未开始**：EX-1 图表下载 / EX-3 看板快照 + KC-1~KC-3。
 
 | 下一步 | 改哪里 | 风险 |
 |--------|--------|------|
-| 先跑 `npm test` + `npm run bench:regression` 确认现状 | 无代码改动 | 低 |
+| 先跑 `npm run bench:regression`，再在浏览器里过一遍下钻 / 入链 / 草稿三条路径 | 无代码改动 | 低 |
 | 修已知缺口：定时报告不进报告库、网页上传半旁路 | `report-index.ts`、`routes/upload.ts` | 低 |
-| 开工 v0.32：分析上下文状态 + 下钻（CT-1~CT-3） | `src/analysis/context.ts` + dashboard 下钻 | 中 |
+| 开工 v0.33：图表下载 / 看板快照 + 知识卡片（EX-1/EX-3 + KC-1~KC-3） | `src/dashboard/routes/charts.ts`、`src/knowledge/` | 中 |
 
 ## 7. 不用管 + 坑
 
