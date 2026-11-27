@@ -169,6 +169,32 @@ export class MetricStore {
   }
 
   /**
+   * v0.33 KC-1：命中计数（best-effort）
+   *
+   * 口径命中发生在查询主链路上，统计只是旁路信息，因此这里【绝不抛错】：
+   * 读不到文件、条目被并发删除、revision 冲突（别人正在编辑）——一律返回 false 放弃本次计数。
+   * 也就是说 hitCount 是近似值：并发写入下可能少记几次，但不会污染指标定义、更不会拖慢查询。
+   */
+  recordHit(metricId: string, now: Date = new Date()): boolean {
+    try {
+      const data = this.atomicStore.read();
+      if (!data) return false;
+      const target = data.data.find((m) => m.id === metricId);
+      if (!target || isLegacyMetric(target)) return false;
+
+      const entries = data.data.map((m) =>
+        m.id === metricId
+          ? { ...m, hitCount: (m.hitCount ?? 0) + 1, lastUsedAt: now.toISOString() }
+          : m,
+      );
+      this.atomicStore.write(entries, data.revision, `metric:${metricId}:hit`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * 软删除（归档）；legacy 历史口径拒绝删除（保留不丢）
    */
   archive(metricId: string, expectedRevision: number): RevisionedData<MetricEntry[]> {

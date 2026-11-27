@@ -19,6 +19,7 @@ import {
   checkGranularity,
 } from "../metrics/default-calibers.js";
 import { knownAliasesOf } from "../dashboard/services/connection-config-store.js";
+import { recordCaliberHits } from "../dashboard/services/caliber-center.js";
 import {
   resolveAnalysisContext,
   runDeterministicChecks,
@@ -358,6 +359,21 @@ export function createQueryDataTool(params: ToolRegisterParams): ToolDefinition 
                 resultSummary: summarizeResult(result),
               });
               provenanceId = provenance.id;
+
+              // v0.33 KC-1：默认口径实际参与了解读 → 记一次命中。
+              // 放在 provenance 成功之后（代表"这次答案真用上了该口径"），且整段失败静默：
+              // 统计是旁路信息，绝不能让一次计数失败影响查询。
+              if (trust.defaultMatches.length > 0) {
+                try {
+                  recordCaliberHits(
+                    rt.config.projectConfigDir,
+                    trust.defaultMatches.map((m) => m.id),
+                    now,
+                  );
+                } catch {
+                  // 忽略
+                }
+              }
 
               // v0.31 AC-2：卡片在这里组装，与其他出口共用同一个构造器。
               // 任何异常都只让卡片缺席，不影响本次查询结果。

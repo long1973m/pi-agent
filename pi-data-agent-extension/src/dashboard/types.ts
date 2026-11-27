@@ -190,6 +190,10 @@ export interface MetricEntry {
   includeReturns?: boolean;
   /** v0.16 D-1: 是否启用（缺省 true；false 为用户停用默认口径） */
   active?: boolean;
+  /** v0.33 KC-1: 命中次数（best-effort 统计；旧数据无此字段 → 视为 0） */
+  hitCount?: number;
+  /** v0.33 KC-1: 最后命中时间（ISO 8601） */
+  lastUsedAt?: string;
 }
 
 /** v0.16 D-2: 度量粒度 */

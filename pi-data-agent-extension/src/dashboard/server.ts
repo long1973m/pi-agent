@@ -52,6 +52,7 @@ import { createChatRouter } from "./routes/chat.js";
 import { createChainsRouter } from "./routes/chains.js";
 import { createExploreRouter } from "./routes/explore.js";
 import { createSqlRunnerRouter } from "./routes/sql-runner.js";
+import { createCalibersRouter } from "./routes/calibers.js";
 import { createProjectContext } from "./middleware/project-context.js";
 import { ProjectRegistry, makeProjectId } from "./services/project-registry.js";
 import { ProjectEnginePool } from "./services/project-scope.js";
@@ -236,6 +237,8 @@ export async function createDashboardServer(
   app.use(createMaterializationsRouter(deps));
   app.use(createSqlHistoryRouter(deps));
   app.use(createMetricsRouter(deps));
+  // v0.33 KC-1: 口径中心（四类定义聚合，只读 GET）
+  app.use(createCalibersRouter(deps));
   app.use(createVerifiedQueriesRouter(deps));
   app.use(createTableCardsRouter(deps));
 
