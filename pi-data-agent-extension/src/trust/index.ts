@@ -25,6 +25,13 @@ export type {
   BuildAnswerCardInput,
   ResultSummary,
 } from "./answer-card.js";
+export { renderAnswerCardMarkdown, MAX_MARKDOWN_BYTES } from "./answer-card-markdown.js";
+export {
+  detectUnsupportedCausality,
+  isSpeculationGuardEnabled,
+  splitSentences,
+} from "./speculation.js";
+export type { SpeculationResult } from "./speculation.js";
 
 /**
  * Trust Pipeline 开关（默认开启）。

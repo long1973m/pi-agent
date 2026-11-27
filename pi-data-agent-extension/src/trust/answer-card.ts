@@ -16,6 +16,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 import { GRANULARITY_LABELS } from "../metrics/default-calibers.js";
 import { maskPII } from "../pii-guard.js";
+import { renderAnswerCardMarkdown } from "./answer-card-markdown.js";
 import type { CheckResultView } from "./checks.js";
 import type {
   AnalysisContext,
@@ -106,6 +107,8 @@ export interface AnswerCard {
   /** 允许 `alias.table` 限定名，不做归一化（归一会让回放对不上） */
   tables: string[];
   artifact?: { kind: "chart" | "file"; path?: string; id?: string };
+  /** v0.31 EX-2：预览行里有被脱敏的单元格（复制 Markdown 时注明） */
+  piiMasked?: boolean;
   /** EX-2 注入，≤16KB */
   markdown?: string;
 }
@@ -184,7 +187,16 @@ export function buildAnswerCard(input: BuildAnswerCardInput): AnswerCard {
     if (columns.length > 0) card.columns = columns;
 
     if (result.rows.length > 0) {
-      card.rows = result.rows.slice(0, MAX_PREVIEW_ROWS).map((row) => row.map(maskCell));
+      let masked = false;
+      card.rows = result.rows.slice(0, MAX_PREVIEW_ROWS).map((row) =>
+        row.map((cell) => {
+          const value = maskCell(cell);
+          if (!masked && typeof cell === "string" && value !== cell) masked = true;
+          return value;
+        }),
+      );
+      // v0.31 EX-2：复制 Markdown 时要注明脱敏
+      if (masked) card.piiMasked = true;
       if (result.rows.length > MAX_PREVIEW_ROWS) card.truncated = true;
     }
 
@@ -200,6 +212,14 @@ export function buildAnswerCard(input: BuildAnswerCardInput): AnswerCard {
 
   const caveats = deriveCaveats(checks, input.caveats);
   if (caveats.length > 0) card.caveats = caveats;
+
+  // v0.31 EX-2：复制 Markdown 预生成，前端「复制」按钮直接用，不再往返一次服务端。
+  // 只做字符串拼接，不碰网络也不查库；失败就只是没有这个字段。
+  try {
+    card.markdown = renderAnswerCardMarkdown(card);
+  } catch {
+    // 忽略
+  }
 
   return card;
 }
