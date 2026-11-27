@@ -50,6 +50,7 @@ import { createScheduledTasksRouter } from "./routes/scheduled-tasks.js";
 import { createProjectsRouter } from "./routes/projects.js";
 import { createChatRouter } from "./routes/chat.js";
 import { createChainsRouter } from "./routes/chains.js";
+import { createMapsRouter } from "./routes/maps.js";
 import { createExploreRouter } from "./routes/explore.js";
 import { createSqlRunnerRouter } from "./routes/sql-runner.js";
 import { createCalibersRouter } from "./routes/calibers.js";
@@ -220,6 +221,8 @@ export async function createDashboardServer(
   app.use(createContextRouter(deps));
   // v0.32 CT-3: 分析链（按项目作用域读写，走写令牌）
   app.use(createChainsRouter(deps));
+  // v0.34 MP-2: 分析地图（同一套项目作用域与写令牌；须在 createProjectContext 之后）
+  app.use(createMapsRouter(deps));
   app.use(createScheduledTasksRouter(deps));
 
   // v0.10.1: 上传成功后不再自动触发表卡片 LLM 起草（前端 AI 入口已撤除）；

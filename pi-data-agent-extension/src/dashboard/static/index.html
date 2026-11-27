@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Pi Data Agent Dashboard</title>
-<link rel="stylesheet" href="style.css?v=0.33.0">
+<link rel="stylesheet" href="style.css?v=0.34.0">
 <script>
   // 主题初始化（在 CSS 加载前执行，避免闪烁）
   const savedTheme = localStorage.getItem("dashboard-theme") || "dark";
@@ -55,6 +55,7 @@
     <ul class="nav-list">
       <li class="nav-item" data-tab="chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg>对话</li>
       <li class="nav-item" data-tab="board"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg>看板</li>
+      <li class="nav-item" data-tab="map"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="6" rx="1.5"/><rect x="14" y="3" width="7" height="6" rx="1.5"/><rect x="8" y="15" width="8" height="6" rx="1.5"/><path d="M6.5 9v3h11V9"/><path d="M12 12v3"/></svg>地图</li>
       <li class="nav-item active" data-tab="overview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>概览</li>
       <li class="nav-item" data-tab="data"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>数据</li>
       <li class="nav-item" data-tab="query"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>查询</li>
@@ -156,6 +157,49 @@
         </div>
         <div class="board-rejected" id="board-rejected" hidden></div>
       </div>
+    </div>
+
+    <!-- ===================== 地图（v0.34 分析地图） ===================== -->
+    <div id="tab-map" class="tab-panel">
+      <div class="panel-header map-toolbar" id="map-toolbar">
+        <div class="map-toolbar-left">
+          <label class="map-select-label" for="map-select">地图</label>
+          <select class="select map-select" id="map-select" data-map-switch aria-label="选择分析地图">
+            <option value="">还没有地图</option>
+          </select>
+          <span class="map-toolbar-hint" id="map-toolbar-hint"></span>
+        </div>
+        <div class="panel-header-actions map-toolbar-actions">
+          <button class="btn btn-sm map-side-toggle" type="button" data-map-action="side" aria-label="展开或收起左栏">左栏</button>
+          <button class="btn btn-sm" type="button" data-map-action="new">新建</button>
+          <button class="btn btn-sm" type="button" data-map-action="rename">重命名</button>
+          <button class="btn btn-sm btn-danger-ghost" type="button" data-map-action="delete">删除</button>
+          <span class="action-divider"></span>
+          <button class="btn btn-sm" type="button" data-map-action="fit">适配画布</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-map-action="zoom-out" title="缩小（快捷键 -）" aria-label="缩小">−</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-map-action="zoom-in" title="放大（快捷键 +）" aria-label="放大">＋</button>
+          <button class="btn btn-sm" type="button" data-map-action="layout">方向 TB</button>
+          <button class="btn btn-sm" type="button" data-map-action="groups">分组折叠</button>
+          <button class="btn btn-sm active" type="button" data-map-action="suggestions" aria-pressed="true" title="显示或隐藏建议关系（虚线）">建议关系</button>
+          <button class="btn btn-sm" type="button" data-map-action="playback">回放</button>
+          <button class="btn btn-sm" type="button" data-map-action="export">导出 Markdown</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-map-action="reload">刷新</button>
+        </div>
+      </div>
+      <div class="map-dialog" id="map-dialog" hidden></div>
+      <div class="panel-body map-layout">
+        <!-- 左栏：可钉卡片 / 节点列表（键盘与无障碍回退） -->
+        <aside class="map-side" id="map-side" aria-label="地图节点与可钉卡片">
+          <p class="map-side-empty">加载中…</p>
+        </aside>
+        <!-- 中栏：画布 -->
+        <section class="map-canvas-wrap" id="map-canvas-wrap">
+          <div id="map-canvas" aria-label="分析地图画布"></div>
+        </section>
+        <!-- 右栏：节点详情 -->
+        <aside class="map-detail" id="map-detail" aria-label="节点详情"></aside>
+      </div>
+      <p class="map-narrow-hint">请放大窗口（至少 1100px）后再打开分析地图。</p>
     </div>
 
     <!-- ===================== 概览 ===================== -->
@@ -503,8 +547,12 @@
   </main>
 </div>
 <div class="toast-container" id="toast-container"></div>
-<script src="markdown.js?v=0.28.0"></script>
-<script src="answer-card.js?v=0.33.0"></script>
-<script src="app.js?v=0.33.0"></script>
+<script src="markdown.js?v=0.34.0"></script>
+<script src="answer-card.js?v=0.34.0"></script>
+<!-- v0.34 MP-4：画布 vendor 必须排在 map.js 之前（map.js 直接用 window.cytoscape） -->
+<script src="vendor/cytoscape.min.js?v=0.34.0"></script>
+<script src="vendor/cytoscape-dagre.min.js?v=0.34.0"></script>
+<script src="map.js?v=0.34.0"></script>
+<script src="app.js?v=0.34.0"></script>
 </body>
 </html>

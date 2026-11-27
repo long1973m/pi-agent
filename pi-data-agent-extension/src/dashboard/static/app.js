@@ -405,8 +405,8 @@
   // v0.17: last-tab key 升级为 v4；v1~v3 旧 key 读到即丢弃（不迁移不报错）
   const LAST_TAB_KEY = "dashboard-last-tab-v4";
   const LEGACY_LAST_TAB_KEYS = ["dashboard-last-tab", "dashboard-last-tab-v2", "dashboard-last-tab-v3"];
-  // 顺序与侧栏 nav 一致，Alt+1~9 对应
-  const VALID_TABS = ["chat", "board", "overview", "data", "query", "knowledge", "assets", "automation", "sql-history"];
+  // 顺序与侧栏 nav 一致，Alt+1~0 对应（v0.34 起 10 个：Alt+0 是第 10 项 SQL 历史）
+  const VALID_TABS = ["chat", "board", "map", "overview", "data", "query", "knowledge", "assets", "automation", "sql-history"];
 
   // 二级子 Tab 状态（一级 Tab → 当前子 Tab）
   const activeSubTabs = {
@@ -443,6 +443,15 @@
     if (!tabInitialized[tabId]) {
       tabInitialized[tabId] = true;
       loadTab(tabId);
+    } else if (tabId === "map") {
+      // v0.34 MP-4：离开地图 Tab 时画布被销毁，回来要重新挂载并加载当前地图
+      MapModule.load();
+    }
+
+    // v0.34 MP-4：离开地图 Tab 时销毁画布与缩略图池（视图切换不占内存与帧）
+    if (tabId !== "map" && tabInitialized.map && window.MapView && MapModule.mounted) {
+      window.MapView.destroy();
+      MapModule.mounted = false;
     }
 
     // v0.25: 深链子 Tab（等懒加载完成后再切，子面板的数据钩子由 switchSubTab 触发）
@@ -457,6 +466,7 @@
     switch (tabId) {
       case "chat": ChatModule.init(); break;
       case "board": BoardsModule.load(); break;
+      case "map": MapModule.load(); break;
       case "overview": OverviewModule.load(); break;
       case "data": loadWorkbench(); break;
       case "query": QueryModule.init(); break;
@@ -5718,6 +5728,7 @@ pi
         else if (action === "csv") this.exportCsv();
         else if (action === "verified") this.saveVerified();
         else if (action === "pin") this.pinToBoard();
+        else if (action === "map") this.pinToMap();
       });
 
       syncGutter();
@@ -5816,6 +5827,7 @@ pi
             <button class="btn btn-sm btn-ghost" data-query-action="csv" type="button">导出 CSV</button>
             <button class="btn btn-sm btn-ghost" data-query-action="verified" type="button">存为口径</button>
             <button class="btn btn-sm btn-ghost" data-query-action="pin" type="button">固定到看板</button>
+            <button class="btn btn-sm btn-ghost" data-query-action="map" type="button">钉到地图</button>
           </div>
         </div>
         <div class="table-container query-table-wrap">
@@ -5950,6 +5962,106 @@ pi
         }
         showToast(err.message, "error", 5000);
       }
+    },
+
+    // ---------------------------------------------------------------- 钉到地图
+
+    /**
+     * v0.34 MP-3：查询页结果里的答案卡钉到分析地图。
+     *
+     * 卡片直接沿用后端随结果返回的 answerCard（不伪造）；面板复用 MapsModule。
+     */
+    async pinToMap() {
+      if (!this.result) return;
+      const card = this.result.answerCard;
+      if (!card) {
+        // 查询没走 Trust 管道时没有答案卡；伪造一张会让地图里出现假卡片
+        showToast("这次查询没有答案卡，无法钉入", "info", 3000);
+        return;
+      }
+      const panelEl = document.getElementById("query-result-panel");
+      if (!panelEl) return;
+
+      // 再点一次收起（与卡片「入图」同构）
+      const existing = panelEl.querySelector(".query-map-panel");
+      if (existing) {
+        existing.remove();
+        return;
+      }
+
+      const container = document.createElement("div");
+      // 借用答案卡面板的样式，不另起一套
+      container.className = "ac-panel query-map-panel";
+      const head = panelEl.querySelector(".query-result-head");
+      if (head) head.insertAdjacentElement("afterend", container);
+      else panelEl.prepend(container);
+
+      const captured = this.buildCapturedVisual();
+      await window.MapsModule.openForContext({
+        card,
+        container,
+        sourceKind: "query",
+        // 现场结果照常带上；摘要由服务端按 card.provenanceId 自己查 provenance，
+        // 查得到就校验后接受 captured，查不到会自动降级重跑——前端不必也不该伪造 digest
+        ...(captured ? { visual: captured.visual, ...(captured.digest ? { visualDigest: captured.digest } : {}) } : {}),
+        onDone: () => { container.remove(); },
+      });
+    },
+
+    /**
+     * 从当前结果里取「现场截图」。
+     *
+     * digest 不是必需品：服务端会用 `card.provenanceId` 去查 provenance 里的
+     * `resultSummary.digest`，拿到就拿它校验、拿不到就降级重跑。所以这里只要
+     * 结果行在手就带上 visual——白跑一次 SQL 没有意义。
+     *
+     * 浏览器里若确实能读到摘要（将来 /api/sql/run 补返回），`resultDigest()`
+     * 会顺带把它一起发上去，作为「客户端自报」的第二条凭据。
+     */
+    buildCapturedVisual() {
+      const result = this.result;
+      if (!result || !Array.isArray(result.rows) || !Array.isArray(result.columns)) return null;
+      if (result.rows.length === 0) return null;
+      const digest = this.resultDigest();
+
+      const rows = result.rows.slice(0, MAP_CAPTURED_MAX_ROWS);
+      const isKpi = rows.length === 1 && result.columns.length === 1;
+      // 保守选择：只用 kpi / table，形状推断交给服务端（它有权威推断规则）
+      const chartType = isKpi ? "kpi" : "table";
+      return {
+        ...(digest ? { digest } : {}),
+        visual: {
+          kind: chartType === "kpi" ? "chart" : "table",
+          chartType,
+          ...(isKpi ? { y: result.columns[0].name } : {}),
+          ...(result.answerCard?.headline?.unit ? { unit: result.answerCard.headline.unit } : {}),
+          columns: result.columns.map((column) => ({ name: column.name, type: column.type })),
+          rows,
+          truncated: rows.length < result.rows.length || result.truncated === true,
+          capturedAt: new Date().toISOString(),
+          source: "captured",
+        },
+      };
+    },
+
+    /**
+     * 结果摘要。服务端目前只回 provenanceId，不存在的字段一律跳过；
+     * 将来补了 resultSummary.digest 就能直接走 captured，不用改调用方。
+     */
+    resultDigest() {
+      const result = this.result;
+      if (!result) return "";
+      const candidates = [
+        result.visualDigest,
+        result.digest,
+        result.resultSummary && result.resultSummary.digest,
+        result.answerCard && result.answerCard.resultSummary && result.answerCard.resultSummary.digest,
+        result.answerCard && result.answerCard.digest,
+      ];
+      for (const value of candidates) {
+        if (typeof value === "string" && value.startsWith("sha256:")) return value;
+      }
+      return "";
     },
   };
 
@@ -7271,6 +7383,7 @@ pi
           <span class="chain-row-meta">${Number(chain.itemCount) || 0} 步 · 更新于 ${escapeHtml(formatDate(chain.updatedAt))}</span>
         </div>
         <div class="chain-row-actions">
+          <button type="button" class="btn btn-sm" data-chain-import="${escapeHtml(chain.id)}">导入地图</button>
           <button type="button" class="btn btn-sm" data-chain-draft="${escapeHtml(chain.id)}">草稿</button>
           <button type="button" class="btn btn-sm btn-danger-ghost" data-chain-remove="${escapeHtml(chain.id)}">删除</button>
         </div>
@@ -7334,6 +7447,1000 @@ pi
   };
 
   window.ChainsModule = ChainsModule;
+
+  // ========================================================================
+  // v0.34 MP-3：钉到分析地图（前端入口）
+  //
+  // 只做「入口与交互」，画布归 MP-4。这里不读地图文件、不改后端：
+  // 全部通过 /api/maps 的 HTTP 接口完成。卡片与图表快照一律由服务端深拷贝，
+  // 前端只负责把「此刻的卡片」交上去。
+  //
+  // 三个入口共用一套选图逻辑（openForContext）：
+  // - 对话答案卡「入图」→ 卡片下方的 .ac-panel
+  // - 查询页「钉到地图」→ 结果区临时面板
+  // - 分析链「导入地图」→ 链行下方临时面板，逐项串行
+  // ========================================================================
+
+  /** 查询页 captured 快照最多带多少行（与 spec §4.2 / capture-visual 的 200 行一致） */
+  const MAP_CAPTURED_MAX_ROWS = 200;
+
+  const MapsModule = {
+    /** 当前打开的选图上下文；换入口时旧面板的回调直接作废 */
+    state: null,
+    /** GET /api/maps 的清单缓存（每次打开都重新拉，地图可能刚在别处新建） */
+    maps: [],
+
+    /**
+     * 对话答案卡入口：与 ChainsModule.openPicker 同构。
+     * 再点一次同一个「入图」收起面板。
+     */
+    async openPicker(cardId, btn) {
+      const card = window.ChatModule.findCard(cardId);
+      const panel = btn ? btn.closest(".ac-card")?.querySelector(".ac-panel") : null;
+      if (!card || !panel) return;
+      if (panel.dataset.mode === "map" && !panel.hidden) {
+        panel.hidden = true;
+        return;
+      }
+      await this.openForContext({ card, container: panel, sourceKind: "chat" });
+    },
+
+    /**
+     * 共用选图面板。对话 / 查询页 / 链导入都走这里，差别只在 container 与上下文。
+     *
+     * @param {object} ctx
+     * @param {object} [ctx.card]            单卡钉入时的答案卡
+     * @param {HTMLElement} ctx.container    面板容器（必须是 .ac-panel 或同结构）
+     * @param {object} [ctx.visual]          现场图表快照（仅查询页；digest 由服务端查 provenance，可缺省）
+     * @param {string} [ctx.visualDigest]    客户端自报的摘要（可选第二条凭据，不是必需）
+     * @param {string} [ctx.parentNodeId]    下钻/重新取数时的父节点（本任务暂不传）
+     * @param {object} [ctx.chain]           链导入时传整条链（含 items[].card）
+     * @param {string} [ctx.sourceKind]      chat / query / chain
+     * @param {Function} [ctx.onDone]        成功回调（查询页本轮不用刷新地图清单）
+     */
+    async openForContext(ctx) {
+      const container = ctx && ctx.container;
+      if (!container) return;
+      this.state = ctx;
+      ctx.submitting = false;
+      container.dataset.mode = "map";
+      container.hidden = false;
+      container.innerHTML = `<div class="ac-panel-head">
+        <span class="ac-panel-title">钉到分析地图</span>
+        <span class="ac-spacer"></span>
+        <button type="button" class="btn btn-sm btn-ghost" data-map-close>收起</button>
+      </div><p class="ac-panel-hint">加载分析地图…</p>`;
+
+      const loaded = await this.fetchMaps();
+      // 等待期间用户可能点了别的入口：旧容器直接放弃渲染
+      if (this.state !== ctx) return;
+      if (!loaded.ok) {
+        // 清单都拉不到时不能假装「还没有地图」——那样用户会以为点新建就能用
+        container.innerHTML = `<div class="ac-panel-head">
+          <span class="ac-panel-title">钉到分析地图</span>
+          <span class="ac-spacer"></span>
+          <button type="button" class="btn btn-sm btn-ghost" data-map-close>收起</button>
+        </div><p class="ac-panel-hint ac-panel-error">加载地图清单失败：${escapeHtml(loaded.message)}</p>
+        <div class="ac-panel-actions"><button type="button" class="btn btn-sm" data-map-retry>重试</button></div>`;
+        return;
+      }
+      container.innerHTML = this.pickerHtml(ctx);
+    },
+
+    /** 重试：沿用当前上下文重新加载清单 */
+    async retry() {
+      const state = this.state;
+      if (!state || !state.container) return;
+      await this.openForContext(state);
+    },
+
+    async fetchMaps() {
+      try {
+        const res = await api.fetch("/maps");
+        this.maps = (res.data && res.data.maps) || [];
+        return { ok: true };
+      } catch (err) {
+        this.maps = [];
+        return { ok: false, message: err && err.message ? err.message : "请求失败" };
+      }
+    },
+
+    /** 建议的默认地图标题：1 行 1 列时用 headline 标签，否则取问题前 30 字 */
+    defaultMapTitle(card) {
+      if (!card) return "";
+      if (card.headline && card.headline.label) return String(card.headline.label).slice(0, 30);
+      if (card.question) return String(card.question).slice(0, 30);
+      return "";
+    },
+
+    pickerHtml(ctx) {
+      const card = ctx && ctx.card;
+      const chain = ctx && ctx.chain;
+      const options = this.maps
+        .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.title)}（${Number(m.nodeCount) || 0} 个节点）</option>`)
+        .join("");
+      // 已有地图在前，「新建」固定最后一项；清单为空时它就是唯一选项
+      const hasExisting = this.maps.length > 0;
+      const defaultTitle = this.defaultMapTitle(card) || (chain ? String(chain.title || "").slice(0, 30) : "");
+      const isChain = Boolean(chain);
+      const submitLabel = isChain ? "导入" : "钉入";
+      const hint = isChain
+        ? "按链顺序逐项钉入，会自动连成 derived 关系；没有卡片的步骤会被跳过"
+        : "钉住的是此刻的卡片快照，之后不会被覆盖";
+      return `<div class="ac-panel-head">
+        <span class="ac-panel-title">${isChain ? "导入分析链到地图" : "钉到分析地图"}</span>
+        <span class="ac-spacer"></span>
+        <button type="button" class="btn btn-sm btn-ghost" data-map-close>收起</button>
+      </div>
+      <div class="ac-panel-fields">
+        <label class="ac-field ac-field-wide"><span>钉到哪张地图</span><select data-map-select>
+          ${options}
+          <option value="">＋ 新建地图…</option>
+        </select></label>
+        <label class="ac-field ac-field-wide" data-map-title-field${hasExisting ? " hidden" : ""}><span>新地图标题</span><input type="text" data-map-title value="${escapeHtml(defaultTitle)}" placeholder="例如：复购率掉因排查"></label>
+        ${isChain ? "" : `<label class="ac-field ac-field-wide"><span>这一步的备注</span><input type="text" data-map-note placeholder="可选，写给未来的自己"></label>`}
+      </div>
+      <div class="ac-panel-actions">
+        <button type="button" class="btn btn-sm" data-map-confirm>${submitLabel}</button>
+        <span class="ac-panel-hint" data-map-hint>${hint}</span>
+      </div>`;
+    },
+
+    /** 选「新建」时才显示标题输入框；选已有地图时收起 */
+    syncTitleField(select) {
+      if (!select) return;
+      const panel = select.closest(".ac-panel");
+      const field = panel ? panel.querySelector("[data-map-title-field]") : null;
+      if (field) field.hidden = Boolean(String(select.value || "").trim());
+    },
+
+    /**
+     * 单卡钉入的请求体。
+     *
+     * visual 只有「查询页能拿到现场结果、且同时有 digest」时才带；
+     * 对话卡片没有完整结果行，不带 visual，让服务端走 rerun → preview 兜底。
+     */
+    buildNodeBody(ctx, note) {
+      const card = ctx.card;
+      const body = { card, note };
+      if (card && card.question) body.question = card.question;
+      if (ctx.parentNodeId) body.parentNodeId = ctx.parentNodeId;
+      if (ctx.sourceKind) body.source = { kind: ctx.sourceKind };
+      // 有现场结果就带上；摘要可选——服务端按 card.provenanceId 查 provenance 校验，
+      // 查不到会自动降级重跑（见 routes/maps.ts 的 expectedDigest 解析）
+      if (ctx.visual) {
+        body.visual = ctx.visual;
+        if (ctx.visualDigest) body.visualDigest = ctx.visualDigest;
+      }
+      return body;
+    },
+
+    async confirm() {
+      const state = this.state;
+      if (!state || !state.container) return;
+      // 面板已被重渲染/移除（查询页翻页、切换 Tab）时不再写入，避免写到不存在的 DOM 上
+      if (state.container.isConnected === false) return;
+      // 防连点：串行导入一次已经在跑，再点一次会重复建节点
+      if (state.submitting) return;
+      const container = state.container;
+      const select = container.querySelector("[data-map-select]");
+      const titleInput = container.querySelector("[data-map-title]");
+      const noteInput = container.querySelector("[data-map-note]");
+      const hint = container.querySelector("[data-map-hint]");
+
+      let mapId = select ? String(select.value || "").trim() : "";
+      const title = titleInput ? String(titleInput.value || "").trim() : "";
+      const note = noteInput ? String(noteInput.value || "").trim() : "";
+
+      if (!mapId && !title) {
+        if (hint) hint.textContent = "选一张地图，或者给新地图起个标题";
+        return;
+      }
+      state.submitting = true;
+      if (hint) {
+        hint.classList.remove("ac-panel-error");
+        hint.textContent = "写入中…";
+      }
+
+      let createdMap = false;
+      try {
+        if (!mapId) {
+          const created = await api.fetch("/maps", { method: "POST", body: JSON.stringify({ title }) });
+          mapId = created.data && created.data.map ? created.data.map.id : "";
+          if (!mapId) throw new Error("新建分析地图失败");
+          createdMap = true;
+        }
+        if (state.chain) {
+          await this.importChain(state, mapId, createdMap, hint);
+        } else {
+          await this.pinOne(state, mapId, note, createdMap, hint);
+        }
+      } catch (err) {
+        // 兜底错误（新建地图失败、网络错误）原样提示，不改写成「已成功」
+        if (hint) {
+          hint.textContent = `操作失败：${err.message}`;
+          hint.classList.add("ac-panel-error");
+        }
+        showToast(err.message, "error", 5000);
+      } finally {
+        state.submitting = false;
+      }
+    },
+
+    /** 单卡钉入 */
+    async pinOne(state, mapId, note, createdMap, hint) {
+      const body = this.buildNodeBody(state, note);
+      try {
+        const res = await api.fetch(`/maps/${encodeURIComponent(mapId)}/nodes`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+        const suggestions = res.data && Array.isArray(res.data.suggestions) ? res.data.suggestions : [];
+        let message = createdMap ? "已新建地图并钉入节点" : "已钉入分析地图";
+        if (suggestions.length > 0) message += ` · ${suggestions.length} 条关联建议等你确认`;
+        showToast(message, "success", 3500);
+        if (hint) hint.textContent = "已钉入";
+        if (state.container) state.container.hidden = true;
+        // v0.34 MP-4：钉入成功后给出「打开地图」，并在当前正看这张图时刷新画布
+        this.offerOpenMap(state, mapId);
+        // MP-5：正在看这张图时，把响应里的建议交给 MapModule，等画布重建完再画
+        // （loadMap 会清空临时元素，所以必须存起来、在 open() 末尾落笔）
+        const nodeId = res.data && res.data.node ? res.data.node.id : "";
+        if (suggestions.length > 0 && nodeId && window.MapModule) {
+          window.MapModule.pendingSuggestions = { mapId, nodeId, suggestions };
+        }
+        this.afterPin(mapId);
+        if (typeof state.onDone === "function") state.onDone(res.data);
+      } catch (err) {
+        // 409 不是错误：这张卡已经在这张图里，说清楚就行
+        if (err.code === "NODE_ALREADY_PINNED") {
+          showToast("这张卡片已经在这张地图里了", "info", 3000);
+          if (hint) hint.textContent = "这张卡片已经在这张地图里了";
+          return;
+        }
+        throw err;
+      }
+    },
+
+    /**
+     * 链导入：逐项串行。
+     *
+     * 串行不是保守，是正确性要求：
+     * - 每一步都要拿上一项的 nodeId 当 parentNodeId（父子关系依赖顺序）；
+     * - 并行写同一张图会撞 revision。
+     * 部分失败保留已成功的，并把「第几步、什么原因」如实告诉用户。
+     */
+    async importChain(state, mapId, createdMap, hint) {
+      const chain = state.chain;
+      const items = chain && Array.isArray(chain.items) ? chain.items : [];
+      let parentId = "";
+      let imported = 0;
+      let skipped = 0;
+      let duplicated = 0;
+      let failedAt = 0;
+      let failure = "";
+
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        // 没有卡片快照的步骤无法入图：跳过并计入汇总
+        if (!item || !item.card) {
+          skipped += 1;
+          continue;
+        }
+        const body = {
+          card: item.card,
+          question: item.question,
+          note: item.note,
+          source: { kind: "chain", ref: chain.id },
+        };
+        // 第一步不给父节点；之后每一项接上一项，服务端据此建 derived 边
+        if (parentId) body.parentNodeId = parentId;
+        try {
+          const res = await api.fetch(`/maps/${encodeURIComponent(mapId)}/nodes`, {
+            method: "POST",
+            body: JSON.stringify(body),
+          });
+          imported += 1;
+          const node = res.data && res.data.node;
+          if (node && node.id) parentId = node.id;
+        } catch (err) {
+          // 同一条链导入第二次：这一步已经在地图里，用它的 nodeId 续接后面的步骤，
+          // 不把「重复」当成失败——否则整条链会在第一步就中断。
+          const existingId = err && err.data && err.data.error ? err.data.error.nodeId : undefined;
+          if (err.code === "NODE_ALREADY_PINNED" && typeof existingId === "string" && existingId) {
+            duplicated += 1;
+            parentId = existingId;
+            continue;
+          }
+          failedAt = i + 1;
+          failure = err.message;
+          break;
+        }
+      }
+
+      const parts = [];
+      parts.push(createdMap ? `已新建地图并导入 ${imported} 步` : `已导入 ${imported} 步`);
+      if (duplicated > 0) parts.push(`${duplicated} 步已在地图里，直接接上`);
+      if (skipped > 0) parts.push(`跳过 ${skipped} 步（无卡片）`);
+      if (failedAt > 0) parts.push(`第 ${failedAt} 步失败：${failure}`);
+      const summary = parts.join("；");
+
+      if (failedAt > 0) {
+        showToast(summary, "warning", 7000);
+      } else {
+        showToast(summary, "success", 3500);
+      }
+      if (hint) {
+        hint.textContent = summary;
+        if (failedAt > 0) hint.classList.add("ac-panel-error");
+      }
+      if (state.container) state.container.hidden = true;
+      if (typeof state.onDone === "function") state.onDone({ imported, skipped, failedAt });
+      // v0.34 MP-4：链导入后同样「打开地图」+ 刷当前画布
+      if (imported > 0) this.offerOpenMap(state, mapId);
+      if (imported > 0) this.afterPin(mapId);
+    },
+
+    /**
+     * v0.34 MP-4：钉入成功后的「打开地图」提示。
+     *
+     * MP-3 时地图还没有 Tab，只能 toast；现在有画布了，给一个可点的入口。
+     * 用 toast 容器挂一个按钮：不引入新的模态弹窗，也不打断当前操作。
+     */
+    offerOpenMap(state, mapId) {
+      if (!mapId) return;
+      const host = document.getElementById("toast-container");
+      if (!host) return;
+      const toast = document.createElement("div");
+      toast.className = "toast toast-info map-open-toast";
+      toast.innerHTML =
+        '<span class="map-open-toast-text">已写入地图</span>' +
+        '<button type="button" class="btn btn-sm" data-map-open-now>打开地图</button>';
+      const btn = toast.querySelector("[data-map-open-now]");
+      if (btn) {
+        btn.addEventListener("click", () => {
+          toast.remove();
+          Dashboard.switchTab("map");
+          window.MapModule.open(mapId);
+        });
+      }
+      host.appendChild(toast);
+      setTimeout(() => toast.remove(), 8000);
+    },
+
+    /** 钉入 / 导入之后：当前若正在看这张图，刷新画布与清单 */
+    afterPin(mapId) {
+      // 用 window.MapModule 而不是直接引用 const：模块定义在下方，
+      // 钉入可能早于地图 Tab 首次访问，避免 TDZ 风险。
+      const mod = window.MapModule;
+      if (mod && typeof mod.onExternalChange === "function") mod.onExternalChange(mapId);
+    },
+
+    /**
+     * 分析链入口：拉整条链（含每步卡片快照），在链行下方开选图面板。
+     * 再点一次同一个「导入地图」收起。
+     */
+    async openChainImport(chainId, btn) {
+      const row = btn ? btn.closest(".chain-row") : null;
+      if (!row) return;
+      const existing = row.querySelector(".chain-map-box");
+      if (existing) {
+        existing.remove();
+        return;
+      }
+      const box = document.createElement("div");
+      box.className = "chain-map-box";
+      box.innerHTML = `<p class="ac-panel-hint">加载分析链…</p>`;
+      row.appendChild(box);
+
+      let chain = null;
+      try {
+        const res = await api.fetch(`/chains/${encodeURIComponent(chainId)}`);
+        chain = res.data && res.data.chain ? res.data.chain : null;
+      } catch (err) {
+        box.innerHTML = `<p class="ac-panel-hint ac-panel-error">加载分析链失败：${escapeHtml(err.message)}</p>`;
+        return;
+      }
+      if (!chain) {
+        box.innerHTML = `<p class="ac-panel-hint ac-panel-error">链不存在或已被删除</p>`;
+        return;
+      }
+      // 复用同一个面板容器：先把壳换掉，再由 openForContext 渲染
+      box.className = "chain-map-box ac-panel";
+      await this.openForContext({ chain, container: box, sourceKind: "chain" });
+    },
+  };
+
+  window.MapsModule = MapsModule;
+
+  // ========================================================================
+  // v0.34 MP-4：地图 Tab —— 薄模块
+  //
+  // 这里只管「页面骨架与清单动作」：选图、新建、重命名、删除、导出、左栏列表。
+  // 画布细节（节点渲染、缩略图、拖动、详情、聚焦、回放）全部在 map.js 的 MapView 里，
+  // 依赖由 mountMapView() 注入——map.js 不直接读全局 api。
+  // ========================================================================
+
+  const MapModule = {
+    /** GET /api/maps 的清单 */
+    maps: [],
+    currentId: "",
+    /** 左栏子 Tab：cards（可钉卡片）/ nodes（节点列表） */
+    sideTab: "cards",
+    /** 可钉卡片（GET /api/maps/pinnable） */
+    pinnable: [],
+    nodeFilter: "",
+    /** 地图删除的二次确认：{ id, at } */
+    pendingDelete: null,
+    /** 新建/重命名的内联对话框状态：{ mode, mapId, value } */
+    dialog: null,
+    /** MP-5：钉入时带回的建议，等 loadMap 重建完画布再画：{ mapId, nodeId, suggestions } */
+    pendingSuggestions: null,
+    /** MapView 是否已挂载到画布容器 */
+    mounted: false,
+
+    async load() {
+      this.mounted = this.mountMapView();
+      await this.refreshList();
+      const select = document.getElementById("map-select");
+      const wanted = this.currentId || (this.maps[0] && this.maps[0].id) || "";
+      if (select) select.value = wanted;
+      if (wanted) await this.open(wanted);
+      else this.renderEmpty();
+      void this.loadPinnable();
+    },
+
+    /** 把 MapView 挂到 #map-canvas；重复进入 Tab 复用已挂载的实例 */
+    mountMapView() {
+      const view = window.MapView;
+      const host = document.getElementById("map-canvas");
+      if (!view || !host) return false;
+      if (view.isMounted && view.isMounted()) return true;
+      return view.mount(host, {
+        api,
+        escapeHtml,
+        showToast,
+        formatDate,
+        onOpenCard: (cardId) => this.openCardInChat(cardId),
+        onPinRequest: () => this.showSideTab("cards", true),
+        onChainImport: () => this.importChainHint(),
+        onFocusSearch: () => {
+          const input = document.getElementById("map-node-search");
+          if (input) input.focus();
+        },
+        getChainCount: () => (window.ChainsModule && Array.isArray(ChainsModule.items) ? ChainsModule.items.length : 0),
+        // MP-5：左栏「· 建议 N」跟着画布算出来的候选走；只重绘节点列表段，不动输入框
+        onSuggestionCounts: () => this.refreshSuggestionMarks(),
+        // ECharts 是 app.js 按需加载的 vendor；map.js 不直接碰 loadVendorScript，
+        // 由这里注入，保持 map.js 与 app.js 的加载策略解耦。
+        ensureEcharts: () => loadVendorScript("/vendor/echarts.min.js"),
+      });
+    },
+
+    /** 地图清单 */
+    async refreshList() {
+      try {
+        const res = await api.fetch("/maps");
+        this.maps = (res.data && res.data.maps) || [];
+      } catch (err) {
+        this.maps = [];
+        showToast(`地图清单加载失败：${err.message}`, "error", 5000);
+      }
+      this.renderMapSelect();
+      this.renderSide();
+    },
+
+    renderMapSelect() {
+      const select = document.getElementById("map-select");
+      if (!select) return;
+      if (this.maps.length === 0) {
+        select.innerHTML = '<option value="">还没有地图</option>';
+        return;
+      }
+      select.innerHTML = this.maps
+        .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.title)}（${Number(m.nodeCount) || 0}）</option>`)
+        .join("");
+      if (this.currentId && this.maps.some((m) => m.id === this.currentId)) select.value = this.currentId;
+    },
+
+    /** 打开一张地图：左边栏 + 画布 + 顶栏状态一起换 */
+    async open(mapId) {
+      if (!mapId) return;
+      this.currentId = mapId;
+      const select = document.getElementById("map-select");
+      if (select) select.value = mapId;
+      this.nodeFilter = "";
+      this.renderSide();
+      hideCanvasHint();
+      if (!this.mounted) this.mounted = this.mountMapView();
+      if (!window.MapView) {
+        showToast("画布库未加载，无法显示地图", "error", 5000);
+        return;
+      }
+      const map = await window.MapView.loadMap(mapId);
+      this.renderSide(map);
+      this.syncLayoutButton();
+      this.syncSuggestionButton();
+      // MP-5：钉入时暂存的建议，等画布重建完再画（loadMap 会清掉临时元素）
+      const pending = this.pendingSuggestions;
+      if (pending && pending.mapId === mapId && Array.isArray(pending.suggestions)) {
+        this.pendingSuggestions = null;
+        window.MapView.adoptSuggestions(pending.nodeId, pending.suggestions);
+      }
+    },
+
+    /** 别处（钉入 / 链导入）改了地图数据：当前正在看这张图时重载 */
+    onExternalChange(mapId) {
+      if (!mapId || mapId !== this.currentId) return;
+      const tabActive = document.getElementById("tab-map")?.classList.contains("active");
+      if (!tabActive) return;
+      void this.open(mapId);
+    },
+
+    renderEmpty() {
+      const select = document.getElementById("map-select");
+      if (select) select.innerHTML = '<option value="">还没有地图</option>';
+      this.renderSide();
+      const detail = document.getElementById("map-detail");
+      if (detail) {
+        detail.innerHTML =
+          '<div class="map-detail-empty"><p class="empty-state-title">还没有分析地图</p>' +
+          '<p class="empty-state-text">点顶栏「新建」，或在对话卡片上点「入图」——第一张图就有了。</p></div>';
+      }
+      showCanvasHint("还没有分析地图。先在顶栏新建一张，再从对话或分析链把卡片钉进来。");
+    },
+
+    // ------------------------------------------------------------ 左栏
+
+    showSideTab(tab, refresh) {
+      this.sideTab = tab === "nodes" ? "nodes" : "cards";
+      this.renderSide();
+      if (this.sideTab === "cards" && refresh) void this.loadPinnable();
+    },
+
+    async loadPinnable() {
+      try {
+        const res = await api.fetch("/maps/pinnable");
+        this.pinnable = (res.data && res.data.cards) || [];
+      } catch {
+        // 可钉卡片拉不到不阻塞画布：左栏给一句说明就行
+        this.pinnable = [];
+      }
+      if (this.sideTab === "cards") this.renderSide();
+    },
+
+    renderSide(map) {
+      const side = document.getElementById("map-side");
+      if (!side) return;
+      const current = map || (window.MapView && window.MapView.getNodes ? { nodes: window.MapView.getNodes() } : { nodes: [] });
+      const nodes = Array.isArray(current.nodes) ? current.nodes : [];
+      const cardsHtml = this.sideTab === "cards" ? this.renderPinnableList() : this.renderNodeList(nodes);
+      side.innerHTML =
+        '<div class="map-side-tabs">' +
+        `<button type="button" class="map-side-tab${this.sideTab === "cards" ? " active" : ""}" data-map-side-tab="cards">可钉卡片</button>` +
+        `<button type="button" class="map-side-tab${this.sideTab === "nodes" ? " active" : ""}" data-map-side-tab="nodes">节点 <span class="count-badge">${nodes.length}</span></button>` +
+        "</div>" +
+        cardsHtml;
+    },
+
+    renderPinnableList() {
+      if (!this.currentId) {
+        return '<p class="map-side-empty">先新建或选择一张地图，再把卡片钉进来。</p>';
+      }
+      if (this.pinnable.length === 0) {
+        return '<p class="map-side-empty">还没有可钉的卡片。去对话里问一句，或运行一条查询后回来。</p>';
+      }
+      const rows = this.pinnable
+        .map((entry, index) => {
+          const card = entry.card || {};
+          const title = card.headline && card.headline.label
+            ? card.headline.label
+            : card.question || `卡片 ${index + 1}`;
+          const source = entry.sourceKind === "chain" ? "分析链" : "对话";
+          return `<div class="map-side-row" data-map-pin-row="${index}">
+            <div class="map-side-row-main">
+              <span class="map-side-row-title">${escapeHtml(title)}</span>
+              <span class="map-side-row-meta">${escapeHtml(source)} · ${escapeHtml(formatDate(entry.at || card.createdAt))}</span>
+            </div>
+            <button type="button" class="btn btn-sm" data-map-pin-card="${index}">钉入</button>
+          </div>`;
+        })
+        .join("");
+      return `<div class="map-side-list">${rows}</div>`;
+    },
+
+    renderNodeList(nodes) {
+      if (nodes.length === 0) {
+        return '<p class="map-side-empty">这张地图还没有节点。</p>';
+      }
+      return `<div class="map-side-search">
+          <input type="search" class="inline-edit" id="map-node-search" placeholder="搜索节点标题 / 问题" value="${escapeHtml(this.nodeFilter)}" autocomplete="off">
+        </div>
+        <div class="map-side-list" data-map-node-list>${this.renderNodeRows(nodes)}</div>`;
+    },
+
+    /** 节点行（单独抽出来，搜索时只更新这一段，不重建输入框，避免失焦） */
+    renderNodeRows(nodes) {
+      const keyword = this.nodeFilter.trim().toLowerCase();
+      const filtered = keyword
+        ? nodes.filter((node) => {
+            const haystack = `${node.title || ""} ${node.question || ""}`.toLowerCase();
+            return haystack.includes(keyword);
+          })
+        : nodes;
+      const rows = filtered
+        .map((node) => {
+          const kind = (node.card && node.card.caliber && node.card.caliber.kind) || "default";
+          // MP-5：有建议关系的节点行加一个小标记（数量来自 MapView 的会话内计数）
+          const suggestCount = this.suggestionCountOf(node.id);
+          const suggestMark = suggestCount > 0
+            ? ` <span class="map-side-suggest" title="有建议关系待确认">· 建议 ${escapeHtml(String(suggestCount))}</span>`
+            : "";
+          return `<button type="button" class="map-side-row map-side-node" data-map-node-id="${escapeHtml(node.id)}">
+            <span class="map-side-row-main">
+              <span class="map-side-row-title">${escapeHtml(node.title)}</span>
+              <span class="map-side-row-meta">${escapeHtml(formatDate(node.pinnedAt))} · ${escapeHtml(MAP_CALIBER_LABEL[kind] || kind)}${suggestMark}</span>
+            </span>
+          </button>`;
+        })
+        .join("");
+      return rows || '<p class="map-side-empty">没有匹配的节点。</p>';
+    },
+
+    /** 某个节点的建议关系数（MapView 会话内算出来的；没有就是 0） */
+    suggestionCountOf(nodeId) {
+      const view = window.MapView;
+      if (!view || typeof view.getSuggestionCounts !== "function") return 0;
+      try {
+        const counts = view.getSuggestionCounts() || {};
+        return Number(counts[String(nodeId)]) || 0;
+      } catch {
+        return 0;
+      }
+    },
+
+    /** 搜索输入时只替换列表容器 */
+    filterNodeList() {
+      const list = document.querySelector("#map-side [data-map-node-list]");
+      if (!list) return;
+      const nodes = window.MapView && window.MapView.getNodes ? window.MapView.getNodes() : [];
+      list.innerHTML = this.renderNodeRows(nodes);
+    },
+
+    /** 建议计数变化后刷新左栏节点列表（左栏不在「节点」子 Tab 时什么都不做） */
+    refreshSuggestionMarks() {
+      if (this.sideTab !== "nodes") return;
+      const list = document.querySelector("#map-side [data-map-node-list]");
+      const nodes = window.MapView && window.MapView.getNodes ? window.MapView.getNodes() : [];
+      if (!list) {
+        this.renderSide();
+        return;
+      }
+      list.innerHTML = this.renderNodeRows(nodes);
+    },
+
+    /** 左栏可钉卡片：直接建节点（服务端去重；重复时告诉用户已在地图里） */
+    async pinPinnable(index) {
+      const entry = this.pinnable[Number(index)];
+      if (!entry || !entry.card || !this.currentId) return;
+      const card = entry.card;
+      const body = { card, source: { kind: entry.sourceKind === "chain" ? "chain" : "chat" } };
+      if (card.question) body.question = card.question;
+      if (entry.sourceRef) body.source.ref = entry.sourceRef;
+      try {
+        const res = await api.fetch(`/maps/${encodeURIComponent(this.currentId)}/nodes`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+        const created = res && res.data ? res.data : {};
+        showToast("已钉入地图", "success", 2500);
+        this.pinnable = this.pinnable.filter((item) => item !== entry);
+        // MP-5：钉入响应里自带建议边；暂存后由 open() 在画布重建后落笔
+        if (created.node && Array.isArray(created.suggestions) && created.suggestions.length > 0) {
+          this.pendingSuggestions = { mapId: this.currentId, nodeId: created.node.id, suggestions: created.suggestions };
+        }
+        await this.open(this.currentId);
+        void this.loadPinnable();
+      } catch (err) {
+        if (err.code === "NODE_ALREADY_PINNED") {
+          showToast("这张卡片已经在这张地图里了", "info", 3000);
+          return;
+        }
+        showToast(`钉入失败：${err.message}`, "error", 5000);
+      }
+    },
+
+    // ------------------------------------------------------------ 顶栏动作
+
+    /** 内联对话框（新建 / 重命名）；不弹 window.prompt，窄屏也好看 */
+    openDialog(mode) {
+      const dialog = document.getElementById("map-dialog");
+      if (!dialog) return;
+      const isNew = mode === "new";
+      const current = this.maps.find((m) => m.id === this.currentId);
+      this.dialog = { mode, mapId: isNew ? "" : this.currentId, value: isNew ? "" : (current ? current.title : "") };
+      dialog.hidden = false;
+      dialog.innerHTML = `<form class="map-dialog-form" data-map-dialog-form>
+        <span class="map-dialog-title">${isNew ? "新建地图" : "重命名地图"}</span>
+        <input class="inline-edit" data-map-dialog-input value="${escapeHtml(this.dialog.value)}" placeholder="例如：复购率掉因排查" aria-label="地图标题">
+        <div class="map-dialog-actions">
+          <button type="submit" class="btn btn-sm btn-primary" data-map-dialog-ok>确定</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-map-dialog-cancel>取消</button>
+        </div>
+      </form>`;
+      const input = dialog.querySelector("[data-map-dialog-input]");
+      if (input) input.focus();
+    },
+
+    closeDialog() {
+      const dialog = document.getElementById("map-dialog");
+      if (dialog) {
+        dialog.hidden = true;
+        dialog.innerHTML = "";
+      }
+      this.dialog = null;
+    },
+
+    async submitDialog() {
+      const dialogState = this.dialog;
+      if (!dialogState) return;
+      const input = document.querySelector("#map-dialog [data-map-dialog-input]");
+      const title = input ? String(input.value || "").trim() : "";
+      if (!title) {
+        showToast("地图标题不能为空", "warning", 2500);
+        return;
+      }
+      try {
+        if (dialogState.mode === "new") {
+          const res = await api.fetch("/maps", { method: "POST", body: JSON.stringify({ title }) });
+          const mapId = res.data && res.data.map ? res.data.map.id : "";
+          this.closeDialog();
+          await this.refreshList();
+          if (mapId) await this.open(mapId);
+          showToast("已新建地图", "success", 2500);
+        } else {
+          await api.fetch(`/maps/${encodeURIComponent(dialogState.mapId)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ title }),
+          });
+          this.closeDialog();
+          await this.refreshList();
+          showToast("已重命名", "success", 2500);
+        }
+      } catch (err) {
+        showToast(`操作失败：${err.message}`, "error", 5000);
+      }
+    },
+
+    async removeCurrent(button) {
+      if (!this.currentId) return;
+      const now = Date.now();
+      const pending = this.pendingDelete;
+      if (!pending || pending.id !== this.currentId || now - pending.at > 4000) {
+        this.pendingDelete = { id: this.currentId, at: now };
+        if (button) {
+          button.textContent = "确认删除";
+          button.classList.add("btn-danger");
+          setTimeout(() => {
+            if (!button.isConnected) return;
+            button.textContent = "删除";
+            button.classList.remove("btn-danger");
+          }, 4000);
+        }
+        showToast("再点一次「确认删除」会永久删除这张地图", "warning", 4000);
+        return;
+      }
+      this.pendingDelete = null;
+      const removedId = this.currentId;
+      try {
+        await api.fetch(`/maps/${encodeURIComponent(removedId)}`, { method: "DELETE" });
+        showToast("已删除地图", "success", 2500);
+        this.currentId = "";
+        if (window.MapView) window.MapView.destroy();
+        this.mounted = false;
+        await this.refreshList();
+        const next = this.maps[0] && this.maps[0].id;
+        if (next) await this.open(next);
+        else {
+          this.mounted = this.mountMapView();
+          this.renderEmpty();
+        }
+      } catch (err) {
+        showToast(`删除失败：${err.message}`, "error", 5000);
+      }
+    },
+
+    /** 导出确定性 Markdown（服务端拼装，前端只负责预览与下载） */
+    async exportMarkdown() {
+      if (!this.currentId) {
+        showToast("先选一张地图", "warning", 2500);
+        return;
+      }
+      try {
+        const res = await api.fetch(`/maps/${encodeURIComponent(this.currentId)}/draft`);
+        const data = res.data || {};
+        const markdown = String(data.markdown || "");
+        if (!markdown) throw new Error("草稿为空");
+        // MP-6：先预览再下载，避免「点一下就把文件落盘、用户不知道内容」。
+        // 文件名在打开预览时算好，下载与预览标题用同一个。
+        const stamp = new Date();
+        const ymd = `${stamp.getFullYear()}${String(stamp.getMonth() + 1).padStart(2, "0")}${String(stamp.getDate()).padStart(2, "0")}`;
+        const name = `${safeFileName([data.title || "分析地图"], "分析地图")}-${ymd}.md`;
+        this.showExportPreview({ markdown, name, nodeCount: data.nodeCount, edgeCount: data.edgeCount });
+      } catch (err) {
+        showToast(`导出失败：${err.message}`, "error", 5000);
+      }
+    },
+
+    /**
+     * 导出预览弹层：只读展示服务端返回的 Markdown 原文，底部「下载 .md / 复制 / 关闭」。
+     * 有环回退标注时显眼提示一句（那条 Markdown 本身也会带 ⚠️ 行）。
+     */
+    showExportPreview({ markdown, name, nodeCount, edgeCount }) {
+      const overlay = document.createElement("div");
+      overlay.className = "modal-overlay map-export-overlay";
+      const hasCycle = markdown.includes("检测到环");
+      const meta = `${Number(nodeCount) || 0} 个节点 · ${Number(edgeCount) || 0} 条关系`;
+      overlay.innerHTML = `
+        <div class="modal-dialog map-export-dialog" role="dialog" aria-label="导出预览">
+          <div class="modal-header"><h3>导出预览</h3></div>
+          <div class="modal-body">
+            <p class="map-export-meta">${escapeHtml(name)} · ${escapeHtml(meta)}</p>
+            ${hasCycle ? '<p class="map-export-warn">⚠️ 这张地图含环，Markdown 已回退为按钉入时间排序，文首有说明。</p>' : ""}
+            <pre class="map-export-pre"></pre>
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-sm" data-map-export-action="copy">复制</button>
+            <button class="btn btn-sm btn-primary" data-map-export-action="download">下载 .md</button>
+            <button class="btn btn-sm btn-ghost" data-map-export-action="close">关闭</button>
+          </div>
+        </div>
+      `;
+      // Markdown 原文走 textContent，不拼进 innerHTML：里面有任意用户文本
+      const pre = overlay.querySelector(".map-export-pre");
+      if (pre) pre.textContent = markdown;
+
+      const close = () => {
+        overlay.remove();
+        document.removeEventListener("keydown", escHandler);
+      };
+      const escHandler = (event) => {
+        if (event.key === "Escape") close();
+      };
+      overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) { close(); return; }
+        const btn = event.target.closest("[data-map-export-action]");
+        if (!btn) return;
+        const action = btn.getAttribute("data-map-export-action");
+        if (action === "close") { close(); return; }
+        if (action === "copy") { copyToClipboard(markdown); return; }
+        if (action === "download") {
+          const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = name;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 4000);
+          showToast(`已导出 ${name}`, "success", 3000);
+        }
+      });
+      document.addEventListener("keydown", escHandler);
+      document.body.appendChild(overlay);
+    },
+
+    /** 布局方向开关：按钮文案跟随当前方向 */
+    toggleLayout() {
+      if (!window.MapView) return;
+      const next = this.rankDir === "LR" ? "TB" : "LR";
+      this.rankDir = next;
+      void window.MapView.setRankDir(next).then(() => this.syncLayoutButton());
+    },
+
+    syncLayoutButton() {
+      const btn = document.querySelector('[data-map-action="layout"]');
+      if (btn) btn.textContent = `方向 ${this.rankDir || "TB"}`;
+    },
+
+    /** 建议开关按钮的按下态跟随 MapView 的真实状态（重载地图后默认开） */
+    syncSuggestionButton() {
+      const btn = document.querySelector('[data-map-action="suggestions"]');
+      if (!btn) return;
+      const on = !window.MapView || typeof window.MapView.isShowingSuggestions !== "function"
+        ? true
+        : window.MapView.isShowingSuggestions();
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    },
+
+    /** 分组显示与折叠（v0.34 只读：建组/改组/解散是 v0.35） */
+    toggleGroups() {
+      if (!window.MapView) return;
+      const result = window.MapView.toggleGroups();
+      if (result.action === "none") {
+        showToast("这张地图没有分组", "info", 2500);
+        return;
+      }
+      showToast(result.action === "collapse" ? `已折叠 ${result.count} 个分组` : `已展开 ${result.count} 个分组`, "info", 2500);
+    },
+
+    /**
+     * MP-5「建议关系」开关：只控制建议虚线显示，不为全图算建议（spec §6.2）。
+     * 默认开；关掉后选中节点也不再拉建议。
+     */
+    toggleSuggestions(button) {
+      if (!window.MapView || typeof window.MapView.setShowSuggestions !== "function") return;
+      const next = !(window.MapView.isShowingSuggestions && window.MapView.isShowingSuggestions());
+      window.MapView.setShowSuggestions(next);
+      if (button) {
+        button.classList.toggle("active", next);
+        button.setAttribute("aria-pressed", next ? "true" : "false");
+      }
+      showToast(next ? "已显示建议关系" : "已隐藏建议关系", "info", 2000);
+    },
+
+    /** 「从对话钉入」：把左栏切到可钉卡片（含对话与链路），没有可钉卡片时告诉用户去哪 */
+    fromChat() {
+      this.showSideTab("cards", true);
+      if (!this.currentId) {
+        showToast("先新建一张地图，再从对话或查询页钉入", "warning", 3500);
+      } else if (this.pinnable.length === 0) {
+        showToast("还没有可钉卡片：去对话里问一句，或先在查询页跑一条", "info", 4000);
+      }
+    },
+
+    importChainHint() {
+      Dashboard.switchTab("assets", "chains");
+      showToast("在分析链行上点「导入地图」即可整条导入", "info", 4000);
+    },
+
+    openCardInChat(cardId) {
+      const found = window.ChatModule && typeof ChatModule.findCard === "function" ? ChatModule.findCard(cardId) : null;
+      if (!found) {
+        showToast("原卡片已不在本轮对话里", "info", 3000);
+        return;
+      }
+      Dashboard.switchTab("chat");
+      setTimeout(() => {
+        const el = document.querySelector(`.ac-card[data-card-id="${CSS.escape(cardId)}"]`);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 60);
+    },
+  };
+
+  /** 左栏节点列表与地图节点共用的口径中文名 */
+  const MAP_CALIBER_LABEL = {
+    user: "用户",
+    verified: "已验证",
+    default: "默认",
+    dictionary: "字典",
+    model: "模型",
+  };
+
+  /** 画布容器上层的提示（未加载 / 无地图时用；MapView 自己也有 overlay，这里只做兜底） */
+  function showCanvasHint(text) {
+    const host = document.getElementById("map-canvas");
+    if (!host) return;
+    const wrap = host.parentNode;
+    if (!wrap) return;
+    let hint = wrap.querySelector(".map-canvas-hint");
+    if (!hint) {
+      hint = document.createElement("p");
+      hint.className = "map-canvas-hint";
+      wrap.appendChild(hint);
+    }
+    hint.textContent = text;
+    hint.hidden = false;
+  }
+
+  function hideCanvasHint() {
+    const hint = document.querySelector(".map-canvas-hint");
+    if (hint) hint.hidden = true;
+  }
+
+  window.MapModule = MapModule;
 
   // ========================================================================
   // v0.20: 自动探索 —— 关系图与判断看板
@@ -8107,6 +9214,8 @@ pi
       html.setAttribute("data-theme", next);
       localStorage.setItem("dashboard-theme", next);
       // 图标切换交给 CSS（[data-theme] 下 .icon-moon/.icon-sun），不覆盖按钮内容
+      // v0.34 MP-4：画布颜色来自主题变量，切主题要通知 MapView 重算
+      window.dispatchEvent(new CustomEvent("dashboard:themechange", { detail: { theme: next } }));
     },
 
     refreshPanel(panel) {
@@ -8243,6 +9352,13 @@ pi
       void window.ChainsModule.openPicker(chainBtn.getAttribute("data-chain-card"), chainBtn);
       return;
     }
+    // v0.34 MP-3：答案卡「入图」——与「入链」同构，面板挂在同卡片下方
+    const pinMapBtn = e.target.closest("[data-pin-map]");
+    if (pinMapBtn) {
+      e.stopPropagation();
+      void window.MapsModule.openPicker(pinMapBtn.getAttribute("data-pin-map"), pinMapBtn);
+      return;
+    }
 
     // v0.18: 点击项目菜单外部时收起
     if (!e.target.closest("#project-switcher")) {
@@ -8270,6 +9386,20 @@ pi
     }
     if (e.target.closest("[data-chain-confirm]")) { void ChainsModule.confirm(); return; }
 
+    // v0.34 MP-3：地图选图面板（对话 / 查询页 / 链导入共用同一套 data-map-* 钩子）
+    const closeMap = e.target.closest("[data-map-close]");
+    if (closeMap) {
+      const panel = closeMap.closest(".ac-panel");
+      if (panel) panel.hidden = true;
+      return;
+    }
+    if (e.target.closest("[data-map-confirm]")) { void MapsModule.confirm(); return; }
+    if (e.target.closest("[data-map-retry]")) { void MapsModule.retry(); return; }
+
+    // 产物页：链「导入地图」
+    const importBtn = e.target.closest("[data-chain-import]");
+    if (importBtn) { void MapsModule.openChainImport(importBtn.getAttribute("data-chain-import"), importBtn); return; }
+
     // 产物页：草稿 / 删除 / 复制
     const draftBtn = e.target.closest("[data-chain-draft]");
     if (draftBtn) { void ChainsModule.toggleDraft(draftBtn.getAttribute("data-chain-draft")); return; }
@@ -8277,6 +9407,46 @@ pi
     if (removeBtn) { void ChainsModule.remove(removeBtn.getAttribute("data-chain-remove"), removeBtn); return; }
     const copyBtn = e.target.closest("[data-chain-copy]");
     if (copyBtn) { ChainsModule.copyDraft(copyBtn.getAttribute("data-chain-copy"), copyBtn); return; }
+
+    // v0.34 MP-4：地图 Tab 的一切（顶栏、左栏、对话框）。全部 data-* + 委托，
+    // 不新增内联 onclick——与 v0.32/MP-3 的约定一致。
+    const mapAction = e.target.closest("[data-map-action]");
+    if (mapAction) {
+      const action = mapAction.getAttribute("data-map-action");
+      if (action === "new") { MapModule.openDialog("new"); return; }
+      if (action === "rename") { MapModule.openDialog("rename"); return; }
+      if (action === "delete") { void MapModule.removeCurrent(mapAction); return; }
+      if (action === "export") { void MapModule.exportMarkdown(); return; }
+      if (action === "fit") { window.MapView && window.MapView.fit(); return; }
+      if (action === "zoom-in") { window.MapView && window.MapView.zoomIn(); return; }
+      if (action === "zoom-out") { window.MapView && window.MapView.zoomOut(); return; }
+      if (action === "layout") { MapModule.toggleLayout(); return; }
+      if (action === "groups") { MapModule.toggleGroups(); return; }
+      if (action === "suggestions") { MapModule.toggleSuggestions(mapAction); return; }
+      if (action === "playback") { window.MapView && window.MapView.playbackStart(); return; }
+      if (action === "reload") { if (MapModule.currentId) void MapModule.open(MapModule.currentId); return; }
+      if (action === "from-chat") { MapModule.fromChat(); return; }
+      if (action === "side") {
+        const side = document.getElementById("map-side");
+        if (side) side.classList.toggle("drawer-open");
+        return;
+      }
+    }
+
+    const sideTab = e.target.closest("[data-map-side-tab]");
+    if (sideTab) { MapModule.showSideTab(sideTab.getAttribute("data-map-side-tab")); return; }
+
+    const pinCard = e.target.closest("[data-map-pin-card]");
+    if (pinCard) { void MapModule.pinPinnable(pinCard.getAttribute("data-map-pin-card")); return; }
+
+    const sideNode = e.target.closest("[data-map-node-id]");
+    if (sideNode) {
+      if (window.MapView) window.MapView.focusNode(sideNode.getAttribute("data-map-node-id"));
+      return;
+    }
+
+    if (e.target.closest("[data-map-dialog-ok]")) { e.preventDefault(); void MapModule.submitDialog(); return; }
+    if (e.target.closest("[data-map-dialog-cancel]")) { MapModule.closeDialog(); return; }
 
     // v0.33 EX-1：对话里的图表缩略图下载（附件缓存走既有 GET /api/chat/attachment/:id）
     const attBtn = e.target.closest("[data-download-attachment]");
@@ -8295,14 +9465,28 @@ pi
   // 动作切换时按需显隐字段（change 事件不冒泡也能被抓到，用捕获阶段）
   document.addEventListener("change", (e) => {
     if (e.target.closest("[data-drill-action]")) DrillModule.syncFields();
+    // v0.34 MP-3：选「新建地图」时才显示标题输入框
+    const mapSelect = e.target.closest("[data-map-select]");
+    if (mapSelect) MapsModule.syncTitleField(mapSelect);
+    // v0.34 MP-4：顶栏切换地图 → 打开它
+    const mapSwitch = e.target.closest("[data-map-switch]");
+    if (mapSwitch && mapSwitch.value) void MapModule.open(String(mapSwitch.value));
   }, true);
+
+  // v0.34 MP-4：左栏节点搜索（绘图里的节点可能上百个，搜索是键盘/无障碍回退）
+  document.addEventListener("input", (e) => {
+    const search = e.target.closest("#map-node-search");
+    if (!search) return;
+    MapModule.nodeFilter = String(search.value || "");
+    MapModule.filterNodeList();
+  });
 
   // 全局键盘快捷键
   document.addEventListener("keydown", (e) => {
-    // Alt+1~8 切换一级 Tab（v0.20：对话 / 看板 / 概览 / 数据 / 知识 / 产物 / 自动化 / SQL 历史）
+    // Alt+1~9 切换前 9 个一级 Tab；v0.34 起第 10 个（SQL 历史）用 Alt+0
     if (e.altKey && !e.ctrlKey && !e.metaKey) {
-      const idx = parseInt(e.key, 10) - 1;
-      if (idx >= 0 && idx < VALID_TABS.length) {
+      const idx = e.key === "0" ? 9 : parseInt(e.key, 10) - 1;
+      if (Number.isInteger(idx) && idx >= 0 && idx < VALID_TABS.length) {
         e.preventDefault();
         switchTab(VALID_TABS[idx]);
         return;

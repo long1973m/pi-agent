@@ -17,6 +17,7 @@ import { join } from "node:path";
 
 import { RevisionedStore, type RevisionedData } from "../store/revisioned-store.js";
 import type { AnswerCard } from "../trust/answer-card.js";
+import { snapshotAnswerCard } from "../analysis/snapshot.js";
 
 /** 每项目最多链数 */
 export const MAX_CHAINS = 50;
@@ -90,18 +91,6 @@ function readText(value: unknown, max: number): string | undefined {
   const trimmed = value.trim();
   if (!trimmed) return undefined;
   return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
-}
-
-/** 深拷贝卡片：这道边界保证「钉住的步骤」不会被后续内存修改影响 */
-function snapshotCard(value: unknown): AnswerCard | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const card = value as Partial<AnswerCard>;
-  if (card.cardVersion !== 1 || typeof card.sql !== "string") return undefined;
-  try {
-    return JSON.parse(JSON.stringify(card)) as AnswerCard;
-  } catch {
-    return undefined;
-  }
 }
 
 export class ChainStore {
@@ -206,7 +195,8 @@ export class ChainStore {
     const question = readText(input.question, MAX_QUESTION_CHARS);
     const sql = readText(input.sql, MAX_SQL_CHARS);
     const note = readText(input.note, MAX_NOTE_CHARS);
-    const card = snapshotCard(input.card);
+    // 深拷贝卡片：这道边界保证「钉住的步骤」不会被后续内存修改影响（实现见 src/analysis/snapshot.ts，与地图共用）
+    const card = snapshotAnswerCard(input.card);
     if (question) item.question = question;
     if (sql) item.sql = sql;
     if (note) item.note = note;

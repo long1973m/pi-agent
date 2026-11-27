@@ -10,6 +10,7 @@ export { ProvenanceStore, hashSql, MAX_PROVENANCE_ENTRIES } from "./provenance.j
 export {
   buildAnswerCard,
   summarizeResult,
+  canonicalResultRows,
   deriveWindow,
   inferDataSources,
   MAX_PREVIEW_ROWS,

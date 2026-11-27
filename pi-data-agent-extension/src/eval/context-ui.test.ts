@@ -20,16 +20,22 @@ const appJs = readFileSync(join(staticDir, "app.js"), "utf-8");
 const css = readFileSync(join(staticDir, "style.css"), "utf-8");
 
 describe("v0.25 前端结构", () => {
-  it("没有新增一级 Tab，VALID_TABS 与 Alt 映射保持 9 项", () => {
+  // v0.34 MP-4 起一级 Tab 变成 10 个（「地图」插在「看板」之后）。
+  // 这条断言的本意是「v0.25 不该悄悄加 Tab」，现在改成「一级 Tab 与 Alt 映射同步」，
+  // 新增 Tab 必须同时出现在 VALID_TABS 与导航里，否则 Alt+N 会错位。
+  it("一级 Tab 与 Alt 映射保持同步（v0.34 起 10 项，含「地图」）", () => {
     const match = appJs.match(/const VALID_TABS = \[([^\]]+)\]/);
     expect(match).not.toBeNull();
     const tabs = match![1].split(",").map((v) => v.trim().replace(/["']/g, ""));
     expect(tabs).toEqual([
-      "chat", "board", "overview", "data", "query", "knowledge", "assets", "automation", "sql-history",
+      "chat", "board", "map", "overview", "data", "query", "knowledge", "assets", "automation", "sql-history",
     ]);
 
     const navItems = html.match(/class="nav-item[^"]*" data-tab=/g) ?? [];
-    expect(navItems.length).toBe(9);
+    expect(navItems.length).toBe(tabs.length);
+    for (const tab of tabs) {
+      expect(html).toContain(`data-tab="${tab}"`);
+    }
   });
 
   it("对话页常驻条与全局抽屉已挂载", () => {

@@ -39,3 +39,7 @@ benchmarks/*/transcripts/*/*.duckdb.wal
 # 文件仍在本地磁盘，只是不跟踪。需要查阅时直接看文件即可。
 specs/*-EXECUTION_SPEC.md
 specs/*-HANDOFF.md
+
+# 可行性验证 spike：vendor 的二方库（echarts/cytoscape）与验收截图体积大，
+# 属于可复现的验证产物而非源码；结论写进对应 spec，需要时本地重跑。
+spikes/

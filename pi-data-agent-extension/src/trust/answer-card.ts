@@ -403,17 +403,27 @@ export interface ResultSummary {
 }
 
 /**
- * 计算结果摘要。只用于「同一条 SQL 重跑前后是否变了」，不用于跨版本口径比较。
+ * 把行集规范化成参与摘要的字符串（前 1000 行）。
+ *
+ * v0.34 MP-1 起单独导出：地图的 captured 图表快照要用**同一套**规范化重算 digest，
+ * 否则「digest 一致」就不等价于「数据没变」。
  * 单元格统一按字符串规范化，避免 1 与 1.0、null 与 "null" 产生假差异。
+ */
+export function canonicalResultRows(rows: unknown[][]): string {
+  return rows
+    .slice(0, DIGEST_SAMPLE_ROWS)
+    .map((row) => row.map((v) => (v === null || v === undefined ? "\u0000null" : String(v))).join("\u0001"))
+    .join("\u0002");
+}
+
+/**
+ * 计算结果摘要。只用于「同一条 SQL 重跑前后是否变了」，不用于跨版本口径比较。
  */
 export function summarizeResult(result: CheckResultView): ResultSummary {
   const sampled = result.rows.slice(0, DIGEST_SAMPLE_ROWS);
-  const canonical = sampled
-    .map((row) => row.map((v) => (v === null || v === undefined ? "\u0000null" : String(v))).join("\u0001"))
-    .join("\u0002");
   return {
     rowCount: result.totalRowCount,
-    digest: `sha256:${createHash("sha256").update(canonical).digest("hex")}`,
+    digest: `sha256:${createHash("sha256").update(canonicalResultRows(result.rows)).digest("hex")}`,
     sampledRows: sampled.length,
   };
 }
