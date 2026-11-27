@@ -32,7 +32,7 @@ export interface PromptSectionSpec {
   group?: "navigation";
 }
 
-/** 九段目录，顺序即注入顺序（P-01 → P-09） */
+/** 九段目录，顺序即注入顺序（P-01 → P-10） */
 export const PROMPT_SECTION_SPECS: readonly PromptSectionSpec[] = [
   {
     id: "P-01",
@@ -110,6 +110,14 @@ export const PROMPT_SECTION_SPECS: readonly PromptSectionSpec[] = [
     title: "会话报告规则",
     source: "builtin",
     alwaysOn: true,
+  },
+  {
+    id: "P-10",
+    title: "分析上下文",
+    source: "auto",
+    alwaysOn: false,
+    budget: 300,
+    emptyReason: "本轮尚无分析上下文",
   },
 ] as const;
 

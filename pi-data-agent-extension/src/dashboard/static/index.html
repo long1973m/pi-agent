@@ -92,6 +92,20 @@
           </div>
         </div>
         <div class="chat-dialogs" id="chat-dialogs" hidden></div>
+        <!-- v0.32 CT-1：会话分析上下文（表 / 数据源 / 时间窗 / 口径 / 过滤），可逐项移除 -->
+        <div class="ctx-bar" id="chat-ctx-bar" hidden>
+          <div class="ctx-chips" id="chat-ctx-chips"></div>
+          <div class="ctx-bar-actions">
+            <button class="btn btn-sm btn-ghost" type="button" onclick="ChatModule.toggleContextEditor()">时间窗</button>
+          </div>
+          <div class="ctx-editor" id="chat-ctx-editor" hidden>
+            <input class="input" type="date" id="chat-ctx-start" aria-label="开始日期">
+            <span class="ctx-editor-sep">~</span>
+            <input class="input" type="date" id="chat-ctx-end" aria-label="结束日期">
+            <button class="btn btn-sm" type="button" onclick="ChatModule.applyContextWindow()">应用</button>
+            <button class="btn btn-sm btn-ghost" type="button" onclick="ChatModule.clearContextWindow()">清除</button>
+          </div>
+        </div>
         <div class="chat-composer" id="chat-composer">
           <div class="chat-attachments" id="chat-attachments" hidden></div>
           <div class="chat-composer-toolbar">

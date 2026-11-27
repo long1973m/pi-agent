@@ -31,6 +31,8 @@ import type {
   PendingDialog,
 } from "./types.js";
 import type { AnswerCard } from "../../trust/answer-card.js";
+import { analysisContextStore } from "../../analysis/context.js";
+import type { AnalysisContextPatch, AnalysisContextState } from "../../analysis/context.js";
 import { readAnswerCard } from "../../trust/card-read.js";
 import { detectUnsupportedCausality } from "../../trust/speculation.js";
 import { createLogger } from "../../utils/logger.js";
@@ -301,6 +303,24 @@ export class ChatService implements WebUIBridge {
   // 状态与快照
   // ==========================================================================
 
+  /**
+   * v0.32 CT-1：分析上下文挂在这个会话所在的项目上。
+   * 与 snapshot 的 sessionCwd 同源，切项目时不会串。
+   */
+  projectDir(): string {
+    return this.session.sessionManager.getCwd();
+  }
+
+  /** 当前分析上下文（只读；PATCH 走 route 层校验） */
+  getAnalysisContext(): AnalysisContextState {
+    return analysisContextStore.get(this.projectDir());
+  }
+
+  /** 直接覆盖上下文（仅供路由层在校验通过后调用） */
+  applyAnalysisContext(patch: AnalysisContextPatch, knownColumns?: Set<string>) {
+    return analysisContextStore.patch(this.projectDir(), patch, { knownColumns });
+  }
+
   snapshot(): ChatSnapshot {
     const model = this.session.model;
     return {
@@ -317,6 +337,7 @@ export class ChatService implements WebUIBridge {
       pendingDialogs: [...this.pending.values()].map((entry) => entry.request),
       skills: this.listSkills(),
       leaseHolder: this.lease,
+      analysisContext: this.getAnalysisContext(),
       seq: this.seq - 1,
     };
   }
@@ -762,6 +783,15 @@ export class ChatService implements WebUIBridge {
     // v0.31 AC-3：卡片攒到本轮，等助手消息结束时一起挂上去。
     // 放在这里而不是像素级地挂到助手 item 上，是因为工具结束时助手消息可能还没开始。
     if (parsed.card) this.turnCards.push(parsed.card);
+    // v0.32 CT-1：卡片里的表/口径/数据源并进会话分析上下文，
+    // 下一轮注入 P-10 时模型就知道「还在看这些表、用的这个口径」。
+    if (parsed.card) {
+      try {
+        analysisContextStore.mergeCard(this.projectDir(), parsed.card);
+      } catch (err) {
+        logger.warn(`分析上下文合并失败: ${errorText(err)}`);
+      }
+    }
     // v0.31 AC-4：跑过分析模板 → 本轮归因豁免
     if ((item?.tool?.name ?? name) === "run_analysis_template") {
       this.turnUsedAnalysisTemplate = true;
@@ -824,6 +854,8 @@ export class ChatService implements WebUIBridge {
       },
       contextUsage: this.session.getContextUsage(),
       leaseHolder: this.lease,
+      // v0.32 CT-1：卡片合并后上下文会变，前端上下文条跟着刷新
+      analysisContext: analysisContextStore.get(this.projectDir()),
     });
   }
 

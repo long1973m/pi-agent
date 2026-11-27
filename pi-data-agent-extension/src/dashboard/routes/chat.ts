@@ -187,9 +187,39 @@ export function createChatRouter(chat: ChatService | null): Router {
       });
   });
 
-  /** 对话框应答 */
-  router.post("/api/chat/dialog", (req: Request, res: Response) => {
+  /**
+   * v0.32 CT-1：分析上下文。
+   * 命名走 /api/chat/*，与 v0.25 的 /api/context/*（注入检查器，只读）区分开。
+   */
+  router.get("/api/chat/context", (_req: Request, res: Response) => {
     if (!requireChat(chat, res)) return;
+    res.json({ data: chat.getAnalysisContext(), meta: { requestId: randomUUID() } });
+  });
+
+  router.patch("/api/chat/context", (req: Request, res: Response) => {
+    if (!requireChat(chat, res)) return;
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const clientId = typeof body.clientId === "string" ? body.clientId : "";
+    if (!clientId) {
+      fail(res, 400, "CLIENT_ID_REQUIRED", "缺少 clientId");
+      return;
+    }
+    if (!chat.isWritable(clientId)) {
+      fail(res, 409, "LEASE_REQUIRED", "另一个标签页正在编辑对话，请在该标签页操作");
+      return;
+    }
+
+    const result = chat.applyAnalysisContext(body as Parameters<typeof chat.applyAnalysisContext>[0]);
+    if (!result.ok) {
+      fail(res, 400, "INVALID_CONTEXT", result.reason);
+      return;
+    }
+    res.json({ data: result.state, meta: { requestId: randomUUID() } });
+  });
+
+  /** 对话框应答 */
+  router.post("/api/chat/dialog", (req: Request, res: Response) => {    if (!requireChat(chat, res)) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
     const clientId = typeof body.clientId === "string" ? body.clientId : "";
     if (!clientId) {

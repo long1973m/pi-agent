@@ -25,6 +25,7 @@ import {
   type MetricInjectionInfo,
 } from "../navigation/nav-context.js";
 import { listActiveMetricDefinitions } from "../metrics/metric-definitions.js";
+import { analysisContextStore, renderContextText } from "../analysis/context.js";
 import { createSectionFromSpec, getSectionSpec } from "./catalog.js";
 import { estimateTokens } from "./token-estimate.js";
 import { loadSkillMeta, type SkillMeta } from "./skill-meta.js";
@@ -292,6 +293,18 @@ export async function assemblePromptContext(input: AssembleInput): Promise<Assem
   // ---- P-08 / P-09：固定段 ----
   sections.push(makeSection("P-08", P08_TEXT));
   sections.push(makeSection("P-09", P09_TEXT));
+
+  // ---- P-10：分析上下文（v0.32 CT-1，由对话侧写入，这里只读） ----
+  // 空上下文时 text 为空并带 emptyReason，不占预算
+  const contextState = runtime
+    ? analysisContextStore.get(runtime.config.cwd)
+    : null;
+  const contextRendered = contextState ? renderContextText(contextState) : { text: "", truncated: false };
+  sections.push(
+    withEmptyReason(
+      makeSection("P-10", contextRendered.text, { truncated: contextRendered.truncated }),
+    ),
+  );
 
   const extensionText = sections.map((s) => s.text).join("");
   const skillMeta = await loadSkillMeta();

@@ -5881,6 +5881,7 @@ pi
       this.renderMessages();
       this.renderDialogs(snapshot.pendingDialogs || []);
       this.renderBanner();
+      this.applyAnalysisContext(snapshot.analysisContext);
       this.updateStatus();
       this.updateComposer();
     },
@@ -5890,6 +5891,8 @@ pi
       this.leaseHolder = state.leaseHolder || null;
       this.applyUsage(state.contextUsage);
       this.applyQueue(state.queue);
+      // v0.32 CT-1：卡片合并后上下文会变，服务端随 state 一起推
+      if (state.analysisContext) this.applyAnalysisContext(state.analysisContext);
       this.updateStatus();
       this.updateComposer();
     },
@@ -6136,6 +6139,162 @@ pi
 
       const stopBtn = document.getElementById("chat-stop-btn");
       if (stopBtn) stopBtn.hidden = !this.streaming;
+    },
+
+    // ---------------------------------------------------------------- v0.32 CT-1 分析上下文
+
+    /**
+     * 渲染上下文条。
+     *
+     * 与 P-10 注入同源：这里显示什么，模型下一轮就看到什么。
+     * 表/口径/数据源由答案卡自动并入（不可删），时间窗只能手动设（可清）。
+     */
+    applyAnalysisContext(ctx) {
+      this.analysisContext = ctx || null;
+      this.renderContextBar();
+    },
+
+    renderContextBar() {
+      const bar = document.getElementById("chat-ctx-bar");
+      const chips = document.getElementById("chat-ctx-chips");
+      if (!bar || !chips) return;
+
+      const ctx = this.analysisContext;
+      const hasAny = !!ctx && (
+        (ctx.tables && ctx.tables.length)
+        || (ctx.dataSources && ctx.dataSources.length)
+        || ctx.timeWindow
+        || (ctx.calibers && ctx.calibers.length)
+        || (ctx.filters && ctx.filters.length)
+      );
+      if (!hasAny) {
+        bar.hidden = true;
+        chips.innerHTML = "";
+        return;
+      }
+      bar.hidden = false;
+
+      const parts = [];
+      const writable = this.isWritable();
+
+      if (ctx.tables && ctx.tables.length) {
+        parts.push('<span class="ctx-label">表</span>');
+        for (const name of ctx.tables.slice(0, 6)) {
+          parts.push(
+            `<span class="ctx-chip" title="${escapeHtml(name)}"><span class="ctx-chip-text">${escapeHtml(name)}</span></span>`,
+          );
+        }
+        if (ctx.tables.length > 6) {
+          parts.push(`<span class="ctx-label">+${ctx.tables.length - 6}</span>`);
+        }
+      }
+
+      if (ctx.timeWindow) {
+        const w = ctx.timeWindow;
+        const span = w.start || w.end
+          ? `${w.start || "?"}~${w.end || "?"}`
+          : w.dataCutoff
+            ? `截止 ${w.dataCutoff}`
+            : w.column || "已设";
+        parts.push('<span class="ctx-label">时间窗</span>');
+        parts.push(
+          `<span class="ctx-chip" title="${escapeHtml(span)}"><span class="ctx-chip-text">${escapeHtml(span)}</span>`
+          + (writable
+            ? '<button class="ctx-chip-x" type="button" aria-label="清除时间窗" onclick="ChatModule.clearContextWindow()">×</button>'
+            : "")
+          + "</span>",
+        );
+      }
+
+      if (ctx.calibers && ctx.calibers.length) {
+        parts.push('<span class="ctx-label">口径</span>');
+        for (const c of ctx.calibers.slice(0, 3)) {
+          parts.push(
+            `<span class="ctx-chip" title="${escapeHtml(c.name)}"><span class="ctx-chip-text">${escapeHtml(c.name)}</span></span>`,
+          );
+        }
+      }
+
+      if (ctx.filters && ctx.filters.length) {
+        parts.push('<span class="ctx-label">过滤</span>');
+        for (const f of ctx.filters.slice(0, 4)) {
+          const text = `${f.column} ${f.op} ${f.value}`;
+          parts.push(
+            `<span class="ctx-chip" title="${escapeHtml(text)}"><span class="ctx-chip-text">${escapeHtml(text)}</span></span>`,
+          );
+        }
+      }
+
+      if (ctx.dataSources && ctx.dataSources.length) {
+        parts.push('<span class="ctx-label">数据源</span>');
+        for (const s of ctx.dataSources.slice(0, 3)) {
+          const text = s.kind === "local" ? "本地 DuckDB" : `${s.kind}${s.label ? `:${s.label}` : ""}`;
+          parts.push(
+            `<span class="ctx-chip" title="${escapeHtml(text)}"><span class="ctx-chip-text">${escapeHtml(text)}</span></span>`,
+          );
+        }
+      }
+
+      chips.innerHTML = parts.join("");
+    },
+
+    toggleContextEditor() {
+      const editor = document.getElementById("chat-ctx-editor");
+      if (!editor) return;
+      editor.hidden = !editor.hidden;
+      if (!editor.hidden) {
+        const w = (this.analysisContext && this.analysisContext.timeWindow) || {};
+        const startEl = document.getElementById("chat-ctx-start");
+        const endEl = document.getElementById("chat-ctx-end");
+        if (startEl) startEl.value = w.start || "";
+        if (endEl) endEl.value = w.end || "";
+      }
+    },
+
+    /** PATCH /api/chat/context；失败就把服务端的拒绝理由原样提示出来 */
+    async patchAnalysisContext(patch) {
+      if (!this.isWritable()) {
+        showToast("只读：请先接管编辑", "error");
+        return false;
+      }
+      try {
+        const res = await api.fetch("/chat/context", {
+          method: "PATCH",
+          body: JSON.stringify({ clientId: this.clientId, ...patch }),
+        });
+        this.applyAnalysisContext(res.data);
+        return true;
+      } catch (err) {
+        showToast(err.message || "上下文更新失败", "error");
+        return false;
+      }
+    },
+
+    async applyContextWindow() {
+      const start = (document.getElementById("chat-ctx-start") || {}).value || "";
+      const end = (document.getElementById("chat-ctx-end") || {}).value || "";
+      if (!start && !end) {
+        showToast("请至少填一个日期", "error");
+        return;
+      }
+      if (start && end && start > end) {
+        showToast("开始日期晚于结束日期", "error");
+        return;
+      }
+      const timeWindow = {};
+      if (start) timeWindow.start = start;
+      if (end) timeWindow.end = end;
+      const ok = await this.patchAnalysisContext({ timeWindow });
+      if (ok) {
+        const editor = document.getElementById("chat-ctx-editor");
+        if (editor) editor.hidden = true;
+        showToast("时间窗已应用", "info");
+      }
+    },
+
+    async clearContextWindow() {
+      const ok = await this.patchAnalysisContext({ timeWindow: null });
+      if (ok) showToast("时间窗已清除", "info");
     },
 
     updateComposer() {

@@ -4,6 +4,7 @@
 
 import type { UIDialogMethod } from "../../bin/web-ui-context.js";
 import type { AnswerCard } from "../../trust/answer-card.js";
+import type { AnalysisContextState } from "../../analysis/context.js";
 
 /** 时间线条目角色 */
 export type ChatItemRole = "user" | "assistant" | "tool" | "notice";
@@ -109,6 +110,8 @@ export interface ChatSnapshot {
   skills: ChatSkillInfo[];
   /** 当前持有编辑租约的标签页 id（null = 无主） */
   leaseHolder: string | null;
+  /** v0.32 CT-1：会话级分析上下文（前端上下文条据此渲染） */
+  analysisContext?: AnalysisContextState;
   seq: number;
 }
 

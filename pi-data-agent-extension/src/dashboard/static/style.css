@@ -4000,6 +4000,87 @@ body {
   gap: var(--space-2);
 }
 
+/* --- v0.32 CT-1：会话分析上下文条 --- */
+
+.ctx-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 8px var(--space-3);
+  margin-bottom: var(--space-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.ctx-bar[hidden],
+.ctx-editor[hidden] { display: none; }
+
+.ctx-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ctx-label {
+  color: var(--text-low);
+  font-size: 11px;
+}
+
+.ctx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px 1px 7px;
+  background: var(--surface-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  color: var(--text-mid);
+  font-size: 11px;
+  line-height: 16px;
+  max-width: 260px;
+}
+
+.ctx-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-chip-kind {
+  color: var(--text-low);
+  font-size: 10px;
+}
+
+.ctx-chip-x {
+  border: 0;
+  background: transparent;
+  color: var(--text-low);
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  border-radius: 50%;
+}
+
+.ctx-chip-x:hover { color: var(--danger); background: var(--danger-subtle); }
+
+.ctx-bar-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ctx-editor {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.ctx-editor .input { width: 150px; }
+.ctx-editor-sep { color: var(--text-low); }
+
 .chat-dialog {
   border: 1px solid var(--warning);
   background: var(--warning-subtle);

@@ -203,7 +203,10 @@ describe("v0.25 段级字段", () => {
       expect(byId.get(id)!.emptyReason).toBeUndefined();
       expect(byId.get(id)!.text.length).toBeGreaterThan(0);
     }
-    expect(sections.filter((s) => s.text === "")).toHaveLength(6);
+    // v0.32 CT-1：P-10 在无上下文时是空段（带 emptyReason），所以空段数是 7
+    expect(byId.get("P-10")!.text).toBe("");
+    expect(byId.get("P-10")!.emptyReason).toBe("本轮尚无分析上下文");
+    expect(sections.filter((s) => s.text === "")).toHaveLength(7);
   });
 
   it("有表但无 pinned / 指标：导航段只注入表清单", async () => {
@@ -233,7 +236,7 @@ describe("v0.25 段级字段", () => {
 
   it("totals 与 sections 汇总一致", async () => {
     const result = await assemble({ memoryText: "## Query Memory\n- a" });
-    expect(result.totals.sections).toBe(9);
+    expect(result.totals.sections).toBe(10);
     expect(result.totals.chars).toBe(result.sections.reduce((sum, s) => sum + s.chars, 0));
     expect(result.totals.tokens).toBe(result.sections.reduce((sum, s) => sum + s.tokens, 0));
     expect(result.totals.truncatedSections).toBe(result.sections.filter((s) => s.truncated).length);

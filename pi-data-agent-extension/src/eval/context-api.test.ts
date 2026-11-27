@@ -157,12 +157,12 @@ describe("v0.25 /api/context", () => {
     expect(missing.body.error.code).toBe("CONTEXT_SECTION_NOT_FOUND");
   });
 
-  it("catalog：九段元数据（不含文本）+ 7 条硬约束", async () => {
+  it("catalog：十段元数据（不含文本）+ 7 条硬约束", async () => {
     const router = createContextRouter(makeDeps());
     const { body } = await invoke(router, "get", "/api/context/catalog");
 
     expect(body.data.sections.map((s: { id: string }) => s.id)).toEqual([
-      "P-01", "P-02", "P-03", "P-04", "P-05", "P-06", "P-07", "P-08", "P-09",
+      "P-01", "P-02", "P-03", "P-04", "P-05", "P-06", "P-07", "P-08", "P-09", "P-10",
     ]);
     expect(body.data.sections[0]).not.toHaveProperty("text");
     expect(body.data.sections[1].budget).toBe(1600);

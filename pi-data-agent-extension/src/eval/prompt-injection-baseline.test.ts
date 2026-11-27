@@ -203,9 +203,10 @@ describe("v0.25 注入文本基线快照", () => {
       });
 
       expect(assembled.rendered).toMatchSnapshot();
-      // 结构不变量：九段顺序固定，extensionText 就是九段拼接
+      // 结构不变量：段顺序固定，extensionText 就是各段拼接
+      // （v0.32 CT-1 起为十段；P-10 无上下文时为空串，不影响 rendered）
       expect(assembled.sections.map((s) => s.id)).toEqual([
-        "P-01", "P-02", "P-03", "P-04", "P-05", "P-06", "P-07", "P-08", "P-09",
+        "P-01", "P-02", "P-03", "P-04", "P-05", "P-06", "P-07", "P-08", "P-09", "P-10",
       ]);
       expect(assembled.sections.map((s) => s.text).join("")).toBe(assembled.extensionText);
       expect(assembled.rendered).toBe(fixture.systemPrompt + assembled.extensionText);

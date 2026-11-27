@@ -16,10 +16,20 @@ import { estimateTokens, formatTokens } from "../prompt/token-estimate.js";
 import { NAV_CHAR_BUDGET, QUERY_MEMORY_CHAR_BUDGET, CALIBER_CHAR_BUDGET } from "../navigation/nav-context.js";
 
 describe("v0.25 九段目录", () => {
-  it("顺序与 ID 固定为 P-01 → P-09", () => {
+  it("顺序与 ID 固定为 P-01 → P-10", () => {
     expect(PROMPT_SECTION_SPECS.map((s) => s.id)).toEqual([
-      "P-01", "P-02", "P-03", "P-04", "P-05", "P-06", "P-07", "P-08", "P-09",
+      "P-01", "P-02", "P-03", "P-04", "P-05", "P-06", "P-07", "P-08", "P-09", "P-10",
     ]);
+  });
+
+  // v0.32 CT-1：P-10 是唯一由对话侧写入的段，来源自动、预算 300
+  it("P-10 分析上下文：source=auto、budget=300、不进 alwaysOn", () => {
+    const p10 = getSectionSpec("P-10");
+    expect(p10).toBeDefined();
+    expect(p10!.source).toBe("auto");
+    expect(p10!.budget).toBe(300);
+    expect(p10!.alwaysOn).toBe(false);
+    expect(p10!.emptyReason).toBeTruthy();
   });
 
   it("来源 / 标题 / 预算与对照表一致", () => {
