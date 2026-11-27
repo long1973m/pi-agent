@@ -26,6 +26,7 @@ export type {
   ResultSummary,
 } from "./answer-card.js";
 export { renderAnswerCardMarkdown, MAX_MARKDOWN_BYTES } from "./answer-card-markdown.js";
+export { isAnswerCard, readAnswerCard } from "./card-read.js";
 export {
   detectUnsupportedCausality,
   isSpeculationGuardEnabled,

@@ -12,6 +12,9 @@
  * - toolCalls?: 工具调用信息（工具名、参数摘要、结果摘要）
  */
 
+import type { AnswerCard } from "../trust/answer-card.js";
+import { readAnswerCard } from "../trust/card-read.js";
+
 // ============================================================================
 // 类型定义（与 SDK session-format.md 对齐，不直接依赖未展开的包）
 // ============================================================================
@@ -155,6 +158,8 @@ export interface ToolCallInfo {
   resultSummary: string;
   /** 是否出错 */
   isError: boolean;
+  /** v0.31：工具结果回传的答案卡（详情里取，形状不对则无） */
+  card?: AnswerCard;
 }
 
 /** 单条 transcript 消息 */
@@ -175,6 +180,8 @@ export interface TranscriptMessage {
   toolCallId?: string;
   /** 工具名（仅 toolResult 消息） */
   toolName?: string;
+  /** v0.31：工具结果的 details（原样带出，供报告层读答案卡） */
+  details?: unknown;
 }
 
 // ============================================================================
@@ -225,6 +232,8 @@ export function getSessionTranscript(entries: SessionEntry[]): TranscriptMessage
             isError: msg.isError,
             toolCallId: msg.toolCallId,
             toolName: msg.toolName,
+            // v0.31：details 要留给报告层读答案卡，这里原样带出（不做解析）
+            details: msg.details,
             ...base,
           };
 
@@ -346,6 +355,9 @@ export function mergeToolResults(transcript: TranscriptMessage[]): TranscriptMes
         const tc = result[target.ai].toolCalls![target.ci];
         tc.resultSummary = truncate(msg.content, MAX_RESULT_SUMMARY);
         tc.isError = msg.isError ?? false;
+        // v0.31：答案卡跟着工具调用走，报告层才能渲染紧凑版
+        const card = readAnswerCard(msg.details);
+        if (card) tc.card = card;
       }
     }
   }

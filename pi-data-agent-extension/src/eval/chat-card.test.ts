@@ -173,6 +173,22 @@ describe("答案卡通路（AC-3）", () => {
     const assistant = chat.snapshot().items.find((item) => item.role === "assistant");
     expect(assistant?.cards?.map((c) => c.id)).toEqual(["card-orphan"]);
   });
+
+  it("C6: 页面刷新走 snapshot 恢复，卡片仍在（Spec §3.6 case 3）", () => {
+    const { chat, fake } = makeService();
+    fake.emit(assistantStart());
+    fake.emit(assistantEnd("", "toolUse"));
+    fake.emit(toolEnd("s", { content: [], details: { answerCard: card("card-snap") } }));
+    fake.emit(assistantStart());
+    fake.emit(assistantEnd("查完了。"));
+
+    // 新页面连接后只拿到 snapshot：工具条目与助手条目都要带卡
+    const snap = chat.snapshot();
+    const tool = snap.items.find((item) => item.role === "tool");
+    const assistant = snap.items.filter((item) => item.role === "assistant").pop();
+    expect(tool?.tool?.card?.id).toBe("card-snap");
+    expect(assistant?.cards?.map((c) => c.id)).toEqual(["card-snap"]);
+  });
 });
 
 describe("归因推测护栏接入（AC-4）", () => {

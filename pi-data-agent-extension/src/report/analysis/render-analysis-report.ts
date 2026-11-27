@@ -13,7 +13,8 @@
  */
 
 import type { AnalysisReportDraft } from "./report-draft-schema.js";
-import type { EvidencePackage } from "../evidence/types.js";
+import type { EvidencePackage, QueryEvidence } from "../evidence/types.js";
+import { CALIBER_KIND_LABELS } from "../../trust/resolve.js";
 import { resolve } from "node:path";
 
 // ============================================================================
@@ -437,6 +438,50 @@ body {
   padding: 6px 10px;
   border: 1px solid var(--border);
   color: var(--fg);
+}
+
+/* === v0.31 答案卡样式（可信链路第 ③ 段内） === */
+.rc-block {
+  border-left: 3px solid var(--border);
+  padding: 6px 12px;
+  margin: 8px 0;
+}
+
+.rc-title {
+  font-size: 12px;
+  color: var(--fg-muted);
+  margin-bottom: 4px;
+}
+
+.rc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rc-chip {
+  font-size: 12px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--fg);
+}
+
+.rc-chip-weak {
+  border-color: var(--yellow, #f9e2af);
+  color: var(--yellow, #f9e2af);
+}
+
+.rc-chip-warn {
+  border-color: var(--peach, #fab387);
+  color: var(--peach, #fab387);
+}
+
+.rc-caveats {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--fg-muted);
 }
 
 /* === 字典表格 === */
@@ -1007,6 +1052,11 @@ function renderChainTrace(evidence: EvidencePackage): string {
       <thead><tr><th>来源查询</th><th>行数</th><th>数字出处（结果摘要）</th></tr></thead>
       <tbody>${traceRows}</tbody>
     </table>`);
+
+    // v0.31：查询自带答案卡的，把口径/时间窗/检查摊开。
+    // 这些字段是工具执行时由代码算出来的，比从结果文本里反推更可靠。
+    const cardsHtml = renderQueryCards(evidence.queries);
+    if (cardsHtml) parts.push(cardsHtml);
   }
 
   if (evidence.findings.length > 0) {
@@ -1029,8 +1079,64 @@ function renderChainTrace(evidence: EvidencePackage): string {
   return parts.join("\n");
 }
 
-/** ④ 局限：Evidence Package 中的数据局限 */
-function renderChainLimitations(evidence: EvidencePackage): string {
+/**
+ * v0.31：逐条查询渲染答案卡要点（口径 → 时间窗 → 样本 → 检查）。
+ *
+ * 没有卡的查询直接跳过——老会话的 transcript 里本来就没有 details，
+ * 这里不做任何推导，宁可少一块也不编。
+ */
+function renderQueryCards(queries: QueryEvidence[]): string {
+  const blocks: string[] = [];
+
+  for (const q of queries) {
+    const card = q.card;
+    if (!card) continue;
+
+    const kindLabel = CALIBER_KIND_LABELS[card.caliber.kind] ?? card.caliber.kind;
+    const weak = card.caliber.kind === "model" || card.caliber.kind === "dictionary";
+    const bits: string[] = [
+      `<span class="rc-chip${weak ? " rc-chip-weak" : ""}">口径：${esc(kindLabel)}${
+        card.caliber.name ? ` · ${esc(card.caliber.name)}` : ""
+      }${card.caliber.granularity ? ` · ${esc(card.caliber.granularity)}` : ""}</span>`,
+    ];
+
+    const win = card.window;
+    if (win && (win.start || win.end)) {
+      bits.push(`<span class="rc-chip">时间窗：${esc(`${win.start ?? "?"} ~ ${win.end ?? "?"}`)}</span>`);
+    }
+    if (win?.partial) {
+      bits.push(`<span class="rc-chip rc-chip-weak">周期未走完${win.dataCutoff ? `（截至 ${esc(win.dataCutoff)}）` : ""}</span>`);
+    }
+    if (Number.isFinite(card.sample.rowCount)) {
+      bits.push(`<span class="rc-chip">样本：${esc(card.sample.rowCount.toLocaleString("zh-CN"))} ${esc(card.sample.unit)}</span>`);
+    }
+
+    const problems = card.checks.filter((c) => c.status !== "pass");
+    if (card.checks.length > 0) {
+      bits.push(
+        problems.length === 0
+          ? `<span class="rc-chip">确定性检查 ${card.checks.length} 项通过</span>`
+          : `<span class="rc-chip rc-chip-warn" title="${esc(problems.map((c) => c.message).join("；"))}">确定性检查 ${problems.length} 项提醒</span>`,
+      );
+    }
+
+    const caveats = (card.caveats ?? []).slice(0, 3)
+      .map((text) => `<li>${esc(text)}</li>`)
+      .join("");
+
+    blocks.push(`
+    <div class="rc-block">
+      <div class="rc-title">${esc(q.id)} — ${esc(q.naturalLanguageQuery.slice(0, 60))}</div>
+      <div class="rc-chips">${bits.join("")}</div>
+      ${caveats ? `<ul class="rc-caveats">${caveats}</ul>` : ""}
+    </div>`);
+  }
+
+  if (blocks.length === 0) return "";
+  return `<p><strong>答案卡要点：</strong></p>${blocks.join("\n")}`;
+}
+
+/** ④ 局限：Evidence Package 中的数据局限 */function renderChainLimitations(evidence: EvidencePackage): string {
   if (evidence.limitations.length === 0) {
     return `<p class="chart-unavailable">未识别数据局限。</p>`;
   }

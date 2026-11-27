@@ -6,6 +6,8 @@
  */
 
 import type { TranscriptMessage, ToolCallInfo } from "./session-transcript.js";
+import type { AnswerCard } from "../trust/answer-card.js";
+import { CALIBER_KIND_LABELS } from "../trust/resolve.js";
 import { maskPII } from "../pii-guard.js";
 import { highlightSql, getFirstLines, exceedsLines } from "./sql-highlight.js";
 import { DICTIONARY_CSS } from "./dictionary-panel.js";
@@ -188,7 +190,60 @@ function renderToolCallCard(tc: ToolCallInfo, msgIndex: number): string {
   </div>
   ${argsDisplay ? `<div class="tool-args">${argsDisplay}</div>` : ""}
   ${tc.resultSummary ? `<div class="tool-result">${escapeHtml(tc.resultSummary)}</div>` : ""}
+  ${tc.card ? renderCompactAnswerCard(tc.card) : ""}
 </div>`;
+}
+
+/**
+ * v0.31 AC-3：会话报告里的紧凑答案卡。
+ *
+ * 报告是离线 HTML，卡片只做「这条结果的可信度一眼可见」，
+ * 不放预览表与 SQL——正文里已经有了，重复只会把报告撑长。
+ */
+function renderCompactAnswerCard(card: AnswerCard): string {
+  const caliber = card.caliber;
+  const kindLabel = CALIBER_KIND_LABELS[caliber.kind] ?? caliber.kind;
+  const chips: string[] = [];
+
+  // 弱口径（模型/字典）用警示色，让人一眼看出这条数字没经过确认
+  const weak = caliber.kind === "model" || caliber.kind === "dictionary";
+  chips.push(
+    `<span class="ac-chip${weak ? " ac-chip-warn" : ""}"><b>口径</b>${escapeHtml(kindLabel)}${
+      caliber.name ? `：${escapeHtml(caliber.name)}` : ""
+    }${caliber.granularity ? `（${escapeHtml(caliber.granularity)}）` : ""}</span>`,
+  );
+
+  const win = card.window;
+  if (win && (win.start || win.end)) {
+    chips.push(
+      `<span class="ac-chip"><b>时间窗</b>${escapeHtml(`${win.start ?? "?"} ~ ${win.end ?? "?"}`)}</span>`,
+    );
+  }
+  if (win?.dataCutoff) {
+    chips.push(`<span class="ac-chip ac-chip-warn"><b>数据截至</b>${escapeHtml(win.dataCutoff)}</span>`);
+  }
+  if (Number.isFinite(card.sample.rowCount)) {
+    chips.push(
+      `<span class="ac-chip"><b>样本</b>${card.sample.rowCount.toLocaleString("zh-CN")} ${escapeHtml(card.sample.unit)}</span>`,
+    );
+  }
+
+  const problems = card.checks.filter((c) => c.status !== "pass");
+  if (card.checks.length > 0) {
+    chips.push(
+      problems.length === 0
+        ? `<span class="ac-chip"><b>检查</b>${card.checks.length} 项通过</span>`
+        : `<span class="ac-chip ac-chip-warn"><b>检查</b>${problems.length} 项提醒</span>`,
+    );
+  }
+
+  const caveats = (card.caveats ?? []).slice(0, 3)
+    .map((text) => `<li>${escapeHtml(text)}</li>`)
+    .join("");
+
+  return `<div class="ac-compact">${chips.join("")}${
+    caveats ? `<ul class="ac-compact-caveats">${caveats}</ul>` : ""
+  }</div>`;
 }
 
 /**
@@ -689,6 +744,44 @@ body {
   word-break: break-word;
   max-height: 120px;
   overflow: hidden;
+}
+
+/* === v0.31 答案卡（会话报告紧凑版） === */
+.ac-compact {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  border-top: 1px dashed var(--border);
+  padding-top: 6px;
+  margin-top: 6px;
+}
+
+.ac-chip {
+  font-size: 11px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--fg-muted);
+}
+
+.ac-chip b {
+  font-weight: 600;
+  color: var(--accent-secondary);
+  margin-right: 4px;
+}
+
+.ac-chip-warn {
+  color: var(--yellow, #f9e2af);
+  border-color: var(--yellow, #f9e2af);
+}
+
+.ac-compact-caveats {
+  width: 100%;
+  margin: 2px 0 0;
+  padding-left: 16px;
+  font-size: 11px;
+  color: var(--fg-muted);
 }
 
 /* === Code === */

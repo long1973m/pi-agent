@@ -31,6 +31,7 @@ import type {
   PendingDialog,
 } from "./types.js";
 import type { AnswerCard } from "../../trust/answer-card.js";
+import { readAnswerCard } from "../../trust/card-read.js";
 import { detectUnsupportedCausality } from "../../trust/speculation.js";
 import { createLogger } from "../../utils/logger.js";
 
@@ -933,7 +934,9 @@ function toolResultContent(result: unknown): {
   images: ChatAttachment[];
   card?: AnswerCard;
 } {
-  const card = answerCardOf(result);
+  const card = result && typeof result === "object"
+    ? readAnswerCard((result as { details?: unknown }).details)
+    : undefined;
   if (!result || typeof result !== "object") return { text: "", images: [], card };
   const content = (result as { content?: unknown }).content;
   if (!Array.isArray(content)) return { text: "", images: [], card };
@@ -953,25 +956,6 @@ function toolResultContent(result: unknown): {
     }
   }
   return { text: texts.join("\n"), images, card };
-}
-
-/**
- * v0.31 AC-3：从工具结果里取答案卡。
- *
- * 只认 `details.answerCard`，且必须长得像一张卡（cardVersion + caliber + outlet）。
- * 工具回传的内容一律当作不可信数据看：字段不对就当没有，不尝试修补。
- */
-function answerCardOf(result: unknown): AnswerCard | undefined {
-  if (!result || typeof result !== "object") return undefined;
-  const details = (result as { details?: unknown }).details;
-  if (!details || typeof details !== "object") return undefined;
-  const card = (details as { answerCard?: unknown }).answerCard;
-  if (!card || typeof card !== "object") return undefined;
-  const typed = card as Partial<AnswerCard>;
-  if (typed.cardVersion !== 1) return undefined;
-  if (!typed.caliber || typeof typed.caliber !== "object") return undefined;
-  if (typeof typed.outlet !== "string") return undefined;
-  return typed as AnswerCard;
 }
 
 function truncate(text: string): string {

@@ -13,6 +13,8 @@
  */
 
 import type { EvidencePackage, ReportMode, QueryEvidence, ChartEvidence, MetricSnapshot, DictionarySnapshot, Limitation } from "./types.js";
+import type { AnswerCard } from "../../trust/answer-card.js";
+import { readAnswerCard } from "../../trust/card-read.js";
 import type { DataDictionaryEntry } from "../../types.js";
 import type { SessionEntry } from "../session-transcript.js";
 import { getSessionTranscript, mergeToolResults } from "../session-transcript.js";
@@ -76,6 +78,8 @@ interface RawQueryData {
   dictionaryStatus?: string;
   /** 时间戳 */
   generatedAt: string;
+  /** v0.31：该工具结果回传的答案卡（形状不可信，读时已校验） */
+  card?: AnswerCard;
 }
 
 interface RawVisualize {
@@ -259,6 +263,12 @@ function extractQueryDataCalls(transcript: ReturnType<typeof mergeToolResults>):
       result.rowCount = extractRowCountFromSummary(correspondingResult.content);
       // 从 resultSummary 中提取列信息（列名 + 类型）
       result.columns = extractColumnsFromSummary(correspondingResult.content);
+      // v0.31：答案卡优先于正则推导——它是代码算出来的，比从文本里抠更准
+      const card = readAnswerCard(correspondingResult.details);
+      if (card) {
+        result.card = card;
+        result.rowCount = card.rowCount;
+      }
     }
   }
 
@@ -431,6 +441,7 @@ function buildQueryEvidenceList(
       rowCount: q.rowCount,
       resultSummary,
       referencedByFinding: false,
+      card: q.card,
     };
   });
 }
