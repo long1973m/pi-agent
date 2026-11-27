@@ -5141,3 +5141,17 @@ body.drawer-open .sidebar { overflow: hidden; }
 }
 .chat-speculation ul { margin: 4px 0 0; padding-left: 18px; }
 .chat-speculation li { line-height: 1.6; }
+
+/* v0.31 EX-2 — 答案卡复制按钮 */
+.ac-copy {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-low);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.ac-copy:hover { color: var(--text-high); border-color: var(--brand); }
+.ac-copy.copied { color: var(--success); border-color: rgba(63, 214, 143, 0.4); }

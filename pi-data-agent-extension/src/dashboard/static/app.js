@@ -5920,6 +5920,24 @@ pi
       this.replaceItem(item);
     },
 
+    /**
+     * v0.31 EX-2：按 card id 取复制用的 Markdown。
+     * 卡片可能挂在助手条目上，也可能挂在工具条目上，两处都找一遍。
+     */
+    findCardMarkdown(cardId) {
+      if (!cardId) return "";
+      for (const item of this.items.values()) {
+        const pools = [];
+        if (Array.isArray(item.cards)) pools.push(item.cards);
+        if (item.tool && item.tool.card) pools.push([item.tool.card]);
+        for (const pool of pools) {
+          const hit = pool.find((card) => card && card.id === cardId);
+          if (hit && hit.markdown) return hit.markdown;
+        }
+      }
+      return "";
+    },
+
     scheduleRender(id) {
       this.renderQueue.add(id);
       if (this.renderTimer) return;
@@ -7134,6 +7152,23 @@ pi
       btn.classList.add("copied");
       btn.textContent = "已复制";
       setTimeout(() => { btn.classList.remove("copied"); btn.textContent = "复制"; }, 2000);
+      return;
+    }
+
+    // v0.31 EX-2：答案卡「复制」——内容由后端预生成的 card.markdown 提供
+    const cardBtn = e.target.closest(".ac-copy[data-copy-card]");
+    if (cardBtn) {
+      e.stopPropagation();
+      const cardId = cardBtn.getAttribute("data-copy-card");
+      const markdown = ChatModule.findCardMarkdown(cardId);
+      if (!markdown) {
+        showToast("这张卡没有可复制的内容", "warning", 2000);
+        return;
+      }
+      copyToClipboard(markdown);
+      cardBtn.classList.add("copied");
+      cardBtn.textContent = "已复制";
+      setTimeout(() => { cardBtn.classList.remove("copied"); cardBtn.textContent = "复制"; }, 2000);
       return;
     }
 

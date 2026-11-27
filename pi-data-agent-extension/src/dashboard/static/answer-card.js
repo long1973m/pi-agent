@@ -173,6 +173,7 @@
       ${caliber.granularity ? `<span class="ac-gran">${escapeHtml(caliber.granularity)}</span>` : ""}
       ${caliber.stale ? `<span class="ac-stale" title="已验证口径命中但表结构已变，未复用">口径已漂移</span>` : ""}
       <span class="ac-spacer"></span>
+      ${card.markdown ? `<button type="button" class="ac-copy" data-copy-card="${escapeHtml(card.id)}" title="复制为 Markdown">复制</button>` : ""}
       <span class="ac-time">${escapeHtml(formatTime(card.createdAt))}</span>
     </div>`;
 
