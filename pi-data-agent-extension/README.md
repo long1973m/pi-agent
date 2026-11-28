@@ -2,7 +2,7 @@
 
 基于 [Pi Extension API](https://pi.dev) + DuckDB 的数据分析智能体扩展：让 Pi 具备加载数据、SQL 查询、可视化、生成报告的完整分析能力，并以数据字典、查询记忆、表卡片三层知识库沉淀分析资产。
 
-当前版本：**v0.34.0**（2026-11-28）。v0.34 把 v0.32 的线性「分析链」升级成可分支、可回放的**分析地图**：一级 Tab「地图」把分析过程摊开成一张有向图，答案卡可钉成节点（对话 / 查询页 / 分析链三个入口），下钻自动连父节点；边分显式与建议（评分 ≥3 的虚线，确认才落盘），服务端做环检测；选中节点可看**推理路径**、**逐步回放**，整图可导出**确定性 Markdown**。完整用法见下方「[怎么用分析地图](#怎么用分析地图)」。v0.33 让「做出来的东西」能带走、能追责：**图表下载**（`GET /api/charts/:chartId/download?format=png|svg`，路径锁死在项目 `reports/` 内，要求 SVG 而只有 PNG 时明确说不可用、不拿 PNG 冒充），**看板快照**（一键导出自包含单文件 HTML，内联 ECharts、零外链、跟随系统深浅色，每张卡带 ID/更新时间/SQL 脚注，≤8 卡 ≤8MB，单卡失败不拖垮整份），**口径中心**（四类定义统一视图 + 命中统计 + 影响面回放：这件口径被哪些答案用过、重跑后结果还对不对，回放只读、五态对拍、不写历史）。v0.32 把「一问一答」接成一条分析线：**分析上下文**记住这一轮在看哪些表、用什么口径、时间窗与过滤（代码写入，模型只读，注入为第 10 段 prompt，≤300 字），**下钻**在答案卡上对上一轮结果再切一刀（六种动作，永远把原 SQL 整段包成子查询、绝不改写；包不了的结构直接拒绝并给出原因），**分析链**把问 → 查 → 看钉成一串可回放的步骤，每步都带入链那一刻的卡片快照，草稿由模板确定性拼装、同数据导出逐字相同。v0.31 让每个答案带一张**答案卡**：口径来源、时间窗、样本量、确定性检查结果都由代码算出来、模型改不了；同时给正文里的**无证据归因**加护栏。v0.30 修 headless 下 `load_data` 建表被确认门静默取消的问题。v0.29 起网页端可以自己加项目。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)。
+当前版本：**v0.35.0**（2026-11-28）。v0.35 补上了一条一直缺失的写入通道，顺手清掉三页里重复的东西，并收回一个越权的自动化。**表卡片写入**：新增 `update_table_card` 工具——在此之前 `get_table_card` 只读、18 个工具里没有任何一个能写 `table-cards.json`，让 Agent「把表卡片写好」时它其实无能为力，只能嘴上答应。两条红线写死在代码里：Agent 写入的状态恒为 `ai-drafted`（确认权只在 Dashboard），已确认的卡片需显式 `overwrite_confirmed` 才可覆盖且覆盖后降级回草稿。Dashboard 表卡片查看态同时恢复「AI 起草」按钮。**三页去重**：概览删掉与 4 张 stat card 重复的 6 个资产 chip、最近查询压到 3 条；数据页的「列统计」并入「体检」子 Tab，预览页只留前 N 行表格；知识页子 Tab 从 5 个并为 2 个（口径 / AI 注入），原「字段字典 / 指标口径 / 已验证口径」三个子 Tab 与口径中心逐条重复，降级为口径页下方三个默认收起的编辑区，旧深链 `?sub=metrics|verified|dictionary` 仍可用。**会话报告改为按需**：P-09 原文「proactively call generate_session_report」让每轮完整分析结束后都会写一份 HTML 并弹出浏览器，现在只有你明确说「生成报告 / 导出报告 / 整理成报告」才会生成。此外：项目名下拉补了悬停全名，侧栏常驻的「＋ 连接数据库」按钮与「远程连接：未启用」标签已移除（前者与下拉入口重复，后者暴露的是实现细节）。v0.34 把 v0.32 的线性「分析链」升级成可分支、可回放的**分析地图**：一级 Tab「地图」把分析过程摊开成一张有向图，答案卡可钉成节点（对话 / 查询页 / 分析链三个入口），下钻自动连父节点；边分显式与建议（评分 ≥3 的虚线，确认才落盘），服务端做环检测；选中节点可看**推理路径**、**逐步回放**，整图可导出**确定性 Markdown**。完整用法见下方「[怎么用分析地图](#怎么用分析地图)」。v0.33 让「做出来的东西」能带走、能追责：**图表下载**、**看板快照**、**口径中心**（四类定义统一视图 + 命中统计 + 影响面回放）。v0.31 让每个答案带一张**答案卡**：口径来源、时间窗、样本量、确定性检查结果都由代码算出来、模型改不了。问题与建议请提 [GitHub Issues](https://github.com/long1973m/pi-agent/issues)。
 
 ## 功能概览
 
@@ -15,7 +15,7 @@
 - **真实数据接入（v0.23）**：多 Sheet Excel（每 sheet 一张表）、CSV/TSV 编码探测（BOM / UTF-8 / GB18030）、多文件与 glob 合并 + `append`（列漂移拒绝）、`.zip` / `.gz` 解包（拒绝 `../` 路径穿越与超大成员）、JSON `flatten`（一层对象压成 `a.b`、单层标量数组展开成多行）；Excel 导出含 `data` / `summary` / chart data / `_provenance` 多 Sheet
 - **Dashboard + 面板对话（v0.19/v0.20）**：`npx -p pi-data-agent-extension pida` 直启本地 Web 面板，按任务流分八个一级页：**对话**（流式问答 / 工具调用与思考折叠 / 图片附件 / 技能选择 / 写操作确认门）、**看板**（连接或加载数据后自动探索：AI 提议维度指标 → 确定性校验后生成 KPI / 趋势 / 分布 / 明细卡片，可编辑、单卡重算、删除；未通过校验的提议单独列出）、**概览**（项目状态快照 + 待办提醒）、**数据**（主从浏览：左表清单 / 右预览·体检·表卡片·**关系**）、**知识**（字段字典 / 指标口径 / 已验证口径）、**产物**（报告 / 图表 / 本地副本）、**查询**（只读 SQL 编辑器 + 结果分页/复制/导出 CSV/存为已验证口径/固定到看板）、**自动化**（定时任务与告警的创建/暂停/恢复/立即运行/事件历史）、**SQL 历史**；深浅双主题，暗色为默认。数据页「关系」子 Tab 用内置 Mermaid 渲染 ER 图（推断关系标注置信度，可确认/删除、可复制 Mermaid 文本）。对话消息在会话内存中保留，刷新不丢；多标签页仅最新一个可写，其余只读
 - **分析地图（v0.34）**：一级 Tab「地图」把分析过程摊开成一张有向图。答案卡可钉成节点（对话、查询页、分析链三个入口），下钻钉入自动连父节点；边分显式（用户画线）与建议（同口径/同表/同 SQL 骨架评分 ≥3 的虚线，确认后才落盘），服务端做环检测。选中节点可看**推理路径**（上下游高亮 + 文字链路）、**逐步回放**（沿单链走一遍），整图可导出**确定性 Markdown**（拓扑序、同层按钉入时间；同一份数据两次导出逐字相同）。每图独立文件，容量上限 8MB / 200 节点 / 500 边 / 50 组；图表快照按 captured > rerun > preview 三级取数，rerun 走完整只读安全链，digest 不一致标「已变化」。200 节点实测首屏约 0.22s、拖动/缩放 60fps、切 Tab 回来重建约 0.95s。用法与边界见下方「[怎么用分析地图](#怎么用分析地图)」
-- **外部数据库**：MySQL 远程只读连接（v0.12），SQLite 本地文件；ATTACH 架构，远程表即普通 DuckDB 表，18 个工具可复用；MySQL 全链路已真机验收（v0.14.2），远程表物化见 `materialize_remote_table`
+- **外部数据库**：MySQL 远程只读连接（v0.12），SQLite 本地文件；ATTACH 架构，远程表即普通 DuckDB 表，19 个工具可复用；MySQL 全链路已真机验收（v0.14.2），远程表物化见 `materialize_remote_table`
 - **已验证口径（v0.15）**：纠错/确认过的 Q→SQL 一键晋升为知识层资产（`verify_query`），同类问题自动沿用并标注「✓ 已验证口径」，表结构变更自动降级提示；记忆层自动沉淀纠错候选，晋升必经显式确认
 - **定时报告（v0.15）**：`schedule_report` 定义任务 + 系统 cron 调 headless `run-report.js` 周期跑数，离线 HTML 入报告库，静默期 + 连续失败自暂停，逐期对比；LLM 叙事可选（`PI_DATA_AGENT_LLM_*` 环境变量）
 
@@ -82,6 +82,7 @@
 | generate_report | 生成正式分析报告 |
 | generate_session_report | 生成会话报告 |
 | get_table_card | 查询表卡片（用途/边界/字段含义） |
+| update_table_card | 写入表卡片（用途/边界/时机/标签，v0.35）。状态恒为 `ai-drafted`，确认权在 Dashboard；已确认卡片需 `overwrite_confirmed` 才可覆盖 |
 | run_analysis_template | PM 分析模板：funnel 状态漏斗 / cohort 留存分群 / ab_test 双比例检验（确定性统计，v0.13） |
 | materialize_remote_table | 远程表物化到本地（只读复制 + 行数熔断 + 原子替换，v0.14） |
 | verify_query | 已验证口径管理（confirm 晋升 / update / revoke / list + 晋升推荐，v0.15） |
@@ -145,7 +146,7 @@ Python 绘图依赖见 `requirements.txt`（matplotlib / pandas / seaborn / nump
 ## 测试
 
 ```bash
-npm test            # 全量（vitest；2026-11-27 v0.34 验收后实测 139 文件 / 1519 用例：1518 passed | 1 skipped，skip 项为缺 Python 绘图依赖时的明确提示）
+npm test            # 全量（vitest；2026-11-28 v0.35 实测 143 文件 / 1549 用例：1548 passed | 1 skipped，skip 项为缺 Python 绘图依赖时的明确提示）
 npm run test:watch  # watch 模式
 npm run test:coverage
 ```
@@ -205,7 +206,7 @@ pi-data-agent-extension/
 │   ├── persistence.ts      # 配置/字典/记忆持久化
 │   ├── error-recovery.ts   # 错误自修复
 │   ├── engine/             # DuckDB 引擎 + Python 无状态调用
-│   ├── tools/              # 18 个工具实现
+│   ├── tools/              # 19 个工具实现
 │   ├── dashboard/          # 本地 Web Dashboard（server/routes/services/middleware）
 │   ├── hooks/              # 数据字典、查询记忆、主动反问
 │   ├── navigation/         # L0 导航上下文渲染
@@ -224,6 +225,7 @@ pi-data-agent-extension/
 
 ## 版本历史
 
+- **v0.35（2026-11-28）**：表卡片写入通道 + 三页去重 + 会话报告按需生成。① **`update_table_card`**（`src/tools/update-table-card.ts`）：此前 `get_table_card` 只读、18 个工具中没有任何一个写 `table-cards.json`，Agent 无法响应「把表卡片写好」这类请求。新工具支持 summary / suitableFor / boundaries / whenToUse / tags 的部分更新（未传字段保留原值），表名不存在时回传可用表清单，fingerprint 用当前 schema 实时计算。两条红线：状态恒写 `ai-drafted`（确认权只在 Dashboard）、已确认卡片默认拒绝覆盖（需显式 `overwrite_confirmed: true`，且覆盖后降级回草稿）。`TableCardStore.putFromAgent` 走同一条 atomic 写路径。P-01 补「Writing Table Cards」段；Dashboard 查看态恢复「AI 起草」（v0.10.1 撤掉的前端入口，后端 draft 路由一直都在）。② **三页去重**：概览删掉与 stat card 重复的 6 个资产 chip、最近查询压到 3 条 + 「查看全部」；数据页「列统计」并入「体检」子 Tab 并进体检卡（`clearStats()` 集中清理 + `statsTable` 防慢请求跨表写入）；知识页子 Tab 5 → 2（口径 / AI 注入），原三个子 Tab 降级为口径页下方默认收起的编辑区——折叠只切 `display` 不重建内容，未保存的编辑不丢；口径抽屉保持只读审计视图，顶部加定位说明与「去编辑」跳转。旧深链 `?sub=dictionary|metrics|verified` 在 `switchSubTab` 别名映射到「口径」，prompt catalog 的 `editRoute` 未改。③ **会话报告按需**：P-09 原文「proactively call generate_session_report」会被模型当作指令执行，导致每轮完整分析后自动写 HTML 并 `openBrowser()`。改为「ONLY when the user explicitly asks」，并写明反例（完成分析 / 给出答案 / 调过工具都不算要求）与该动作的代价（会弹浏览器）；工具描述同步收敛。`generate_report`（Markdown 数据报告）本来不弹窗，未改。④ **入口收敛**：项目名与下拉每行补 `title`（侧栏 220px 会截断）；删侧栏常驻「＋ 连接数据库」按钮（与下拉 `.project-menu-foot` 重复）与「远程连接：未启用」常驻标签（暴露 `dbAllowedHosts` 实现细节）。
 - **v0.34（2026-11-28）**：分析地图。① **存储**（`src/maps/map-store.ts`）：每张图一个独立 JSON 文件，走 revisioned store（`.bak` + 损坏隔离 + 旧 schema 拒绝 + 409 冲突）；上限 20 图 / 200 节点 / 500 边 / 50 组 / 8MB，节点标题 120、备注 2000、边标签与依据 80，超限明确报 `MAP_TOO_LARGE` / `NODE_LIMIT` 等错误码而不是静默截断。② **API**（`src/dashboard/routes/maps.ts`）：写接口全部写令牌 + 项目作用域；`mapId` 与子资源 id 拒绝 `../`、分隔符、绝对路径；节点可带 `parentNodeId` 自动建 `derived` 边。③ **图表快照三级**：captured（客户端现场结果 + digest）> rerun（服务端重跑，5s / 200 行 / 2MB，先过 `checkSql` 再强制 `isReadOnly`）> preview（卡片前 20 行）；digest 对不上降级 rerun 并标 `stale`，不落伪造数据。④ **建议边**（`suggest-edges` 纯计算）：同口径 +3 / 同表 +2 / 同 SQL 骨架 +2 / 时间窗 +1 / 同数据源 +1，≥3 分、最多 3 条、方向旧→新、不落盘；前端按无向语义再滤一次已存在的边。⑤ **画布**（`src/dashboard/static/map.js`，vendor Cytoscape + dagre）：拖动落点、缩放、适配、左栏节点搜索过滤、详情卡、分组；聚焦路径与逐步回放互斥；删除节点/地图二次确认（先上膛再执行）。⑥ **导出**：确定性 Markdown（Kahn 拓扑序，同层按 `pinnedAt`，环回退并警告，SQL 进 `<details>`）；标题（地图与节点）都过 `oneLine` 压成一行，防止用户文本伪造 Markdown 标题层级。
 - **v0.33**：图表下载 + 看板快照 + 口径中心。① **EX-1 图表下载**：索引与下载共用同一套抽取规则（`src/report/chart-images.ts`），所以「报告里的第 N 张图」两处永远不会对不上；读取路径用 `resolve` + `startsWith` 锁死在项目 `reports/` 下，`../`、绝对路径、协议 URL、`reports2/` 兄弟目录一律拒绝；取 PNG 而该图只有 SVG 时回 `CHART_FORMAT_UNAVAILABLE` 并说明可用格式，前端据此自动回退，绝不拿 PNG 冒充 SVG；文件名消毒后按 RFC 5987 下发（ASCII 兜底 + `filename*`）。前端三处入口：图表列表、图表放大、看板 ECharts 卡（2× 出图），外加对话工具图缩略图的下载。② **EX-3 看板快照**（`src/dashboard/services/board-snapshot.ts`）：逐卡跑 SQL（每卡 5s、≤5000 行/2MB），单卡失败只写进该卡、不拖垮整份；生成自包含 HTML——ECharts 内联、零 `http(s)://` 外链、`prefers-color-scheme` 跟随系统深浅色（图表按两套配色预计算后重绘）；每卡附 provenance 脚注（卡片 ID / 更新时间 / SQL）；≤8 卡、≤8MB，超限 400 说原因；落 `reports/board-snapshots/board-<时间戳>-<rand>.html`，回取只认自己的命名。③ **KC-1 口径中心**（`src/dashboard/services/caliber-center.ts`）：把指标 / 默认口径 / 已验证口径 / 字段字典四类定义聚成一个视图，**同名不合并**（id 是唯一键，界面按类型分组）；已验证口径直接读 `hitCount`，指标与默认口径新增可选 `hitCount`/`lastUsedAt`，在 Trust 命中默认口径时经 revision 递增——**best-effort，冲突就放弃、绝不影响查询**；`hitCount=0` 的定义单独标「未使用」。④ **KC-2 影响面与回放**（`src/dashboard/services/caliber-impact.ts`）：扫最近 1000 条 provenance 找出用过该口径的答案；选中 ≤20 条重跑，走完整安全链 + 10s + ≤5000 行/2MB，五态 `same / changed / no_baseline / blocked / error`。回放**只发现问题**：不写历史、不改口径、不动 provenance，且 fail-closed——只有记录里真的写了这条口径才允许回放，不让接口变成任意 SQL 通道。⑤ 页面：知识页新增「口径」子 Tab（列表七列 + 类型筛选 + 详情抽屉含定义全文/影响面/回放结果徽标），空态区分「没有任何定义」与「有定义但从未命中」。
 - **v0.32**：分析上下文 + 下钻 + 分析链。① **CT-1 分析上下文**（`src/analysis/context.ts`）：会话级记忆「表 / 数据源 / 时间窗 / 口径 / 过滤」，表与口径只由答案卡合并（代码写，模型无写权），时间窗与过滤只认用户显式设置、绝不从 SQL 反推；以 P-10 段落注入 prompt，预算 300 字，超长按 过滤 → 口径 → 数据源 逐级降级，表与时间窗永不丢。会话内存态、按项目 cwd 分桶、不落盘；对话页常驻上下文条可逐项移除。② **CT-2 下钻**（`src/analysis/drill.ts` + `POST /api/chat/drill`）：六种动作（按列拆 / Top N / 换粒度 / 对比上一窗口 / 分布 / 归因）。**不解析原 SQL**——整段包成 `SELECT … FROM (<base>) AS __drill`，所以任何合法只读查询都能下钻，不存在改写语义的错误；CTE / 集合运算 / 窗口函数 / 子查询 FROM / JOIN / 逗号多表 / 多远程别名一律 fail-closed 并给出原因。参数只认白名单（标识符正则 + `quoteSqlIdentifier`、`YYYY-MM-DD`、范围校验），生成物再跑一次 `validateWrappableSql` 自检。接口只产出 SQL、不执行——前端面板「填入查询页」，执行仍走原有安全链。③ **CT-3 分析链**（`src/chains/chain-store.ts` + `/api/chains/*`）：问 → 查 → 看钉成可回放步骤，入链时对卡片**深拷贝**做快照，之后内存怎么变都改不动已钉的步骤；每项目 50 链 / 每链 50 步，超限明确报错不静默丢弃；草稿 `renderChainMarkdown` 纯模板拼装（不调 LLM），同一份数据两次导出逐字相同。产物页新增「分析链」子 Tab。
@@ -238,17 +240,21 @@ pi-data-agent-extension/
 
 各版本执行规范与交付评审见 `../specs/` 与本目录 `v0.*-REVIEW-REPORT.md` / `v0.*-DELIVERY-REPORT.md`；跨版本欠账统一收录在 `../specs/BACKLOG.md`。
 
-## Dashboard 信息架构（v0.17）
+## Dashboard 信息架构（v0.17，v0.35 更新）
 
-六个一级页按**任务流**分组，而不是按功能名堆 Tab：
+一级页按**任务流**分组，而不是按功能名堆 Tab（v0.34 起共 10 个一级页）：
 
 | 一级页 | 内容 | 主要接口 |
 |--------|------|----------|
-| 概览 | 状态卡组（数据集/口径资产/产物/自动化）+ 待办提醒 + 最近查询 | `GET /api/overview` |
-| 数据 | 主从布局：左表清单，右详情三子 Tab（预览 / 体检 / 表卡片） | `/api/datasets*`、`/api/table-cards` |
-| 知识 | 三子 Tab：字段字典 / 指标口径 / 已验证口径 | `/api/dictionaries*`、`/api/metrics`、`/api/verified-queries` |
+| 对话 | 面板内与 Agent 对话（SSE 流式；工具/thinking 折叠、附件、写操作确认门） | `/api/chat/*` |
+| 看板 | AI 提议后落盘的指标卡与图表卡 | `/api/dashboard/cards` |
+| 地图 | 分析地图（v0.34）：节点 / 显式与建议边 / 聚焦路径 / 逐步回放 / 导出 | `/api/maps/*` |
+| 概览 | 状态卡组（数据集/口径资产/产物/自动化）+ 待办提醒 + 最近查询 3 条 | `GET /api/overview` |
+| 数据 | 主从布局：左表清单，右详情四子 Tab（预览 / 体检 / 表卡片 / 关系） | `/api/datasets*`、`/api/table-cards`、`/api/relations` |
+| 知识 | 两子 Tab（v0.35）：**口径**（口径中心 + 下方三个默认收起的编辑区：字段字典 / 指标口径 / 已验证口径）、**AI 注入** | `/api/calibers*`、`/api/dictionaries*`、`/api/metrics`、`/api/verified-queries` |
 | 产物 | 四子 Tab：报告 / 图表 / 本地副本 / 分析链 | `/api/reports`、`/api/charts`、`/api/materializations`、`/api/chains` |
 | 查询 | 只读 SQL 编辑器（Ctrl/Cmd+Enter）、结果分页/复制/导出 CSV、存为已验证口径、固定到看板 | `POST /api/sql/run`、`POST /api/verified-queries`、`POST /api/dashboard/cards` |
+| SQL 历史 | 全部查询记录（概览「最近查询」的完整版）：分页、按时间排序、按成功/失败筛选、点行看完整 SQL | `GET /api/sql-history` |
 | 自动化 | 定时任务与告警管理：创建/编辑/暂停/恢复/立即运行/删除、告警事件历史 | `/api/scheduled-tasks*` |
 | SQL 历史 | 查询记录与意图标注 | `/api/sql-history` |
 
