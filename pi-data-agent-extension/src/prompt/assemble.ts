@@ -144,9 +144,12 @@ const P08_TEXT =
 
 const P09_TEXT =
   "\n\n### Session Report Rules\n"
-  + "- After completing a full analysis task (e.g., user asked a data question and you provided a complete answer with SQL + results + charts), proactively call generate_session_report to generate a visual session report.\n"
-  + "- When the user explicitly says \"生成报告\" / \"给我看看结果\" / \"整理分析结果\" / \"generate report\", call generate_session_report.\n"
-  + "- Do NOT call generate_session_report after every single tool call — only after a complete analysis cycle (>= 2 tool calls have been made AND the user's question has been answered).\n"
+  + "- Call generate_session_report ONLY when the user explicitly asks for a report, e.g. "
+  + "\"生成报告\" / \"导出报告\" / \"整理成报告\" / \"generate report\" / \"export findings\".\n"
+  + "- Never call it on your own initiative. Finishing an analysis, delivering a complete answer, "
+  + "or making several tool calls is NOT a request for a report. If you think a report would help, "
+  + "offer it in plain text and wait for the user to ask.\n"
+  + "- It opens a browser window, so an unrequested call is a visible interruption, not a convenience.\n"
   + "- For data-specific reports (focused on a single query's results), use generate_report instead.";
 
 // ============================================================================

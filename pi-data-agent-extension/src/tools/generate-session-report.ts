@@ -34,9 +34,10 @@ export function createGenerateSessionReportTool(params: ToolRegisterParams): Too
     name: "generate_session_report",
     label: "Generate Session Report",
     description:
-      "Generate a self-contained HTML session report with message flow and inline charts. " +
-      "The report is offline-capable (all charts are base64 embedded). " +
-      "Use after completing a full analysis cycle. " +
+      "Generate a self-contained HTML session report with message flow and inline charts, " +
+      "then open it in the browser. " +
+      "ONLY call this when the user explicitly asks for a report — never on your own initiative " +
+      "after finishing an analysis (the browser window is a visible interruption). " +
       "For data-specific reports (focused on a single query's results), use generate_report instead.",
     parameters: GenerateSessionReportParams,
     execute: async (
