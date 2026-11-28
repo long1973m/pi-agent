@@ -3,7 +3,7 @@
  *
  * v0.17 信息架构（按任务流分组，详见 pi-design/pi-dashboard-product-ia.md）：
  *   概览     项目级状态快照 + 待办提醒 + 最近动态
- *   数据     数据集主从浏览（左清单 / 右详情：预览 · 体检 · 表卡片）
+ *   数据     数据集主从浏览（左清单 / 右详情：预览 · 体检（含列统计） · 表卡片 · 关系）
  *   知识     口径与语义资产（字段字典 · 指标口径 · 已验证口径）
  *   产物     交付物（报告 · 图表 · 本地副本）
  *   自动化   定时任务（只读）· 告警（规划）
@@ -627,25 +627,8 @@
               <span class="project-info-value num project-info-path">${escapeHtml(info.cwd)}</span>
             </div>
           </div>
-          ${info.assets ? `
-          <div class="project-asset-row">
-            ${this.renderAssetChip("字段字典", info.assets.dictionaries, "knowledge")}
-            ${this.renderAssetChip("指标口径", info.assets.metrics, "knowledge")}
-            ${this.renderAssetChip("已验证口径", info.assets.verifiedQueries, "knowledge")}
-            ${this.renderAssetChip("SQL 历史", info.assets.sqlHistory, "sql-history")}
-            ${this.renderAssetChip("报告", info.assets.reports, "assets")}
-            ${this.renderAssetChip("定时任务", info.assets.scheduledTasks, "automation")}
-          </div>` : ""}
         </section>
       `;
-    },
-
-    renderAssetChip(label, count, tab) {
-      const n = count === null || count === undefined ? "—" : count;
-      return `<button class="asset-chip" onclick="Dashboard.switchTab('${tab}')">
-        <span class="asset-chip-count num">${n}</span>
-        <span class="asset-chip-label">${escapeHtml(label)}</span>
-      </button>`;
     },
 
     render() {
@@ -780,16 +763,22 @@
         `).join("");
 
       const recent = d.recentQueries || [];
+      // v0.35：概览只留最近 3 条，其余去「SQL 历史」看——同一屏里重复列全部历史是噪音
+      const recentShown = recent.slice(0, 3);
       const recentHtml = recent.length === 0
         ? `<p class="empty-state">还没有查询记录。在对话窗口提一个问题就会记在这里。</p>`
-        : recent.map((q) => `
+        : recentShown.map((q) => `
           <div class="recent-row">
             <span class="recent-status ${q.success ? "ok" : "fail"}" title="${q.success ? "查询成功" : "查询失败"}"></span>
             <span class="recent-intent">${escapeHtml(q.intent || "（无意图描述）")}</span>
             <span class="recent-sql num" title="${escapeHtml(q.sql)}">${escapeHtml(truncate(q.sql, 60))}</span>
             <span class="recent-time num">${formatDate(q.timestamp)}</span>
           </div>
-        `).join("");
+        `).join("") + `
+          <button class="btn btn-sm btn-ghost recent-more" onclick="Dashboard.switchTab('sql-history')">
+            查看全部 SQL 历史 →
+          </button>
+        `;
 
       container.innerHTML = `
         ${this.renderProjectCard()}
@@ -3378,6 +3367,7 @@ pi
       <div class="profile-card">
         <div class="profile-card-header">
           <span class="profile-card-title">${escapeHtml(profile.tableName)}${profile.degraded ? "（大表，仅基础体检）" : ""}</span>
+          <button class="btn btn-sm btn-ghost" onclick="DatasetsModule.loadStats()" style="margin-left:auto" title="按需计算：可能全表扫描或抽样">计算列统计</button>
         </div>
         ${kpiRowHtml}
         ${dimsSection}
@@ -3404,6 +3394,8 @@ pi
     currentProfile: null,
     /** 当前选中的表名（切表取消时用于回退 select 值） */
     currentTableName: null,
+    /** v0.35: `#dataset-stats` 里当前展示的统计属于哪张表（防跨表残留） */
+    statsTable: null,
     /** 当前选中表的数据集条目（v0.27：远程表要拿 catalog/schema 透传给接口） */
     currentMeta: null,
 
@@ -3460,6 +3452,7 @@ pi
             '<p class="empty-state">上传或加载数据后，此处显示前 50 行预览。</p>';
           const profileEl = document.getElementById("dataset-profile");
           if (profileEl) profileEl.innerHTML = '<p class="empty-state">暂无体检数据</p>';
+          this.clearStats();
           this.renderDetailHead(null);
           this.currentTableName = null;
           this.currentMeta = null;
@@ -3593,8 +3586,6 @@ pi
             <option value="100">100</option>
             <option value="200">200</option>
           </select>
-          <button class="btn btn-sm btn-ghost" onclick="DatasetsModule.loadStats()">列统计</button>
-          <span class="action-divider" aria-hidden="true"></span>
           ${meta.remote
             ? '<span class="tag" style="background:var(--info-subtle);color:var(--info)" title="连接为 READ_ONLY，远程库表不能在本地删除">只读 · 远程库</span>'
             : '<button class="btn btn-sm btn-danger" onclick="DatasetsModule.deleteCurrent()" title="从 DuckDB 中永久删除该表">删除表</button>'}
@@ -3708,6 +3699,13 @@ pi
       }
     },
 
+    /** v0.35: 列统计按表按需计算，结果不能跨表残留——切表/空态统一走这里清空 */
+    clearStats() {
+      const el = document.getElementById("dataset-stats");
+      if (el) el.innerHTML = "";
+      this.statsTable = null;
+    },
+
     /** 渲染/清除体检卡（仅在 currentProfile 属于当前表时显示） */
     renderProfileCard(tableName) {
       const container = document.getElementById("dataset-profile");
@@ -3715,8 +3713,12 @@ pi
       const profile = this.currentProfile;
       if (!profile || profile.tableName !== tableName) {
         container.innerHTML = "";
+        // 列统计属于具体某张表：体检卡没了，旧表的统计也必须一起清掉
+        this.clearStats();
         return;
       }
+      // 换表后重新渲染体检卡：上一张表的列统计不能留在下面
+      if (this.statsTable && this.statsTable !== tableName) this.clearStats();
       container.innerHTML = buildProfileCardHtml(profile);
     },
 
@@ -3728,6 +3730,7 @@ pi
       const container = document.getElementById("dataset-profile");
       if (!container) return;
       container.innerHTML = '<p class="empty-state">体检数据加载中…</p>';
+      this.clearStats();
       const q = this.queryOf(this.metaOf(tableName));
       const { bare } = this.tableRef(tableName);
       try {
@@ -3777,6 +3780,8 @@ pi
       const sep = q ? "&" : "?";
       try {
         const res = await api.fetch(`/datasets/${encodeURIComponent(bare)}/stats${q}${sep}mode=auto`);
+        // 请求返回时若已切表，丢弃这次结果（否则旧表统计会写到新表下面）
+        if (this.currentTableName !== tableName) return;
         const { stats, calculationMode, timedOut } = res.data;
 
         const modeLabel = calculationMode === "full" ? "全量" : calculationMode === "approximate" ? "近似" : "抽样";
@@ -3804,7 +3809,9 @@ pi
         `;
 
         document.getElementById("dataset-stats").innerHTML = html;
+        this.statsTable = tableName;
       } catch (err) {
+        if (this.currentTableName !== tableName) return;
         showError("dataset-stats", `统计失败: ${err.message}`);
       }
     },
