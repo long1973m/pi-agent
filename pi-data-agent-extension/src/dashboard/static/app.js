@@ -2976,8 +2976,8 @@ pi
   };
 
   // ========================================================================
-  // Module: 表卡片（v0.10 A-3 / v0.10.1 两态化：查看态只读 + [修改]，编辑态输入框 + [保存][取消][确认]）
-  //   v0.10.1: AI 起草入口已撤除（后端 draft API 保留）；空卡片文案引导手动填写
+  // Module: 表卡片（v0.10 A-3 / v0.10.1 两态化：查看态只读 + [AI 起草][修改]，编辑态输入框 + [保存][取消][确认]）
+  //   v0.35: 查看态恢复 [AI 起草]（调后端 draft API）；空卡片文案引导手动填写
   // ========================================================================
 
   const TABLE_CARD_STATUS_LABELS = {
@@ -3079,7 +3079,8 @@ pi
                  <button class="btn btn-sm" onclick="TableCardsModule.save(false)">保存</button>
                  <button class="btn btn-sm" onclick="TableCardsModule.confirmCard()">确认</button>`
               // v0.14: 每屏最多一个实心主按钮（页头「＋ 上传数据」），卡内操作降为次要
-              : `<button class="btn btn-sm" onclick="TableCardsModule.startEdit()">修改</button>`}
+              : `<button class="btn btn-sm" onclick="TableCardsModule.draft()">AI 起草</button>
+                 <button class="btn btn-sm" onclick="TableCardsModule.startEdit()">修改</button>`}
           </div>
         </div>
       `;
@@ -3216,8 +3217,40 @@ pi
       await this.save(true);
     },
 
-    // v0.10.1: AI 起草入口已撤除（draft 方法移除）；
-    // 后端 POST /api/table-cards/:table/draft 路由保留，前端不再触发
+    // v0.35: AI 起草入口恢复（后端 POST /api/table-cards/:table/draft）；
+    // 起草结果整卡替换、状态回 ai-drafted，需用户核对后确认
+    async draft() {
+      if (!this.currentTable) return;
+      const status = document.getElementById("tc-save-status");
+      if (status) {
+        status.textContent = "AI 起草中…";
+        status.className = "save-status saving";
+      }
+      try {
+        const res = await api.fetch(`/table-cards/${encodeURIComponent(this.currentTable)}/draft`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        this.currentRevision = res.data.revision ?? this.currentRevision;
+        if (res.data.card) {
+          this.cardsCache[this.currentTable] = res.data.card;
+          window._tableCardsCache = this.cardsCache;
+        }
+        this.renderEditor(this.currentTable);
+        showToast("已起草，请核对后确认", "success");
+      } catch (err) {
+        let msg;
+        if (err.code === "LLM_UNAVAILABLE") msg = "未配置 AI 模型，无法起草，请手动填写";
+        else if (err.code === "PROJECT_ENGINE_UNAVAILABLE") msg = "数据库暂不可用，无法起草";
+        else if (err.code === "TABLE_NOT_FOUND") msg = "表不存在";
+        else msg = `起草失败: ${err.message}`;
+        if (status) {
+          status.textContent = msg;
+          status.className = "save-status error";
+        }
+        showToast(msg, "warning");
+      }
+    },
   };
 
   /**

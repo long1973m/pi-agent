@@ -57,6 +57,7 @@ const AUDIT_TOOLS = new Set([
   "connect_database",
   "run_analysis_template",
   "materialize_remote_table",
+  "update_table_card",
 ]);
 
 /** 审计日志管理器 */

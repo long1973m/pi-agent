@@ -47,6 +47,7 @@ import { AuditLogManager } from "./audit-log.js";
 import { TableCardStore } from "./table-cards/store.js";
 import { listActiveMetricDefinitions } from "./metrics/metric-definitions.js";
 import { createGetTableCardTool } from "./tools/get-table-card.js";
+import { createUpdateTableCardTool } from "./tools/update-table-card.js";
 import { createRunAnalysisTemplateTool } from "./tools/run-analysis-template.js";
 // v0.14 RM-2: 远程表物化到本地
 import { createMaterializeRemoteTableTool } from "./tools/materialize-remote.js";
@@ -447,13 +448,15 @@ const factory: ExtensionFactory = async (pi: ExtensionAPI) => {
   pi.registerTool(createGenerateSessionReportTool(toolParams));
   // v0.10 A-4: L1 按需取用层——表卡片/相关指标口径/字段业务含义三源聚合
   pi.registerTool(createGetTableCardTool(toolParams));
+  // v0.35: 表卡片写入通道（Agent 写入恒为 ai-drafted，确认权只在 Dashboard）
+  pi.registerTool(createUpdateTableCardTool(toolParams));
   // v0.13 TPL-1: PM 分析模板（funnel/cohort，确定性统计；ab_test 阶段三扩展）
   pi.registerTool(createRunAnalysisTemplateTool(toolParams));
   // v0.14 RM-2: 远程表物化到本地（探测→熔断→确认门→tmp→rename）
   pi.registerTool(createMaterializeRemoteTableTool(toolParams));
   pi.registerTool(createVerifyQueryTool(toolParams));
   pi.registerTool(createScheduleReportTool(toolParams));
-  logger.debug("Registered 18 tools: load_data, describe_data, query_data, transform_data, list_datasets, ask_clarification, export_result, visualize, show_image, connect_database, confirm_dictionary, generate_report, generate_session_report, get_table_card, run_analysis_template, materialize_remote_table, verify_query, schedule_report");
+  logger.debug("Registered 19 tools: load_data, describe_data, query_data, transform_data, list_datasets, ask_clarification, export_result, visualize, show_image, connect_database, confirm_dictionary, generate_report, generate_session_report, get_table_card, update_table_card, run_analysis_template, materialize_remote_table, verify_query, schedule_report");
 
   // ========================================================================
   // Phase 3: tool_call Hook（主动反问拦截）

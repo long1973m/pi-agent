@@ -162,6 +162,44 @@ export class TableCardStore {
   }
 
   /**
+   * Agent 写入（状态固定 ai-drafted；跳过 revision 检查，与 saveDraft 同语义）
+   *
+   * - 逐字段覆盖：update 未传的字段保留原值
+   * - 忽略 update.status：确认权只在 Dashboard，Agent 写入一律降级为 ai-drafted
+   * - fingerprint 始终用参数覆盖为新指纹（Agent 基于当前 schema 写），stale = false
+   */
+  putFromAgent(
+    tableName: string,
+    update: TableCardUpdate,
+    fingerprint: string,
+  ): RevisionedData<TableCard[]> {
+    const data = this.atomicStore.read();
+    const cards = data?.data ?? [];
+    const existing = cards.find((c) => c.tableName === tableName);
+
+    const next: TableCard = {
+      tableName,
+      summary: update.summary ?? existing?.summary ?? "",
+      suitableFor: sanitizeStringArray(update.suitableFor) ?? existing?.suitableFor ?? [],
+      boundaries: sanitizeStringArray(update.boundaries) ?? existing?.boundaries ?? [],
+      whenToUse: sanitizeStringArray(update.whenToUse) ?? existing?.whenToUse ?? [],
+      tags: sanitizeStringArray(update.tags) ?? existing?.tags ?? [],
+      // 红线：Agent 永远写不出 user-confirmed
+      status: "ai-drafted",
+      fingerprint,
+      // 刚基于当前结构写的内容不算过期
+      stale: false,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const nextCards = existing
+      ? cards.map((c) => (c.tableName === tableName ? next : c))
+      : [...cards, next];
+
+    return this.atomicStore.write(nextCards, -1, `table-card:${tableName}:agent`);
+  }
+
+  /**
    * 结构变化标记：fingerprint 不匹配 → stale = true（不覆盖卡片内容）。
    * 匹配或无卡片时不做任何事。返回是否发生了标记。
    */

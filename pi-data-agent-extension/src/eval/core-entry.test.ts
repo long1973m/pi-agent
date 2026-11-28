@@ -33,6 +33,7 @@ const EXPECTED_TOOLS = [
   "generate_report",
   "generate_session_report",
   "get_table_card",
+  "update_table_card",
   "run_analysis_template",
   "materialize_remote_table",
   "verify_query",

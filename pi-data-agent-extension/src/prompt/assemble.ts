@@ -125,7 +125,13 @@ const P01_TEXT =
   + "- Only call query_data when the user's intent is clear and specific."
   + "\n\n### Table Knowledge Rule\n"
   + "- Before writing SQL, if you are unsure about a table's purpose, boundaries, or field meanings, "
-  + "call get_table_card with the table name FIRST. Do not guess table contents.";
+  + "call get_table_card with the table name FIRST. Do not guess table contents."
+  + "\n\n### Writing Table Cards\n"
+  + "- When the user explicitly asks you to write, fill in, or update a table's card\n"
+  + "  (its purpose, boundaries, or when to use it), call update_table_card with what you\n"
+  + "  have actually learned about the table. Read it with get_table_card first if a card exists.\n"
+  + "- Cards you write are AI-drafted. The user confirms them in the Dashboard; do not claim\n"
+  + "  a card is confirmed, and do not write a card you have not verified against the real schema.";
 
 const P08_TEXT =
   "\n\n### Data Dictionary Status Weights\n"
