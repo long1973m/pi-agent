@@ -43,3 +43,9 @@ specs/*-HANDOFF.md
 # 可行性验证 spike：vendor 的二方库（echarts/cytoscape）与验收截图体积大，
 # 属于可复现的验证产物而非源码；结论写进对应 spec，需要时本地重跑。
 spikes/
+
+# 报告产物：generate_session_report / generate_report 把 HTML/Markdown 写到
+# <cwd>/reports/，是运行时输出而非源码（换台机器重跑就有）。
+# 只忽略根目录这一层，不误伤源码里同名的 reports 测试夹具。
+/reports/
+
