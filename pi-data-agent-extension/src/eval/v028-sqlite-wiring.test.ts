@@ -395,17 +395,20 @@ const appJs = readFileSync(join(staticDir, "app.js"), "utf-8");
 const indexHtml = readFileSync(join(staticDir, "index.html"), "utf-8");
 
 describe("v0.28 连接数据库入口（静态检查）", () => {
-  it("侧栏有常驻入口，下拉里文案也是「＋ 连接数据库」", () => {
-    expect(indexHtml).toContain('id="project-connect-btn"');
-    expect(indexHtml).toContain("ProjectsModule.openCreateDialog()");
+  it("侧栏不再有常驻入口，下拉里仍保留「＋ 连接数据库」", () => {
+    // 常驻按钮已移除（下拉菜单里的入口是唯一发现路径）
+    expect(indexHtml).not.toContain('id="project-connect-btn"');
     expect(indexHtml).not.toContain("＋ 新建项目");
-    // 常驻按钮在项目切换器之后、错位提示之前
-    const connectAt = indexHtml.indexOf('id="project-connect-btn"');
+    // 下拉菜单里仍保留「＋ 连接数据库」：位于 project-menu 之后、mismatch 之前
     const switcherAt = indexHtml.indexOf('id="project-switcher"');
+    const menuAt = indexHtml.indexOf('id="project-menu"');
     const mismatchAt = indexHtml.indexOf('id="project-mismatch"');
     expect(switcherAt).toBeGreaterThan(-1);
-    expect(connectAt).toBeGreaterThan(switcherAt);
-    expect(connectAt).toBeLessThan(mismatchAt);
+    expect(menuAt).toBeGreaterThan(switcherAt);
+    expect(mismatchAt).toBeGreaterThan(menuAt);
+    const menuBlock = indexHtml.slice(menuAt, mismatchAt);
+    expect(menuBlock).toContain("ProjectsModule.openCreateDialog()");
+    expect(menuBlock).toContain("＋ 连接数据库");
   });
 
   it("两处空态并列「连接数据库」与「上传数据」", () => {

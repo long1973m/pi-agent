@@ -1352,7 +1352,11 @@
         this.render();
       } catch (err) {
         const nameEl = document.getElementById("project-current-name");
-        if (nameEl) nameEl.textContent = "项目加载失败";
+        if (nameEl) {
+          nameEl.textContent = "项目加载失败";
+          // 重载失败时别留着上一次成功加载的项目名 tooltip
+          nameEl.removeAttribute("title");
+        }
         console.warn("[Projects] load failed:", err.message);
       }
     },
@@ -1385,7 +1389,18 @@
       const cur = this.current();
       const nameEl = document.getElementById("project-current-name");
       const kindEl = document.getElementById("project-current-kind");
-      if (nameEl) nameEl.textContent = cur ? cur.name : "未选择项目";
+      if (nameEl) {
+        nameEl.textContent = cur ? cur.name : "未选择项目";
+        // 侧栏仅 220px，长项目名会被 CSS 截断——用原生 title 补全（附带数据源摘要）
+        if (cur) {
+          const curSrc = cur.source
+            ? (cur.source.host ? `${cur.source.host}/${cur.source.database || ""}` : (cur.source.filePath || ""))
+            : cur.cwd;
+          nameEl.title = curSrc ? `${cur.name} — ${curSrc}` : cur.name;
+        } else {
+          nameEl.removeAttribute("title");
+        }
+      }
       if (kindEl) {
         kindEl.textContent = cur ? (PROJECT_KIND_LABELS[cur.kind] || cur.kind) : "";
         kindEl.className = `project-kind-badge kind-${cur ? cur.kind : "local"}`;
@@ -1410,8 +1425,8 @@
             <button class="project-menu-item ${isCurrent ? "active" : ""}" role="option"
                     aria-selected="${isCurrent}" onclick="ProjectsModule.select('${p.id}')">
               <span class="project-menu-item-main">
-                <span class="project-menu-item-name">${escapeHtml(p.name)}</span>
-                <span class="project-menu-item-src num">${escapeHtml(src || "")}</span>
+                <span class="project-menu-item-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
+                <span class="project-menu-item-src num" title="${escapeHtml(src || "")}">${escapeHtml(src || "")}</span>
               </span>
               <span class="project-menu-item-tags">
                 <span class="project-kind-badge kind-${p.kind}">${escapeHtml(PROJECT_KIND_LABELS[p.kind] || p.kind)}</span>
@@ -6082,17 +6097,15 @@ pi
       if (!el) return;
       try {
         const res = await api.fetch("/connections");
-        const { connections, dbAllowedHosts } = res.data;
+        const { connections } = res.data;
         if (connections && connections.length > 0) {
           el.innerHTML = connections.map((c) =>
             `<span class="conn-pill conn-active" title="别名 ${escapeHtml(c.alias)} · 只读连接 · ${escapeHtml(c.endpoint)}">🔗 ${escapeHtml(c.dialectType)}: ${escapeHtml(c.endpoint)}</span>`
           ).join("");
         } else {
-          const n = (dbAllowedHosts || []).length;
-          const tip = n > 0
-            ? `白名单目标（${n}）: ${escapeHtml(dbAllowedHosts.join(", "))}`
-            : "默认拒绝一切远程连接（dbAllowedHosts 为空）";
-          el.innerHTML = `<span class="conn-pill conn-idle" title="${tip}">远程连接：未启用</span>`;
+          // 无活跃远程连接时不渲染任何东西：白名单是否为空属于实现细节，
+          // 要不要连远程库由项目类型决定，用户不需要一个常驻的「未启用」标签
+          el.innerHTML = "";
         }
       } catch {
         el.innerHTML = "";

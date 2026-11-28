@@ -3288,18 +3288,6 @@ body {
 
 .project-prune-btn { color: var(--warning); }
 
-/* v0.28：侧栏常驻「连接数据库」入口（对话项目菜单之外的第二个发现路径） */
-.project-connect-btn {
-  width: calc(100% - var(--space-3) * 2);
-  margin: 0 var(--space-3) var(--space-3);
-  border-style: dashed;
-  color: var(--brand-hover);
-}
-.project-connect-btn:hover {
-  border-color: var(--brand);
-  background: var(--brand-subtle);
-}
-
 /* --- v0.26 P1：新建项目表单 --- */
 
 .project-create-dialog { max-width: 480px; }
