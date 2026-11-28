@@ -1,6 +1,6 @@
 # Pi Data Agent — 项目地图
 
-> 生成：2026-11-19（v0.23）｜更新：2026-11-27（v0.34.0 待发布）｜依据 commit `df59bf5` + v0.34 工作树（未提交）｜工作树有本轮改动
+> 生成：2026-11-19（v0.23）｜更新：2026-11-28（v0.35 工作树）｜依据 commit `056bb7f`｜工作树干净（`reports/` 为运行时产物，未入库）
 
 ## 1. 它是什么
 
@@ -19,7 +19,7 @@ flowchart TB
     C[cron run-report.js]
   end
   subgraph I[接口]
-    TL[18 个工具]
+    TL[19 个工具]
     SK[5 个技能]
     CTX[上下文装配 L0/L2 + P-10 分析上下文]
   end
@@ -96,11 +96,11 @@ pi -e ./dist/index.js
 
 ## 4. 关键角色
 
-扩展不是"另一个 AI"，它把 18 个工具交给 Pi 的模型。模型点菜，工具代码干活。
+扩展不是"另一个 AI"，它把 19 个工具交给 Pi 的模型。模型点菜，工具代码干活。
 
 | 名字 | 干什么（人话） | 在哪 | 类比 |
 |------|----------------|------|------|
-| 入口 + 18 个工具 | 开机、注册工具、把表清单和口径交给模型 | `src/index.ts`、`src/tools/` | 店长和岗位 |
+| 入口 + 19 个工具 | 开机、注册工具、把表清单和口径交给模型 | `src/index.ts`、`src/tools/` | 店长和岗位 |
 | 上下文装配 | 每次提问前拼 L0 表地图与 L2 字典/口径附注 | `src/prompt/` | 简报员 |
 | 可信口径管道 | 选口径、做确定性检查、记来源 | `src/trust/` | 质检员 + 账本 |
 | 安全层 | 只读、路径白名单、写操作确认门 | `src/security.ts` | 门卫 |
@@ -130,30 +130,37 @@ pi -e ./dist/index.js
 
 | 版本 | 状态 | 一句话 |
 |------|------|--------|
-| `0.31.0` | 已发布 | 答案卡（代码生成、模型改不了）+ 无证据归因护栏 |
 | `0.32.0` | 已发布 | 分析上下文 / 下钻 / 分析链 |
 | `0.33.0` | 已发布 | 图表下载 / 看板快照 / 口径中心与影响面回放 |
-| `0.34.0（待发布）` | 验收完成，**代码与文档未提交** | 分析地图：钉节点、显式/建议边、聚焦路径、逐步回放、确定性 Markdown 导出；200 节点压测通过，发布门 7 项见 `specs/v0.34-ACCEPTANCE.md` |
+| `0.34.0` | **已提交 + 已 tag + 已发布 npm** | 分析地图：钉节点、显式/建议边、聚焦路径、逐步回放、确定性 Markdown 导出；200 节点压测通过 |
+| `0.35.0（工作树）` | 5 个 commit 未发布 | 表卡片写入通道 `update_table_card` + Dashboard 三页去重 + 会话报告改为按需生成 |
 
 证据：
 
-- 最新提交 `df59bf5 feat(v0.33)`；`main` 与 `origin/main` 同步；npm latest 同为 `0.33.0`。**v0.34 的全部改动仍在工作树，未 commit、未 tag、未 publish**（按本轮约定，git 写操作由主会话执行）。
-- git tag 只有 `v0.23.0` 和 `v0.33.0`；v0.24–v0.32 没有 tag，版本记录在 commit 与 npm。
+- 最新提交 `056bb7f fix(prompt)`；`main` 领先 `origin/main` 5 个 commit，未推送。**v0.34.0 已提交（`0218afe` / `23da205` / `8e04f1c`）、已打 tag（指向 `23da205`）、npm latest 已是 `0.34.0`**——此前这里写的「未 commit、未 tag、未 publish」已过时，2026-11-28 核对修正。v0.35 的 5 个 commit 仍未推送、未打 tag、未 publish。
+- git tag 有 `v0.19.1` / `v0.20.0` / `v0.23.0` / `v0.33.0` / `v0.34.0`；v0.24–v0.32 没有 tag，版本记录在 commit 与 npm。
 - 答案卡 spec 的版本号改过两次：`v0.24`（草案）→ `v0.30`（重写）→ `v0.31`（v0.30 被 headless 修复占用）；实际按 0.31 / 0.32 / 0.33 三版交付。
-- 文档记录测试：139 文件 / 1519 用例（**1518 passed + 1 skipped**，2026-11-27 v0.34 验收后复测，含主会话复核时补的 1 条），`bench:regression` 16/16。v0.34 地图相关测试 8 个文件 / 227 条；本轮 MP-7 补测新增 18 条（API 10、存储 4、导出 4：子资源路径穿越、容量上限与 8MB、快照重跑安全链、文本长度上限、导出注入面）。
-- **v0.34.0（待发布）验收完成**：分析地图——一级 Tab「地图」（第 10 个），把答案卡钉成节点（对话 / 查询页 / 分析链三入口，下钻自动连父节点），显式边 + 建议边（虚线、评分 ≥3、确认才落盘），聚焦推理路径、逐步回放、确定性 Markdown 导出。存储 `src/maps/`（每图独立文件，8MB / 200 节点 / 500 边 / 50 组上限），API `src/dashboard/routes/maps.ts`，前端 `src/dashboard/static/map.js` + vendor cytoscape/dagre。发布门 6/7 项通过、第 7 项（版本号 + tag + publish）按约定留给主会话。已知限制：① 根节点即分叉时自动播放启动不了（产品决策接受）；② 深色主题节点缩略图硬编码白底（v0.35）。
+- 文档记录测试：**143 文件 / 1549 用例（1548 passed + 1 skipped）**，2026-11-28 v0.35 改完后实测；v0.34 交付时是 139 文件 / 1519 用例。`bench:regression` 16/16。
+- **v0.35（工作树，5 个 commit，未发布）**：
+  1. `c0bc359` 项目名悬浮提示 + 删侧栏常驻「连接数据库」按钮 + 删「远程连接：未启用」标签
+  2. `3218696` 表卡片写入通道 `update_table_card`（19 个工具）+ Dashboard 恢复「AI 起草」。此前 `get_table_card` 只读、18 个工具里没有任何写 `table-cards.json` 的通道，Agent 无法写卡片；两条红线：状态恒为 `ai-drafted`、已确认卡片需显式 `overwrite_confirmed` 才可覆盖且覆盖后降级
+  3. `1bcfb53` 概览去重（删 6 个资产 chip，最近查询压到 3 条）+ 数据页「列统计」并入「体检」子 Tab
+  4. `91c710d` 知识页子 Tab 5 → 2（口径 / AI 注入），原三个子 Tab 降级为口径页下方默认收起的编辑区；`?sub=metrics|verified|dictionary` 深链别名映射到「口径」
+  5. `056bb7f` 会话报告改为按需生成：P-09 原文「proactively call generate_session_report」导致每轮分析后自动写 HTML + 弹浏览器，改为「只有用户明确要求才调」
+- **v0.34.0 已交付并发布**：分析地图——一级 Tab「地图」（第 10 个），把答案卡钉成节点（对话 / 查询页 / 分析链三入口，下钻自动连父节点），显式边 + 建议边（虚线、评分 ≥3、确认才落盘），聚焦推理路径、逐步回放、确定性 Markdown 导出。存储 `src/maps/`（每图独立文件，8MB / 200 节点 / 500 边 / 50 组上限），API `src/dashboard/routes/maps.ts`，前端 `src/dashboard/static/map.js` + vendor cytoscape/dagre。已知限制：① 根节点即分叉时自动播放启动不了（产品决策接受）；② 深色主题节点缩略图硬编码白底。
 - **v0.32.0 已交付**：分析上下文（CT-1，P-10 注入 + 上下文条）、下钻（CT-2，六个动作 + fail-closed 结构护栏）、分析链（CT-3，快照不可变 + 确定性草稿），前端入口在答案卡（下钻 / 入链）与产物页「分析链」子 Tab。
 - **v0.33.0 已交付并推送**：EX-1 图表下载（共用抽取规则 + 路径锁死 + 格式诚实）、EX-3 看板快照（自包含单文件 HTML + 每卡 provenance 脚注）、KC-1 口径中心（四类聚合 + best-effort 命中统计）、KC-2 影响面与回放（五态对拍、只读零写入）、KC-3 知识页「口径」子 Tab。
 - **v0.33 浏览器验收（2026-11-27）已跑通**：真实 DuckDB 项目里图表 PNG/SVG 下载、看板快照离线打开（深浅色两套配色、零外链）、口径中心列表与详情抽屉回放（一致 / 已变化两态）均实测通过。验收查出并已修 3 个真 bug：① 口径页行点击无反应（`CalibersModule` 未挂 window）；② 顺带发现「已验证口径」页停用/删除按钮同类失效（`VerifiedQueriesModule` 未挂 window）；③ 快照 toast 的「打开快照」链接拼成 `/api/api/...`。
 
 | 下一步 | 改哪里 | 风险 |
 |--------|--------|------|
-| **发布 0.34.0**：改版本号 → `npm run check/test/build` → `bench:regression` 16/16 → tag → `npm publish --registry https://registry.npmjs.org`（先经用户确认） | `package.json`、git tag | 低 |
-| **v0.35 交叉分析（MP-8）**：多选节点 → 上下文打包（预算裁剪）→ 确定性冲突检测（block/warn）→ 单条只读 SQL → 结果节点 + provenance；单作业并发/超时/安全拒绝 | 新增 `src/maps/cross-context.ts`、`basis.ts`、`cross.ts`；`routes/maps.ts` 加作业接口 | 中（安全链 + 口径冲突是主要风险） |
-| **v0.35 分组（MP-9）**：一层分组 / 折叠 / 整体提问；嵌套明确拒绝 | `src/maps/` + `map.js` | 中 |
-| 修 v0.34 验收遗留：深色主题缩略图硬编码白底（需同步调 ECharts 配色） | `src/dashboard/static/map.js` | 低 |
+| **发布 0.35.0**：先推到 origin（本机 github.com 的 HTTPS 与 22 不通，走 `ssh.github.com:443`）→ 改版本号 → `npm run check` / `test` / `build` → `bench:regression` 16/16 → tag → `npm publish --registry https://registry.npmjs.org`（先经用户确认） | `package.json`、git tag | 低 |
+| 决定 `reports/` 去向：当前是未跟踪的运行时产物（session HTML + index + manifest），`.gitignore` 未覆盖。三选一：加 ignore / 删 / 入库（不建议） | `.gitignore` | 低 |
+| **交叉分析（MP-8）**：多选节点 → 上下文打包（预算裁剪）→ 确定性冲突检测（block/warn）→ 单条只读 SQL → 结果节点 + provenance；单作业并发/超时/安全拒绝 | 新增 `src/maps/cross-context.ts`、`basis.ts`、`cross.ts`；`routes/maps.ts` 加作业接口 | 中（安全链 + 口径冲突是主要风险） |
+| **分组（MP-9）**：一层分组 / 折叠 / 整体提问；嵌套明确拒绝 | `src/maps/` + `map.js` | 中 |
+| 修 v0.34 遗留：深色主题缩略图硬编码白底（需同步调 ECharts 配色） | `src/dashboard/static/map.js` | 低 |
 | 挂账缺口：定时报告不进报告库、网页上传半旁路 | `report-index.ts:403`、`routes/upload.ts` | 低 |
-| 补 git tag：v0.24–v0.32 缺 tag（只到 v0.23.0 与 v0.33.0） | git tag | 低（需先说一声） |
+| 补 git tag：v0.24–v0.32 缺 tag | git tag | 低（需先说一声） |
 
 ## 7. 不用管 + 坑
 
