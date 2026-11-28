@@ -328,48 +328,69 @@
         </div>
       </div>
       <div class="panel-body">
+        <!-- v0.35: 知识页子 Tab 5 → 2。口径中心已经逐条列出 metric / default /
+             verified / dictionary 四类定义，原「字段字典 / 指标口径 / 已验证口径」
+             三个子 Tab 是同一批条目的第二次陈列，改为「口径」页下方三个默认收起的编辑区。
+             旧深链 ?sub=dictionary|metrics|verified 由 switchSubTab 做别名映射（见 app.js）。 -->
         <div class="subtab-bar" id="knowledge-subtabs">
-          <button class="subtab active" data-subtab="dictionary" onclick="Dashboard.switchSubTab('knowledge','dictionary')">字段字典</button>
-          <button class="subtab" data-subtab="metrics" onclick="Dashboard.switchSubTab('knowledge','metrics')">指标口径</button>
-          <button class="subtab" data-subtab="verified" onclick="Dashboard.switchSubTab('knowledge','verified')">已验证口径</button>
+          <button class="subtab active" data-subtab="calibers" onclick="Dashboard.switchSubTab('knowledge','calibers')">口径</button>
           <button class="subtab" data-subtab="context" onclick="Dashboard.switchSubTab('knowledge','context')">AI 注入</button>
-          <button class="subtab" data-subtab="calibers" onclick="Dashboard.switchSubTab('knowledge','calibers')">口径</button>
         </div>
-        <div class="subtab-panel active" id="knowledge-sub-dictionary">
-          <section class="panel">
-            <div id="dictionaries-content">
-              <div class="skeleton" aria-hidden="true">
-                <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div><div class="skeleton-line short"></div></div>
-                <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
+        <!-- v0.33 KC-3: 口径中心（四类定义聚合 + 影响面回放，只读审计视图） -->
+        <div class="subtab-panel active" id="knowledge-sub-calibers">
+          <div class="panel-body" id="calibers-content">
+            <div class="empty-state-rich"><p class="empty-state-text">加载中…</p></div>
+          </div>
+
+          <!-- v0.35: 三个编辑折叠区。默认收起；展开状态由 KnowledgeSections.expanded 记录，
+               折叠只切 display，不重建内容，因此不会丢未保存的编辑（EditGuard）。 -->
+          <section class="panel" style="margin-top: var(--space-5)">
+            <div class="reports-collapsed-group">
+              <button type="button" class="reports-collapsed-toggle" onclick="KnowledgeSections.toggle('dictionary')">
+                <span class="reports-collapsed-arrow" id="knowledge-section-dictionary-arrow">▸</span>
+                字段字典 · 按表
+                <span class="report-generate-hint">按表逐字段确认业务含义；批量确认与导出在这里</span>
+              </button>
+              <div id="knowledge-section-dictionary" style="display:none;margin-top:var(--space-3)">
+                <div id="dictionaries-content">
+                  <div class="skeleton" aria-hidden="true">
+                    <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div><div class="skeleton-line short"></div></div>
+                    <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line medium"></div></div>
+                  </div>
+                </div>
               </div>
             </div>
-          </section>
-        </div>
-        <div class="subtab-panel" id="knowledge-sub-metrics">
-          <section class="panel">
-            <div id="metrics-content">
-              <div class="skeleton" aria-hidden="true">
-                <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line short"></div></div>
+            <div class="reports-collapsed-group">
+              <button type="button" class="reports-collapsed-toggle" onclick="KnowledgeSections.toggle('metrics')">
+                <span class="reports-collapsed-arrow" id="knowledge-section-metrics-arrow">▸</span>
+                指标口径 · 编辑
+                <span class="report-generate-hint">新建 / 修改 / 删除指标定义；历史口径归档也在这里</span>
+              </button>
+              <div id="knowledge-section-metrics" style="display:none;margin-top:var(--space-3)">
+                <div id="metrics-content">
+                  <div class="skeleton" aria-hidden="true">
+                    <div class="skeleton-card"><div class="skeleton-line title"></div><div class="skeleton-line long"></div><div class="skeleton-line short"></div></div>
+                  </div>
+                </div>
               </div>
             </div>
-          </section>
-        </div>
-        <div class="subtab-panel" id="knowledge-sub-verified">
-          <section class="panel">
-            <div id="verified-queries-content">
-              <p class="empty-state">加载中…</p>
+            <div class="reports-collapsed-group">
+              <button type="button" class="reports-collapsed-toggle" onclick="KnowledgeSections.toggle('verified')">
+                <span class="reports-collapsed-arrow" id="knowledge-section-verified-arrow">▸</span>
+                已验证口径 · 编辑
+                <span class="report-generate-hint">停用 / 删除对话里确认过的定论口径</span>
+              </button>
+              <div id="knowledge-section-verified" style="display:none;margin-top:var(--space-3)">
+                <div id="verified-queries-content">
+                  <p class="empty-state">加载中…</p>
+                </div>
+              </div>
             </div>
           </section>
         </div>
         <!-- v0.25: AI 注入（只读检查器；与对话页抽屉同一份数据） -->
         <div class="subtab-panel" id="knowledge-sub-context">
           <div class="panel-body" id="context-page">
-            <div class="empty-state-rich"><p class="empty-state-text">加载中…</p></div>
-          </div>
-        </div>
-        <!-- v0.33 KC-3: 口径中心（四类定义聚合 + 影响面回放） -->
-        <div class="subtab-panel" id="knowledge-sub-calibers">
-          <div class="panel-body" id="calibers-content">
             <div class="empty-state-rich"><p class="empty-state-text">加载中…</p></div>
           </div>
         </div>

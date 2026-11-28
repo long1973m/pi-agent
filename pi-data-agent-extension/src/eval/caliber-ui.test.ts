@@ -2,7 +2,7 @@
  * v0.33 KC-3 — 口径中心页面（静态结构验收，不起浏览器）
  *
  * 钉五件事（spec §6.4）：
- * 1. 「知识」页有第 5 个子 Tab「口径」（data-subtab="calibers"）
+ * 1. 「知识」页有「口径」子 Tab（data-subtab="calibers"；v0.35 起是 2 个子 Tab 中的第 1 个）
  * 2. 列表列齐全：名称 / 类型 / 定义 / 粒度 / 命中次数 / 最近使用 / 状态
  * 3. 详情抽屉：定义全文 + 影响面列表 + 回放按钮（≤20）
  * 4. 空态区分「没有任何定义」与「有定义但从未命中」
@@ -20,16 +20,18 @@ const appJs = readFileSync(join(staticDir, "app.js"), "utf-8");
 const css = readFileSync(join(staticDir, "style.css"), "utf-8");
 
 describe("KC-3 口径页结构", () => {
-  it("知识页第 5 个子 Tab「口径」与面板存在", () => {
+  it("知识页「口径」子 Tab（默认选中）与面板存在", () => {
     expect(html).toContain('data-subtab="calibers"');
     expect(html).toContain(">口径</button>");
     expect(html).toContain('id="knowledge-sub-calibers"');
     expect(html).toContain('id="calibers-content"');
 
-    // 五个子 Tab 并列，顺序与 spec 一致
-    const bar = html.slice(html.indexOf('id="knowledge-subtabs"'), html.indexOf('id="knowledge-sub-dictionary"'));
+    // v0.35：知识页子 Tab 由 5 个并为 2 个（口径 / AI 注入）。
+    // 原「字段字典 / 指标口径 / 已验证口径」三个子 Tab 与口径中心的条目重复，
+    // 已降级为「口径」页下方三个默认收起的编辑区，不再是独立子 Tab。
+    const bar = html.slice(html.indexOf('id="knowledge-subtabs"'), html.indexOf('id="knowledge-sub-context"'));
     const tabs = [...bar.matchAll(/data-subtab="([^"]+)"/g)].map((m) => m[1]);
-    expect(tabs).toEqual(["dictionary", "metrics", "verified", "context", "calibers"]);
+    expect(tabs).toEqual(["calibers", "context"]);
   });
 
   it("详情抽屉已挂载（复用 context-drawer 样式）", () => {

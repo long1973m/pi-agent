@@ -4,7 +4,7 @@
  * v0.17 信息架构（按任务流分组，详见 pi-design/pi-dashboard-product-ia.md）：
  *   概览     项目级状态快照 + 待办提醒 + 最近动态
  *   数据     数据集主从浏览（左清单 / 右详情：预览 · 体检（含列统计） · 表卡片 · 关系）
- *   知识     口径与语义资产（字段字典 · 指标口径 · 已验证口径）
+ *   知识     口径与语义资产（口径中心 · AI 注入；编辑区折叠在口径页下方）
  *   产物     交付物（报告 · 图表 · 本地副本）
  *   自动化   定时任务（只读）· 告警（规划）
  *   SQL 历史 查询记录
@@ -14,7 +14,7 @@
  * 2. 一级 Tab 导航 + 二级子 Tab 导航
  * 3. 概览模块（GET /api/overview）
  * 4. 数据工作台（DatasetsModule 主从 + TableCardsModule）
- * 5. 知识（DictionariesModule / MetricsModule / VerifiedQueriesModule）
+ * 5. 知识（CalibersModule 口径中心 + 三个折叠编辑区/ KnowledgeSections）
  * 6. 产物（ReportsModule / ChartsModule / MaterializationsModule）
  * 7. 自动化（AutomationModule，GET /api/scheduled-tasks）
  * 8. SQL 历史模块
@@ -411,9 +411,24 @@
   // 二级子 Tab 状态（一级 Tab → 当前子 Tab）
   const activeSubTabs = {
     data: "preview",
-    knowledge: "dictionary",
+    knowledge: "calibers",
     assets: "reports",
     automation: "schedules",
+  };
+
+  // v0.35: 知识页子 Tab 由 5 个并成 2 个（口径 / AI 注入）。旧 id 到新子 Tab 的别名映射：
+  // 旧深链 ?sub=dictionary|metrics|verified 和 prompt catalog 的 editRoute（P-04/P-06/P-07）
+  // 仍按原样跳转，这里统一落到「口径」，并展开对应的编辑折叠区。
+  const KNOWLEDGE_SUBTAB_ALIASES = {
+    calibers: "calibers",
+    dictionary: "calibers",
+    metrics: "calibers",
+    verified: "calibers",
+  };
+  const KNOWLEDGE_SECTION_ALIASES = {
+    dictionary: "dictionary",
+    metrics: "metrics",
+    verified: "verified",
   };
 
   // 注意：不在这里恢复上次 tab，因为此时模块还未定义，会触发 ReferenceError
@@ -482,6 +497,14 @@
    * 按钮约定为 `#{tabId}-subtabs .subtab[data-subtab]`。
    */
   function switchSubTab(tabId, subId) {
+    // v0.35: 知识页旧子 Tab 别名（dictionary / metrics / verified）先归一到「口径」，
+    // 再按原名展开对应的编辑折叠区，旧深链因此保持可用。
+    let sectionToOpen = "";
+    if (tabId === "knowledge" && KNOWLEDGE_SUBTAB_ALIASES[subId]) {
+      sectionToOpen = KNOWLEDGE_SECTION_ALIASES[subId] || "";
+      subId = KNOWLEDGE_SUBTAB_ALIASES[subId];
+    }
+
     const bar = document.getElementById(`${tabId}-subtabs`);
     if (bar) {
       bar.querySelectorAll(".subtab").forEach((b) => {
@@ -502,8 +525,6 @@
       else if (subId === "charts") ChartsModule.load();
       else if (subId === "materializations") MaterializationsModule.load();
       else if (subId === "chains") ChainsModule.load();
-    } else if (tabId === "knowledge" && subId === "verified") {
-      VerifiedQueriesModule.load();
     } else if (tabId === "automation" && subId === "alerts") {
       AutomationModule.renderAlerts();
     } else if (tabId === "knowledge" && subId === "context") {
@@ -511,6 +532,9 @@
     } else if (tabId === "knowledge" && subId === "calibers") {
       CalibersModule.load();
     }
+
+    // 旧深链落到「口径」时把对应编辑区展开（不重建内容，未保存的编辑不受影响）
+    if (sectionToOpen) KnowledgeSections.expand(sectionToOpen);
   }
 
   /**
@@ -523,11 +547,16 @@
     TableCardsModule.load(target);
   }
 
-  /** 知识 Tab：字典跟随全局选表；指标与已验证口径在切到子 Tab 时懒加载 */
+  /**
+   * 知识 Tab：字典跟随全局选表；指标 / 已验证口径 / 口径中心在进页面时一并加载。
+   * v0.35: 三个编辑区不再是独立子 Tab，所以不再有「切到子 Tab 才懒加载」的分支；
+   * switchSubTab 的 calibers 分支仍会再刷一次口径中心（刷新按钮走这里重新拉全部）。
+   */
   function loadKnowledge() {
     DictionariesModule.load(DatasetsModule.currentTableName);
     MetricsModule.load();
-    // v0.33 KC-3: 口径中心与前面两个模块同源，进页面就拉一次（切到子 Tab 时也会刷新）
+    VerifiedQueriesModule.load();
+    // v0.33 KC-3: 口径中心与前面几个模块同源，进页面就拉一次（切子 Tab 时也会刷新）
     CalibersModule.load();
   }
 
@@ -2554,6 +2583,57 @@ pi
   };
 
   // ========================================================================
+  // Module: 知识页编辑折叠区（v0.35）
+  //   口径中心是只读审计视图；字段字典 / 指标口径 / 已验证口径三个编辑区
+  //   挂在它下方，默认收起。折叠只切 display，不重建容器内容——
+  //   因此 EditGuard 的未保存修改不会因为展开/收起或子 Tab 切换而丢失。
+  // ========================================================================
+
+  const KnowledgeSections = {
+    /** 展开状态必须跨重渲染保留（口径中心刷新只替换自己的容器） */
+    expanded: { dictionary: false, metrics: false, verified: false },
+
+    isExpanded(id) {
+      return !!this.expanded[id];
+    },
+
+    apply(id) {
+      const body = document.getElementById(`knowledge-section-${id}`);
+      const arrow = document.getElementById(`knowledge-section-${id}-arrow`);
+      const open = this.isExpanded(id);
+      if (body) body.style.display = open ? "" : "none";
+      if (arrow) {
+        arrow.classList.toggle("expanded", open);
+        arrow.textContent = open ? "▾" : "▸";
+      }
+    },
+
+    /** 用户点标题栏：纯开关，不弹确认（内容不重建，未保存的编辑仍在） */
+    toggle(id) {
+      if (!(id in this.expanded)) return;
+      this.expanded[id] = !this.expanded[id];
+      this.apply(id);
+    },
+
+    /** 深链 / 抽屉跳转：展开并滚到该区（幂等，已展开也滚动） */
+    expand(id) {
+      if (!(id in this.expanded)) return;
+      this.expanded[id] = true;
+      this.apply(id);
+      const body = document.getElementById(`knowledge-section-${id}`);
+      // 滚整个折叠分组（含标题栏），只滚内容会把标题顶出视口
+      const target = (body && body.closest(".reports-collapsed-group")) || body;
+      if (target && target.scrollIntoView) target.scrollIntoView({ block: "start" });
+    },
+
+    collapse(id) {
+      if (!(id in this.expanded)) return;
+      this.expanded[id] = false;
+      this.apply(id);
+    },
+  };
+
+  // ========================================================================
   // Module: 数据字典
   // ========================================================================
 
@@ -4550,6 +4630,56 @@ pi
       this.renderDetail();
     },
 
+    /** 抽屉定位说明（v0.35）：口径中心是只读审计视图，写操作在下方编辑折叠区 */
+    auditHint(kind) {
+      if (kind === "verified") {
+        return "这里是审计视图，只读。要启停/删除请到下方「已验证口径 · 编辑」。";
+      }
+      if (kind === "dictionary") {
+        return "这里是审计视图，只读。要改字段含义请到下方「字段字典 · 按表」。";
+      }
+      return "这里是审计视图，只读。要改定义请到下方「指标口径 · 编辑」。";
+    },
+
+    /** 从 dictionary 类型的 id（`dict:<table>.<col>`）解析所属表名；失败返回空串 */
+    dictTableFromId(item) {
+      const raw = String(item?.id || "").replace(/^dict:/, "");
+      // 表名本身可能带点，优先用 datasets（聚合侧写入的就是 entry.tableName）
+      const tables = Array.isArray(item?.datasets) ? item.datasets : [];
+      for (const t of tables) {
+        if (t && raw.startsWith(t + ".")) return t;
+      }
+      const dot = raw.lastIndexOf(".");
+      return dot > 0 ? raw.slice(0, dot) : "";
+    },
+
+    /**
+     * 抽屉里的「去编辑」：定位/展开对应编辑区，字典还要切到该条目所属的表，然后关闭抽屉。
+     * 不把编辑搬进抽屉——口径中心的只读语义是 v0.33 的架构红线。
+     */
+    async gotoEditor() {
+      const item = this.items.find((i) => i.id === this.activeId);
+      if (!item) return;
+
+      const section = item.kind === "verified"
+        ? "verified"
+        : item.kind === "dictionary" ? "dictionary" : "metrics";
+      const tableName = section === "dictionary" ? this.dictTableFromId(item) : "";
+
+      // 先关抽屉：body.drawer-open 会锁住滚动容器，锁着时 scrollIntoView 不生效
+      this.closeDetail();
+      KnowledgeSections.expand(section);
+
+      if (tableName) {
+        // 切表会重建字典内容：有未保存修改时先确认（用户拒绝则停在原表，区已展开）
+        if (EditGuard.has("dict")) {
+          const ok = await EditGuard.confirmDiscard("切换表将丢失未保存的修改，确定继续？");
+          if (!ok) return;
+        }
+        DictionariesModule.setTable(tableName);
+      }
+    },
+
     closeDetail() {
       const drawer = document.getElementById("caliber-drawer");
       const backdrop = document.getElementById("caliber-drawer-backdrop");
@@ -4627,7 +4757,10 @@ pi
       body.innerHTML = `
         <div class="context-drawer-content">
           <div class="caliber-meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div>
-          ${item.kind === "dictionary" ? `<p class="caliber-hint">字段定义来自数据字典，只读；修改请到「字段字典」。</p>` : ""}
+          <div class="caliber-hint" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span>${escapeHtml(this.auditHint(item.kind))}</span>
+            <button class="btn btn-sm btn-ghost" onclick="CalibersModule.gotoEditor()">去编辑</button>
+          </div>
           <div class="semantics-section-title">定义</div>
           <pre class="caliber-definition">${escapeHtml(item.definition)}</pre>
           ${item.datasets && item.datasets.length ? `<p class="caliber-hint">涉及数据集：${item.datasets.map(escapeHtml).join("、")}</p>` : ""}
@@ -5708,6 +5841,8 @@ pi
   // 定义在 IIFE 里的 const 对 HTML 不可见，停用/启用/删除点下去就是 ReferenceError。
   window.VerifiedQueriesModule = VerifiedQueriesModule;
   window.CalibersModule = CalibersModule;
+  // v0.35: 知识页编辑折叠区的开关是 HTML 内联 onclick 调的，必须挂 window
+  window.KnowledgeSections = KnowledgeSections;
   window.ChartsModule = ChartsModule;
   window.MaterializationsModule = MaterializationsModule;
 

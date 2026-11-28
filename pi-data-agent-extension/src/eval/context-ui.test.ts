@@ -55,7 +55,7 @@ describe("v0.25 前端结构", () => {
     expect(messages).toBeGreaterThan(strip);
   });
 
-  it("知识页第 4 子 Tab「AI 注入」与面板存在", () => {
+  it("知识页第 2 子 Tab「AI 注入」与面板存在", () => {
     expect(html).toContain('data-subtab="context"');
     expect(html).toContain("AI 注入</button>");
     expect(html).toContain('id="knowledge-sub-context"');
